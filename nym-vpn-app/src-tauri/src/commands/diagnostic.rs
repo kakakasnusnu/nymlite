@@ -95,7 +95,7 @@ pub async fn share_diagnostics_and_logs(
         &app,
         &app_state,
         &vpnd,
-        "nymvpn-diagnostics.zip",
+        "nymlite-diagnostics.zip",
         Some(("diagnostic-report.json".to_owned(), json.into_bytes())),
     )
     .await

@@ -15,9 +15,26 @@ use crate::{
     },
 };
 use std::net::IpAddr;
+use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tracing::{debug, info, instrument, warn};
+use ts_rs::TS;
+
+/// Exit gateway class preference used by auto-selected exits.
+/// NymLite fork: the class is derived from the gateway's ASN classification.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, TS)]
+#[ts(export, export_to = "tauri.ts")]
+#[serde(rename_all = "kebab-case")]
+pub enum ExitNodeClass {
+    /// No class restriction
+    #[default]
+    Any,
+    /// Only gateways whose ASN is classified as residential
+    Residential,
+    /// Only gateways whose ASN is classified as non-residential (datacenter / hosting)
+    Datacenter,
+}
 
 #[instrument(skip_all)]
 #[tauri::command]
@@ -145,6 +162,34 @@ pub async fn set_node(
     match hop {
         Hop::Entry => vpnd.set_entry_node(node).await?,
         Hop::Exit => vpnd.set_exit_node(node).await?,
+    }
+    Ok(())
+}
+
+/// NymLite fork: set the exit gateway class preference. This drives the daemon
+/// flags that restrict auto-selected exits; the two daemon flags are mutually
+/// exclusive so we always clear the other one first.
+#[instrument(skip(vpnd))]
+#[tauri::command]
+pub async fn set_exit_node_class(
+    vpnd: State<'_, VpndClient>,
+    class: ExitNodeClass,
+) -> Result<(), BackendError> {
+    // The daemon flags are mutually exclusive: clear the opposite flag before
+    // enabling one so the config manager never sees both set at once.
+    match class {
+        ExitNodeClass::Any => {
+            vpnd.set_residential_exit(false).await?;
+            vpnd.set_datacenter_exit(false).await?;
+        }
+        ExitNodeClass::Residential => {
+            vpnd.set_datacenter_exit(false).await?;
+            vpnd.set_residential_exit(true).await?;
+        }
+        ExitNodeClass::Datacenter => {
+            vpnd.set_residential_exit(false).await?;
+            vpnd.set_datacenter_exit(true).await?;
+        }
     }
     Ok(())
 }

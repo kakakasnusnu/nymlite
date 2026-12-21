@@ -1,6 +1,6 @@
 {
-  "productName": "NymVPN",
-  "identifier": "net.nymtech.vpn",
+  "productName": "NymLite",
+  "identifier": "net.nymlite.client",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   },
   "bundle": {
     "active": false,
-    "longDescription": "NymVPN is a decentralized, mixnet hardened and privacy focused VPN.\n .\n Note: this is a client application and is intended to be used with\n the daemon service nym-vpnd.\n",
+    "longDescription": "NymLite is a minimal desktop client for the NymVPN mixnet and WireGuard network.\n .\n Note: this application is intended to be used with the nym-vpnd daemon service.",
     "windows": {
       "nsis": {
         "installerHooks": "./bundle/windows/hooks.nsh",
@@ -67,15 +67,6 @@
     }
   },
   "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3RjI2N0FFRUEyRERGOEQKUldTTjN5M3FybWZ5VjhxOFRsLzQ2c1N0NW1PVVNxVEVVQkszYjZHc3RtcEFDOW1ZN2lIN1NGdk0K",
-      "windows": {
-        "installMode": "passive"
-      },
-      "endpoints": [
-        "https://raw.githubusercontent.com/nymtech/nym-vpn-client/refs/heads/develop/.pkg/tauri-updater/stable.json"
-      ]
-    },
     "deep-link": {
       "desktop": {
         "schemes": ["nymvpn"]

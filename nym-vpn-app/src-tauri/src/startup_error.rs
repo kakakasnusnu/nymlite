@@ -8,7 +8,7 @@ use tauri::{AppHandle, Manager};
 use tracing::{error, info, instrument, warn};
 use ts_rs::TS;
 
-const WIN_TITLE: &str = "NymVPN - Error";
+const WIN_TITLE: &str = "NymLite - Error";
 
 #[derive(Debug, Serialize, Deserialize, TS, Clone, strum::AsRefStr)]
 #[serde(rename_all = "kebab-case")]

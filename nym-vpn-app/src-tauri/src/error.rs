@@ -163,12 +163,6 @@ impl From<GatewayType> for ErrorKey {
     }
 }
 
-impl From<tauri_plugin_updater::Error> for BackendError {
-    fn from(_: tauri_plugin_updater::Error) -> Self {
-        BackendError::internal("internal updater error", None)
-    }
-}
-
 impl From<anyhow::Error> for BackendError {
     fn from(_: anyhow::Error) -> Self {
         BackendError::internal("internal error", None)

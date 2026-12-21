@@ -241,5 +241,5 @@ pub async fn zip_logs(
     app_state: State<'_, SharedAppState>,
     vpnd: State<'_, VpndClient>,
 ) -> Result<bool, BackendError> {
-    export_logs_archive(&app, &app_state, &vpnd, "nymvpn-logs.zip", None).await
+    export_logs_archive(&app, &app_state, &vpnd, "nymlite-logs.zip", None).await
 }

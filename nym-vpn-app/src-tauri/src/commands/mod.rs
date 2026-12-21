@@ -13,9 +13,6 @@ pub mod sentry;
 pub mod socks5;
 pub mod sys;
 pub mod tunnel;
-#[cfg(windows)]
-pub mod updater;
-mod updater_types;
 pub mod window;
 
 pub mod tray;

@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use crate::db::{Db, Key};
+use crate::db::Db;
 use crate::env::{DEV_MODE, UPDATER_ENABLED};
 use crate::startup_error::StartupError;
 use crate::state::app::VpnMode;
@@ -18,35 +18,14 @@ use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Theme,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent,
 };
-use tracing::{debug, error, instrument, trace, warn};
+use tracing::{debug, error, instrument, warn};
 use ts_rs::TS;
 
 const MAIN_WEBVIEW_URL: &str = "index.html";
 // ⚠ keep those in sync with the theme definition in `src/styles.css`
-const BG_COLOR_LIGHT: [u8; 3] = [235, 238, 244]; // #ebeef4
-const BG_COLOR_DARK: [u8; 3] = [36, 43, 45]; // #242b2d
+const BG_COLOR_DARK: [u8; 3] = [13, 15, 18]; // #0d0f12
 
 pub struct AppWindow(pub WebviewWindow);
-
-#[derive(Serialize, Deserialize, Debug, Default, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export, export_to = "tauri.ts")]
-enum ThemeMode {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-/// concrete UI mode
-#[derive(Serialize, Deserialize, Debug, Default, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export, export_to = "tauri.ts")]
-enum UiTheme {
-    #[default]
-    Light,
-    Dark,
-}
 
 #[derive(Serialize, Deserialize, Debug, Default, TS)]
 #[serde(rename_all = "camelCase")]
@@ -78,19 +57,13 @@ impl AppWindow {
         .title(APP_NAME)
         .fullscreen(false)
         .resizable(true)
-        .maximizable(false)
+        .maximizable(true)
         .center()
         .focused(true)
-        .inner_size(328.0, 710.0)
-        .min_inner_size(
-            if cfg!(target_os = "linux") {
-                290.0
-            } else {
-                250.0
-            },
-            200.0,
-        )
-        .max_inner_size(800.0, 1400.0)
+        .theme(Some(Theme::Dark))
+        .inner_size(1120.0, 740.0)
+        .min_inner_size(940.0, 620.0)
+        .max_inner_size(1680.0, 1150.0)
         .initialization_script(format!("window._APP = {win_env};"))
         .build()
         .inspect_err(|e| error!("failed to create main window: {e}"))?;
@@ -126,15 +99,11 @@ impl AppWindow {
         }
     }
 
-    /// set the background color of the webview window from saved
-    /// theme settings (if any)
+    /// NymLite is dark-only. The window chrome is always painted with the dark
+    /// canvas colour so there is no light flash while the webview loads.
     #[instrument(skip_all)]
-    pub fn set_bg_color(&self, db: &Db) -> Result<()> {
-        let ui_mode = self.get_current_theme(db).unwrap_or_default();
-        let color = match ui_mode {
-            UiTheme::Light => Color::from(BG_COLOR_LIGHT),
-            UiTheme::Dark => Color::from(BG_COLOR_DARK),
-        };
+    pub fn set_bg_color(&self, _db: &Db) -> Result<()> {
+        let color = Color::from(BG_COLOR_DARK);
         debug!("set webview background color to {:?}", color);
         self.0
             .set_background_color(Some(color))
@@ -228,31 +197,6 @@ impl AppWindow {
 
         Ok(())
     }
-
-    /// retrieve the current theme from the saved settings if any
-    /// or fallback to the system theme
-    /// defaults to `Light`
-    #[instrument(skip_all)]
-    fn get_current_theme(&self, db: &Db) -> Result<UiTheme> {
-        let ui_theme = db
-            .get_typed::<ThemeMode>(Key::UiTheme.as_ref())?
-            .unwrap_or(ThemeMode::System);
-        Ok(match ui_theme {
-            ThemeMode::Light => UiTheme::Light,
-            ThemeMode::Dark => UiTheme::Dark,
-            ThemeMode::System => self
-                .0
-                .theme()
-                .inspect(|theme| {
-                    trace!("current window theme: {theme}");
-                })
-                .inspect_err(|e| {
-                    error!("failed to get current window theme: {e}, fallback to `Light`");
-                })
-                .unwrap_or(Theme::Light)
-                .into(),
-        })
-    }
 }
 
 #[instrument(skip(os, win))]
@@ -281,7 +225,7 @@ pub fn handle_event(#[allow(unused_variables)] os: &OsInfo, win: &Window, event:
             // see https://github.com/safing/portmaster/issues/1909
             // https://github.com/tauri-apps/tauri/issues/6162#issuecomment-1423304398
             if os.display_server == Some(DisplayServer::Wayland) {
-                trace!("toggle resizable");
+                tracing::trace!("toggle resizable");
                 win.set_resizable(false).ok();
                 win.set_resizable(true).ok();
             }
@@ -353,15 +297,6 @@ impl From<&PhysicalPosition<i32>> for WindowPosition {
 pub fn focus_main_window(app: &AppHandle) {
     if let Ok(win) = AppWindow::get_or_create(app, MAIN_WINDOW_LABEL) {
         win.wake_up();
-    }
-}
-
-impl From<Theme> for UiTheme {
-    fn from(theme: Theme) -> Self {
-        match theme {
-            Theme::Dark => UiTheme::Dark,
-            _ => UiTheme::Light,
-        }
     }
 }
 

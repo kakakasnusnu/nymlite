@@ -1,0 +1,146 @@
+# NymLite
+
+NymLite is an independent, minimal Windows desktop client for the NymVPN
+network, forked from [`nym-vpn-client`](https://github.com/nymtech/nym-vpn-client)
+at tag `nym-vpn-v2026.18.1`. It keeps the upstream `nym-vpnd` daemon and Rust
+core, and replaces the React UI with a dark-first, wide layout and a horizontal
+country browser.
+
+NymLite is licensed under the GNU GPL v3, like the upstream code it is based on.
+"NymVPN" and "Nym" are trademarks of their respective owner. This is not an
+official Nym Technologies release.
+
+## What is different from upstream
+
+### Core (`nym-vpn-core`)
+
+- **Datacenter exit class.** Upstream can restrict auto-selected exits to
+  residential ASNs (`residential_exit`). NymLite adds the symmetric
+  `datacenter_exit` flag:
+  - `nym-gateway-directory`: `GatewayFilter::Datacenter` matches gateways whose
+    known ASN is non-residential (`AsnKind::Other`). Gateways without ASN data
+    never match a class filter. `build_exit_filters` builds the exit filter set
+    and treats the two flags as mutually exclusive (residential wins if both
+    are set).
+  - `nym-vpn-lib-types` / `nym-vpn-proto`: `GatewayFilter::Datacenter`,
+    `VpnServiceConfig.datacenter_exit`, RPC `SetDatacenterExit`, and CLI
+    support (`nym-vpnc gateway set --datacenter-exit on`,
+    `nym-vpnc gateway get` shows "Datacenter exit",
+    `nym-vpnc gateway list --datacenter`).
+  - `nym-vpn-lib`: config manager setters keep the flags mutually exclusive;
+    the tunnel state machine treats a change as requiring a reconnect;
+    auto-selection and the SOCKS5 exit filter respect both flags.
+  - Service config schema bumped to **v17** with `datacenter_exit` defaulting to
+    `false`. v16 and older configs migrate automatically.
+- The flags only affect **automatic exit selection** (Automatic, country or
+  region). Pinning a specific gateway or choosing a random gateway is
+  unaffected by the class flags.
+
+### Desktop app (`nym-vpn-app`)
+
+- Rebranded to **NymLite** (`net.nymlite.client`, window title, app data dir
+  `nymlite`, executable `NymLite.exe`). App data/config is stored under the
+  new directory, so it does not clash with an official NymVPN install.
+- New React UI (plain CSS design system, no Tailwind/i18n frameworks):
+  - **Shell** — horizontal top bar: a Refresh button on the left, centered
+    Connect / Locations / Settings buttons, daemon status on the right.
+    Refresh picks a fresh exit location for the current mode and class
+    preference, skipping any exit country used in the last 24 hours
+    (`localStorage` key `nymlite.exit-history`; the cooldown is
+    `EXIT_REUSE_COOLDOWN_MS` in `src/lib/exit-rotation.ts`).
+  - **Connect** — world map zoomed onto the entry/exit route, with plain dots
+    for the entry and exit positions (no map labels). A centered card below
+    shows the connection state, timer, symmetrical Entry/Exit summaries, a
+    simple rectangular Connect/Disconnect button, and the WireGuard / Mixnet
+    mode toggle.
+  - **Locations** — dedicated world-map view with clickable country dots
+    (averaged gateway coordinates, sized by gateway count, colored by class).
+    Top controls provide search, Entry/Exit selection, the Any / Residential /
+    Datacenter class filter, Automatic/Random pills and counts; clicking a dot
+    opens a centered country sheet with regions, gateway pinning, and class
+    badges. Class is derived from the operator's ASN (ipinfo), not the server's
+    physical location; missing ASN data is shown as "Unknown" and excluded from
+    both class filters.
+  - **Settings** — mode, default exit class, LAN access, IPv6, ad blocking,
+    conflict detection, bridge mode, account status/ID/traffic, forget device.
+  - **Onboarding** — 24-word recovery phrase entry with links to create/sign
+    in to an account.
+- New Tauri command `set_exit_node_class(class)` to drive the daemon's
+  `residential_exit` / `datacenter_exit` flags. Pinning an exit gateway or
+  choosing a random exit clears the daemon restriction (those choices are
+  explicit / unconstrained) while the UI keeps the user's class preference for
+  when they return to an automatic, country or region exit.
+- In-app updater plugin, commands and updater dependency are removed so NymLite
+  never pulls official NymVPN builds. The window is always dark.
+- Browser preview mode (`npm run dev:browser`) boots the UI against an
+  in-memory mock of the IPC bridge and daemon (`?onboard=1`, `?mode=mixnet`).
+
+### Deferred for v1
+
+Split tunneling, SOCKS5 proxy, QR pairing, ticketbook purchase, light theme,
+Linux/macOS, in-app updater. The upstream commands/types still exist in the
+Rust backend, they are just not exposed in the new UI.
+
+## Building
+
+Prerequisites (Windows x64): Rust (MSVC), Visual Studio 2022 Build Tools with
+the C++ workload, Windows Driver Kit 10.0.26100, LLVM/Clang, MSYS2, Go,
+GnuWin32 Make, Strawberry Perl (before Git's Perl in `PATH`), Protocol Buffers
+(`protoc`), and Node.js.
+
+The core workspace has a git dependency with very long paths. On Windows,
+check out with a short `CARGO_HOME`/`CARGO_TARGET_DIR`:
+
+```powershell
+git config --global core.longpaths true
+$env:CARGO_HOME = 'C:\ch'
+$env:CARGO_TARGET_DIR = 'C:\t'
+```
+
+### Native Windows libraries for the daemon
+
+From a **Visual Studio Developer PowerShell** in `nym-vpn-core`:
+
+```powershell
+make -f Windows.mk RELEASE=1
+```
+
+This builds `wintun.dll`, `libwg.dll`, `winfw.dll` and the split-tunnel driver
+and copies them into `target/release` (or into `CARGO_TARGET_DIR/release` when
+that variable is set — copy the DLLs next to `nym-vpnd.exe` accordingly).
+
+### Daemon and CLI
+
+```powershell
+cd nym-vpn-core
+cargo build -p nym-vpnd -p nym-vpnc --release
+```
+
+### Desktop app
+
+```powershell
+cd nym-vpn-app
+npm install
+npm run build        # frontend only (tsc + vite)
+npm run build:app    # Tauri app build
+```
+
+`npm run tsgen` regenerates `src/types/tauri.ts` from the Rust types with
+`cargo test` in `src-tauri`.
+
+## Running
+
+1. Stop and disable the official `nym-vpnd` service if it is installed.
+2. Replace the service binary with the locally built, unsigned `nym-vpnd.exe`
+   and start the service (`nym-vpnd.exe install-service`). An unsigned daemon
+   skips client signature verification, which is required for a self-built
+   client. The daemon keeps its data directory (`%ProgramData%\nym-vpnd`), so
+   an existing account/ticketbooks keep working.
+3. Start `NymLite.exe`.
+
+Quick CLI check of the new flag:
+
+```powershell
+nym-vpnc gateway set --datacenter-exit on
+nym-vpnc gateway get
+```

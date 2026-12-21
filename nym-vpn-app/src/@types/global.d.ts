@@ -1,9 +1,10 @@
+// Bindings to `WindowInitEnv` in src-tauri/src/window.rs plus a few globals
+// that are read before the React tree mounts.
 type StartupError = {
   key: 'internal' | 'db-open' | 'db-locked';
   detail: string | null;
 };
 
-// binding to WindowInitEnv Rust struct
 type JsEnv = {
   devMode: boolean;
   updaterEnabled: boolean;

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, error};
 
 // `identifier` property in tauri.config.json
-const APP_ID: &str = "net.nymtech.vpn";
+const APP_ID: &str = "net.nymlite.client";
 
 /// Check if a directory exists, if not create it including all
 /// parent components

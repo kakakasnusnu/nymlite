@@ -8,8 +8,6 @@ use crate::favorites::FavoritesState;
 use crate::fs::path::{APP_CONFIG_DIR, APP_DATA_DIR};
 use crate::startup_error::{ErrorKey, StartupError};
 use crate::tray::TrayManager;
-#[cfg(windows)]
-use crate::updater::PendingUpdate;
 use crate::window::AppWindow;
 use crate::{
     cli::Cli,
@@ -33,8 +31,6 @@ use commands::sentry as cmd_sentry;
 use commands::socks5 as cmd_socks5;
 use commands::sys as cmd_sys;
 use commands::tray as cmd_tray;
-#[cfg(windows)]
-use commands::updater as cmd_updater;
 use commands::window as cmd_window;
 use commands::*;
 use nym_favorites::FavoritesManager;
@@ -64,14 +60,12 @@ mod startup_error;
 mod state;
 mod sys;
 mod tray;
-#[cfg(windows)]
-mod updater;
 mod vpnd;
 mod vpnd_check;
 mod window;
 
-pub const APP_NAME: &str = "NymVPN";
-pub const APP_DIR: &str = "nym-vpn-app";
+pub const APP_NAME: &str = "NymLite";
+pub const APP_DIR: &str = "nymlite";
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const ERROR_WINDOW_LABEL: &str = "error";
 const APP_CONFIG_FILE: &str = "config.toml";
@@ -208,17 +202,8 @@ async fn main() -> Result<()> {
                 }
             }
 
-            #[cfg(windows)]
-            {
-                app.handle()
-                    .plugin(tauri_plugin_updater::Builder::new().build())
-                    .inspect_err(|e| {
-                        error!("failed to init updater plugin: {e}");
-                    })
-                    .ok();
-                app.manage(PendingUpdate(Mutex::new(None)));
-            }
-
+            // NymLite: the in-app updater is intentionally removed (we do not want to
+            // pull official NymVPN builds over our fork).
             #[cfg(target_os = "linux")]
             linux_update_watcher::spawn(app.handle().clone());
 
@@ -339,6 +324,7 @@ async fn main() -> Result<()> {
             tunnel::disconnect,
             tunnel::reconnect,
             tunnel::set_node,
+            tunnel::set_exit_node_class,
             tunnel::set_bridge_mode,
             tunnel::set_fronting_mode,
             tunnel::set_transport_preference,
@@ -421,10 +407,7 @@ async fn main() -> Result<()> {
             cmd_diag::run_diagnostic,
             cmd_diag::share_diagnostic,
             cmd_diag::share_diagnostics_and_logs,
-            #[cfg(windows)]
-            cmd_updater::fetch_update,
-            #[cfg(windows)]
-            cmd_updater::install_update,
+            // NymLite: updater commands are not exposed to the frontend.
         ])
         .run(context)
         .expect("error while running tauri application");

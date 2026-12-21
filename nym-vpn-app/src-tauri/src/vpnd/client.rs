@@ -495,6 +495,26 @@ impl VpndClient {
             .await
     }
 
+    /// Restrict auto-selected exit nodes to residential ASNs
+    #[instrument(skip_all)]
+    pub async fn set_residential_exit(&self, enabled: bool) -> Result<(), VpndError> {
+        let mut vpnd = self.vpnd().await?;
+
+        vpnd.set_residential_exit(enabled)
+            .or_else(async |e| self.handle_rpc_error("set_residential_exit", e).await)
+            .await
+    }
+
+    /// Restrict auto-selected exit nodes to non-residential (datacenter) ASNs
+    #[instrument(skip_all)]
+    pub async fn set_datacenter_exit(&self, enabled: bool) -> Result<(), VpndError> {
+        let mut vpnd = self.vpnd().await?;
+
+        vpnd.set_datacenter_exit(enabled)
+            .or_else(async |e| self.handle_rpc_error("set_datacenter_exit", e).await)
+            .await
+    }
+
     /// Enable or disable detection of conflicting software (e.g. AdGuard's DNS protection)
     #[instrument(skip_all)]
     pub async fn set_conflict_detection(&self, enabled: bool) -> Result<(), VpndError> {
