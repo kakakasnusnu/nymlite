@@ -132,6 +132,13 @@ export const PinIcon = (p: P) => (
   </svg>
 );
 
+export const TargetIcon = (p: P) => (
+  <svg {...base(p)}>
+    <circle cx="12" cy="12" r="7.5" />
+    <circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none" />
+  </svg>
+);
+
 export const BoltIcon = (p: P) => (
   <svg {...base(p)}>
     <path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12L13 2Z" />

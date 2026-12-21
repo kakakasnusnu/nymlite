@@ -1,5 +1,5 @@
 // Generates src/assets/world-countries.ts from Natural Earth 110m admin-0
-// countries. The projection matches src/lib/map.ts (equirectangular, cropped
+// countries. The projection matches src/lib/map.ts (Web Mercator, cropped
 // to 84°N .. 58°S, 1000 SVG units wide).
 //
 // Usage: node scripts/generate-world-map.mjs
@@ -17,11 +17,25 @@ const OUT = resolve(
 
 const WIDTH = 1000;
 const LAT_TOP = 84;
+const LAT_BOTTOM = -58;
 const SCALE = WIDTH / 360;
+const DEG_TO_RAD = Math.PI / 180;
+const MAX_MERCATOR_LAT = 85.05112878;
+
+function mercatorDeg(lat) {
+  const clamped = Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
+  return (
+    Math.log(Math.tan(Math.PI / 4 + (clamped * DEG_TO_RAD) / 2)) / DEG_TO_RAD
+  );
+}
+
+const MERCATOR_TOP = mercatorDeg(LAT_TOP);
 
 function project([lon, lat]) {
-  const x = (lon + 180) * SCALE;
-  const y = (LAT_TOP - lat) * SCALE;
+  const clampedLon = Math.max(-180, Math.min(180, lon));
+  const clampedLat = Math.max(LAT_BOTTOM, Math.min(LAT_TOP, lat));
+  const x = (clampedLon + 180) * SCALE;
+  const y = (MERCATOR_TOP - mercatorDeg(clampedLat)) * SCALE;
   const round = (v) => {
     const s = v.toFixed(2);
     return s.endsWith('.00') ? s.slice(0, -3) : s.replace(/0$/, '');

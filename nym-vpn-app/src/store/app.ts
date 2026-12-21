@@ -76,6 +76,54 @@ function exitCountryFromTunnel(
 
 export type Notice = { kind: 'info' | 'warn' | 'danger'; text: string };
 
+/** Remembers that a pinned gateway was picked for a client-side region. */
+export type ClientRegionMark = {
+  gatewayId: string;
+  countryCode: string;
+  region: string;
+};
+
+export type ClientRegionMarks = Partial<Record<Hop, ClientRegionMark>>;
+
+const REGION_KEY = 'nymlite.client-regions';
+
+function loadClientRegions(): ClientRegionMarks {
+  try {
+    const raw = localStorage.getItem(REGION_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: ClientRegionMarks = {};
+    for (const hop of ['entry', 'exit'] as const) {
+      const value = (parsed as Record<string, unknown>)[hop];
+      if (!value || typeof value !== 'object') continue;
+      const rec = value as Record<string, unknown>;
+      if (
+        typeof rec.gatewayId === 'string' &&
+        typeof rec.countryCode === 'string' &&
+        typeof rec.region === 'string'
+      ) {
+        out[hop] = {
+          gatewayId: rec.gatewayId,
+          countryCode: rec.countryCode,
+          region: rec.region,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveClientRegions(marks: ClientRegionMarks): void {
+  try {
+    localStorage.setItem(REGION_KEY, JSON.stringify(marks));
+  } catch {
+    // ignore storage failures
+  }
+}
+
 type AppState = {
   booted: boolean;
   bootError: string | null;
@@ -93,6 +141,8 @@ type AppState = {
   busyConnect: boolean;
   refreshBusy: boolean;
   notice: Notice | null;
+  /** Client-side region selections, keyed by hop. */
+  clientRegions: ClientRegionMarks;
 
   init: () => Promise<void>;
   applyConfig: (config: VpndConfig) => void;
@@ -103,7 +153,11 @@ type AppState = {
   disconnect: () => Promise<void>;
   setMode: (mode: VpnMode) => Promise<void>;
   /** Save/apply a hop selection. Resolves false when the daemon call failed. */
-  selectNode: (hop: Hop, node: SelectedNode) => Promise<boolean>;
+  selectNode: (
+    hop: Hop,
+    node: SelectedNode,
+    regionMark?: ClientRegionMark | null,
+  ) => Promise<boolean>;
   refreshExit: () => Promise<void>;
   selectExitClass: (cls: ClassFilter) => Promise<void>;
   loadGateways: (type: GatewayType, force?: boolean) => Promise<void>;
@@ -135,6 +189,7 @@ export const useApp = create<AppState>((set, get) => ({
   busyConnect: false,
   refreshBusy: false,
   notice: null,
+  clientRegions: loadClientRegions(),
 
   init: async () => {
     if (!eventsBound) {
@@ -267,7 +322,7 @@ export const useApp = create<AppState>((set, get) => ({
     get().ensureGatewaysForMode(mode);
   },
 
-  selectNode: async (hop, node) => {
+  selectNode: async (hop, node, regionMark = null) => {
     const { config, exitClassPref } = get();
     if (!config) return false;
 
@@ -309,6 +364,20 @@ export const useApp = create<AppState>((set, get) => ({
         notice: { kind: 'danger', text: friendlyError(e) },
       });
       return false;
+    }
+
+    const nextRegions = { ...get().clientRegions };
+    let regionsChanged = false;
+    if (regionMark) {
+      nextRegions[hop] = regionMark;
+      regionsChanged = true;
+    } else if (nextRegions[hop]) {
+      delete nextRegions[hop];
+      regionsChanged = true;
+    }
+    if (regionsChanged) {
+      saveClientRegions(nextRegions);
+      set({ clientRegions: nextRegions });
     }
 
     if (hop === 'exit') {

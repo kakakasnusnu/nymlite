@@ -1871,23 +1871,30 @@ img.flag {
 .region-head {
   width: 100%;
   display: flex;
+  align-items: stretch;
+  background: rgba(255, 255, 255, 0.022);
+  color: var(--text-dim);
+  transition:
+    background 0.12s ease,
+    box-shadow 0.12s ease;
+}
+.region-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 10px 8px 10px 14px;
   text-align: left;
-  background: rgba(255, 255, 255, 0.022);
   font-size: 11.5px;
   font-weight: 650;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: var(--text-dim);
+  color: inherit;
+  cursor: pointer;
   transition:
     background 0.12s ease,
-    color 0.12s ease,
-    box-shadow 0.12s ease;
-}
-.region-toggle {
-  cursor: pointer;
+    color 0.12s ease;
 }
 .region-toggle:hover {
   background: rgba(255, 255, 255, 0.055);
@@ -1910,6 +1917,36 @@ img.flag {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.region-pick-btn {
+  flex: none;
+  width: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+.region-pick-btn svg {
+  width: 15px;
+  height: 15px;
+}
+.region-pick-btn:hover {
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--text);
+}
+.region-pick-btn.active {
+  color: var(--accent);
+}
+.region-pick-btn.staged {
+  color: var(--violet);
+}
+.region-head .pick-badge {
+  text-transform: none;
+  letter-spacing: normal;
 }
 .region-head.active {
   background: rgba(20, 231, 111, 0.055);
@@ -2261,8 +2298,12 @@ img.loc-row-flag {
   margin-top: 10px;
 }
 
-.loc-row-detail .region-head {
-  padding: 8px 12px;
+.loc-row-detail .region-toggle {
+  padding: 8px 6px 8px 12px;
+}
+
+.loc-row-detail .region-pick-btn {
+  width: 36px;
 }
 
 .loc-row-detail .gw-row {

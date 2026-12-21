@@ -65,7 +65,8 @@ official Nym Technologies release.
     Automatic/Random pills.
     - **Map view** — Locations fills the window width and remaining height. The
       map is an interactive Natural Earth 110m world map rendered as inline SVG
-      country polygons (`scripts/generate-world-map.mjs` generates
+      country polygons in a Web Mercator projection, cropped to 84°N..58°S
+      (`scripts/generate-world-map.mjs` generates
       `src/assets/world-countries.ts`), in fill mode: the SVG letterboxes into
       the full stage and dot/overlay coordinates are computed against the actual
       stage size. Pointer drag-to-pan, wheel zoom at the cursor, double-click
@@ -83,21 +84,30 @@ official Nym Technologies release.
       regions/gateways; clicking the flag/name selects the whole country. The
       Apply bar is a footer below the list only while a change is staged.
     - **Visual-first selection** — map/list clicks (country, dot, gateway,
-      region, Automatic/Random) only stage a draft selection and never touch the
-      daemon. The Apply bar appears only while a draft exists: it summarizes the
-      staged selection and offers `Cancel`, plus `Apply` when disconnected
-      (saves for the next connection) or `Apply & reconnect` when a tunnel is
-      active. Drafts survive Map/List switches and reset when switching
-      Entry/Exit or clicking the already-active Entry/Exit tab.
+      region selector, Automatic/Random) only stage a draft selection and never
+      touch the daemon. The Apply bar appears only while a draft exists: it
+      summarizes the staged selection and offers `Cancel`, plus `Apply` when
+      disconnected (saves for the next connection) or `Apply & reconnect` when
+      a tunnel is active. Drafts survive Map/List switches and reset when
+      switching Entry/Exit or clicking the already-active Entry/Exit tab.
     - **Selectable items** — the country header in the map rail and the
       flag/name part of each list row select the whole country; gateway rows and
-      selectable US-state region headers (only regions the daemon supports:
-      `country == "US"` with a real non-empty `location.region`) are clickable
-      rows themselves. Region sections are accordions: clicking a region header
-      collapses/expands its gateway list (US-state headers also stage the
-      region). There is no standalone "Whole country" row, no per-item action
-      buttons or helper lines, and active/pending choices carry "Active" /
-      "Staged" markers.
+      a selector button on every region header select regions. Region sections
+      are accordions: clicking a region header (chevron/name/count) only
+      collapses/expands its gateway list and never stages anything; the separate
+      compact target button on the right stages the region and leaves the
+      collapse state untouched.
+    - **Region selection** — for exact US states (`country == "US"`, non-"Other"
+      group where every gateway has `location.region === name`) Apply sends the
+      native `{ region: name }` node. Every other region (e.g. Moscow, city
+      groups, or "Other") is handled client-side: Apply picks a random gateway
+      from that region's current filtered (class + search) gateway group and sends
+      it as a pinned gateway through the normal `selectNode` path; a new Apply
+      rolls again, while reconnect reuses the pinned gateway. The chosen origin
+      is remembered per hop in `localStorage` (`nymlite.client-regions`) so the
+      region header and the gateway row both show "Active". There is no
+      standalone "Whole country" row, no per-item action buttons or helper lines,
+      and active/pending choices carry "Active" / "Staged" markers.
     - Class is derived from the operator's ASN (ipinfo), not the server's
       physical location. The "?" help icon next to the class filter explains
       this in a real tooltip (hover, focus or click; Escape/outside click

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -14,13 +15,14 @@ import type {
   Hop,
   SelectedNode,
 } from '../types/tauri';
-import { useApp } from '../store/app';
+import { useApp, type ClientRegionMark } from '../store/app';
 import {
   ClassFilter,
   classCounts,
   gatewayClass,
   isAutoNode,
   isCountryNode,
+  isGatewayNode,
   isRegionNode,
   isRandomNode,
   matchesFilter,
@@ -57,6 +59,7 @@ import {
   PlusIcon,
   SearchIcon,
   ServerIcon,
+  TargetIcon,
   XIcon,
 } from '../components/Icons';
 
@@ -89,8 +92,12 @@ function countryKey(code: string): string {
   return `country:${code.toLowerCase()}`;
 }
 
-function regionKey(region: string): string {
-  return `region:${region}`;
+function regionKey(countryCode: string, region: string): string {
+  return `region:${countryCode.toLowerCase()}:${region}`;
+}
+
+function gatewayRegionKey(gw: Pick<Gateway, 'location'>): string {
+  return gw.location.region || gw.location.city || 'Other';
 }
 
 function gatewayKey(id: string): string {
@@ -106,7 +113,8 @@ function nodeKey(node: SelectedNode): string {
     }`;
   }
   if (isCountryNode(node)) return countryKey(node.country.code);
-  if (isRegionNode(node)) return regionKey(node.region);
+  // The daemon resolves Region nodes inside the US only.
+  if (isRegionNode(node)) return regionKey('US', node.region);
   return gatewayKey(node.gateway.id);
 }
 
@@ -122,11 +130,29 @@ function gwMatches(gw: Gateway, q: string): boolean {
   );
 }
 
+type RegionDraft = {
+  countryCode: string;
+  name: string;
+  /** True when the daemon can resolve { region: name } natively (US state). */
+  native: boolean;
+};
+
 function summarizeSelection(
   node: SelectedNode,
   view: ReturnType<typeof resolveNode>,
   list: GatewaysByCountry[] | undefined,
+  region?: RegionDraft | null,
 ): { title: string; detail: string } {
+  if (region) {
+    const country =
+      list?.find(
+        (c) => c.country.code.toLowerCase() === region.countryCode.toLowerCase(),
+      )?.country.name ?? region.countryCode.toUpperCase();
+    return {
+      title: `${country} — ${region.name}`,
+      detail: region.native ? 'US state' : 'Random gateway in this region',
+    };
+  }
   if (isAutoNode(node)) {
     return { title: 'Automatic', detail: view.detail };
   }
@@ -245,7 +271,7 @@ type CountryGroup = {
 
 type SelectionHandlers = {
   onSelectCountry: (code: string) => void;
-  onSelectRegion: (region: string) => void;
+  onSelectRegion: (countryCode: string, name: string, native: boolean) => void;
   onSelectGateway: (gw: Gateway) => void;
 };
 
@@ -299,6 +325,7 @@ function ApplyBar({
   hop,
   draftNode,
   draftView,
+  draftRegion,
   list,
   reconnect,
   busy,
@@ -308,13 +335,14 @@ function ApplyBar({
   hop: Hop;
   draftNode: SelectedNode;
   draftView: ReturnType<typeof resolveNode>;
+  draftRegion: RegionDraft | null;
   list: GatewaysByCountry[] | undefined;
   reconnect: boolean;
   busy: boolean;
   onApply: () => void;
   onCancel: () => void;
 }) {
-  const summary = summarizeSelection(draftNode, draftView, list);
+  const summary = summarizeSelection(draftNode, draftView, list, draftRegion);
 
   return (
     <div
@@ -377,6 +405,7 @@ function LocationMapView({
   hop,
   type,
   activeKey,
+  activeRegionKey,
   shownKey,
   selectedCode,
   currentCode,
@@ -401,6 +430,7 @@ function LocationMapView({
   hop: Hop;
   type: Gateway['type'];
   activeKey: string | null;
+  activeRegionKey: string | null;
   shownKey: string | null;
   pref: ClassFilter;
   filterActive: boolean;
@@ -851,6 +881,7 @@ function LocationMapView({
             hop={hop}
             type={type}
             activeKey={activeKey}
+            activeRegionKey={activeRegionKey}
             shownKey={shownKey}
             onClose={() => setActiveCode(null)}
             onSelectCountry={onSelectCountry}
@@ -893,6 +924,7 @@ function LocationListView({
   hop,
   type,
   activeKey,
+  activeRegionKey,
   shownKey,
   pref,
   filterActive,
@@ -909,6 +941,7 @@ function LocationListView({
   hop: Hop;
   type: Gateway['type'];
   activeKey: string | null;
+  activeRegionKey: string | null;
   shownKey: string | null;
   pref: ClassFilter;
   filterActive: boolean;
@@ -1019,6 +1052,7 @@ function LocationListView({
                       hop={hop}
                       type={type}
                       activeKey={activeKey}
+                      activeRegionKey={activeRegionKey}
                       shownKey={shownKey}
                       onSelectCountry={onSelectCountry}
                       onSelectRegion={onSelectRegion}
@@ -1043,6 +1077,7 @@ function CountryPanel({
   hop,
   type,
   activeKey,
+  activeRegionKey,
   shownKey,
   onClose,
   onSelectCountry,
@@ -1053,6 +1088,7 @@ function CountryPanel({
   hop: Hop;
   type: Gateway['type'];
   activeKey: string | null;
+  activeRegionKey: string | null;
   shownKey: string | null;
   onClose: () => void;
 }) {
@@ -1121,6 +1157,7 @@ function CountryPanel({
           hop={hop}
           type={type}
           activeKey={activeKey}
+          activeRegionKey={activeRegionKey}
           shownKey={shownKey}
           onSelectCountry={onSelectCountry}
           onSelectRegion={onSelectRegion}
@@ -1136,6 +1173,7 @@ function CountryRegions({
   hop,
   type,
   activeKey,
+  activeRegionKey,
   shownKey,
   onSelectRegion,
   onSelectGateway,
@@ -1144,16 +1182,18 @@ function CountryRegions({
   hop: Hop;
   type: Gateway['type'];
   activeKey: string | null;
+  activeRegionKey: string | null;
   shownKey: string | null;
 }) {
-  const { country, filtered } = group;
+  const { country, all, filtered } = group;
   const isExit = hop === 'exit';
   const isUS = country.code.toUpperCase() === 'US';
+  const listIdBase = useId();
 
   // Group filtered gateways by region name (falling back to city/Other).
   const regions = new Map<string, Gateway[]>();
   for (const gw of filtered) {
-    const key = gw.location.region || gw.location.city || 'Other';
+    const key = gatewayRegionKey(gw);
     const arr = regions.get(key);
     if (arr) arr.push(gw);
     else regions.set(key, [gw]);
@@ -1173,105 +1213,127 @@ function CountryRegions({
 
   return (
     <>
-      {regionNames.map((name) => {
+      {regionNames.map((name, index) => {
         const gws = regions.get(name) ?? [];
-        // Regions are a US-only daemon selector and require an exact region
-        // match, so only offer them when every gateway in the group has it.
-        const regionSelectable =
+        // The daemon resolves Region selections natively only for exact US
+        // states. Every other region is selected client-side: Apply picks a
+        // random gateway from the region group and pins that gateway.
+        const allInRegion = all.filter((g) => gatewayRegionKey(g) === name);
+        const native =
           isUS &&
           name !== 'Other' &&
-          gws.every((g) => g.location.region === name);
-        const rKey = regionKey(name);
-        const regionActive = activeKey === rKey;
+          allInRegion.length > 0 &&
+          allInRegion.every((g) => g.location.region === name);
+        const rKey = regionKey(country.code, name);
+        const regionActive =
+          activeKey === rKey || activeRegionKey === rKey;
         const regionStaged = shownKey === rKey && !regionActive;
         const isCollapsed = collapsed.has(name);
+        const gatewaysId = `${listIdBase}-${index}`;
         return (
           <div
             className={`region-block ${isCollapsed ? 'collapsed' : ''}`}
             key={name}
           >
-            <button
-              type="button"
-              className={`region-head region-toggle ${
-                regionSelectable ? 'region-pick' : ''
-              } ${regionActive ? 'active' : ''} ${
+            <div
+              className={`region-head ${regionActive ? 'active' : ''} ${
                 regionStaged ? 'staged' : ''
               }`}
-              aria-expanded={!isCollapsed}
-              onClick={() => {
-                toggleRegion(name);
-                if (regionSelectable) onSelectRegion(name);
-              }}
-              title={
-                regionSelectable
-                  ? `Select ${name} as a region and collapse or expand its gateways`
-                  : `Show or hide gateways in ${name}`
-              }
             >
-              <ChevronRightIcon className="region-chevron" />
-              <span className="region-name">{name}</span>
-              <span className="badge neutral">{gws.length}</span>
-              <span className="spacer" />
-              <PickState active={regionActive} staged={regionStaged} />
-            </button>
-            {!isCollapsed &&
-              gws.map((gw) => {
-              const gKey = gatewayKey(gw.id);
-              const active = activeKey === gKey;
-              const staged = shownKey === gKey && !active;
-              const score = type === 'wg' ? gw.wgScore : gw.mxScore;
-              return (
-                <button
-                  type="button"
-                  className={`gw-row ${active ? 'active' : ''} ${
-                    staged ? 'staged' : ''
-                  }`}
-                  key={gw.id}
-                  onClick={() => onSelectGateway(gw)}
-                  title={
-                    isExit
-                      ? `Select ${gw.name} as the exit gateway`
-                      : `Select ${gw.name} as the entry gateway`
-                  }
-                >
-                  <span className="gw-main">
-                    <span className="gw-name">
-                      <span className="truncate">{gw.name}</span>
-                      <ClassBadge gw={gw} />
+              <button
+                type="button"
+                className="region-toggle"
+                aria-expanded={!isCollapsed}
+                aria-controls={gatewaysId}
+                onClick={() => toggleRegion(name)}
+                title={
+                  isCollapsed
+                    ? `Show gateways in ${name}`
+                    : `Hide gateways in ${name}`
+                }
+              >
+                <ChevronRightIcon className="region-chevron" />
+                <span className="region-name">{name}</span>
+                <span className="badge neutral">{gws.length}</span>
+                <span className="spacer" />
+                <PickState active={regionActive} staged={regionStaged} />
+              </button>
+              <button
+                type="button"
+                className={`region-pick-btn ${
+                  regionActive ? 'active' : regionStaged ? 'staged' : ''
+                }`}
+                onClick={() => onSelectRegion(country.code, name, native)}
+                aria-label={`Select ${name} as the ${hop} region`}
+                aria-pressed={regionActive}
+                title={
+                  native
+                    ? `Select ${name} as the ${hop} region`
+                    : `Select a random gateway in ${name} for the ${hop}`
+                }
+              >
+                <TargetIcon />
+              </button>
+            </div>
+            <div id={gatewaysId} hidden={isCollapsed}>
+              {gws.map((gw) => {
+                const gKey = gatewayKey(gw.id);
+                const active = activeKey === gKey;
+                const staged = shownKey === gKey && !active;
+                const score = type === 'wg' ? gw.wgScore : gw.mxScore;
+                return (
+                  <button
+                    type="button"
+                    className={`gw-row ${active ? 'active' : ''} ${
+                      staged ? 'staged' : ''
+                    }`}
+                    key={gw.id}
+                    onClick={() => onSelectGateway(gw)}
+                    title={
+                      isExit
+                        ? `Select ${gw.name} as the exit gateway`
+                        : `Select ${gw.name} as the entry gateway`
+                    }
+                  >
+                    <span className="gw-main">
+                      <span className="gw-name">
+                        <span className="truncate">{gw.name}</span>
+                        <ClassBadge gw={gw} />
+                      </span>
+                      <span className="gw-meta">
+                        <span>{gw.location.city}</span>
+                        <span className="sep">·</span>
+                        <span className="mono">{gw.id.slice(0, 10)}</span>
+                        {gw.asn && (
+                          <>
+                            <span className="sep">·</span>
+                            <span title={`ASN ${gw.asn.asn}`}>
+                              {gw.asn.name} ({gw.asn.asn})
+                            </span>
+                          </>
+                        )}
+                        {gw.wgPerformance && (
+                          <>
+                            <span className="sep">·</span>
+                            <span title="Load">
+                              load {gw.wgPerformance.load}
+                            </span>
+                            <span className="sep">·</span>
+                            <span title="Uptime over the last 24 hours">
+                              {Math.round(gw.wgPerformance.uptime24h * 100)}% up
+                            </span>
+                          </>
+                        )}
+                      </span>
                     </span>
-                    <span className="gw-meta">
-                      <span>{gw.location.city}</span>
-                      <span className="sep">·</span>
-                      <span className="mono">{gw.id.slice(0, 10)}</span>
-                      {gw.asn && (
-                        <>
-                          <span className="sep">·</span>
-                          <span title={`ASN ${gw.asn.asn}`}>
-                            {gw.asn.name} ({gw.asn.asn})
-                          </span>
-                        </>
-                      )}
-                      {gw.wgPerformance && (
-                        <>
-                          <span className="sep">·</span>
-                          <span title="Load">
-                            load {gw.wgPerformance.load}
-                          </span>
-                          <span className="sep">·</span>
-                          <span title="Uptime over the last 24 hours">
-                            {Math.round(gw.wgPerformance.uptime24h * 100)}% up
-                          </span>
-                        </>
-                      )}
+                    <span className="row gap-6" title={`Score: ${score}`}>
+                      <ScoreBars score={score} />
                     </span>
-                  </span>
-                  <span className="row gap-6" title={`Score: ${score}`}>
-                    <ScoreBars score={score} />
-                  </span>
-                  <PickState active={active} staged={staged} />
-                </button>
-              );
-            })}
+                    <PickState active={active} staged={staged} />
+                  </button>
+                );
+              })}
+            </div>
           </div>
         );
       })}
@@ -1285,7 +1347,15 @@ type DraftState = {
   hop: Hop;
   baseKey: string;
   node: SelectedNode;
+  /** Present for region choices; client-side regions resolve to a gateway. */
+  region?: RegionDraft;
 };
+
+function draftSelectionKey(draft: DraftState): string {
+  return draft.region
+    ? regionKey(draft.region.countryCode, draft.region.name)
+    : nodeKey(draft.node);
+}
 
 export function LocationsScreen({
   hop,
@@ -1301,6 +1371,8 @@ export function LocationsScreen({
   const selectExitClass = useApp((s) => s.selectExitClass);
   const ensureGatewaysForMode = useApp((s) => s.ensureGatewaysForMode);
   const loadGateways = useApp((s) => s.loadGateways);
+  const clientRegions = useApp((s) => s.clientRegions);
+  const notify = useApp((s) => s.notify);
 
   const mode = config?.vpnMode ?? 'wg';
   const type = typeForHop(mode, hop);
@@ -1379,27 +1451,47 @@ export function LocationsScreen({
   const loadingBlock = loading && !list;
   const showEmpty = !loadingBlock && !!list && groups.length === 0;
 
+  const activeKey = currentNode ? nodeKey(currentNode) : null;
+  const currentGatewayId =
+    currentNode && isGatewayNode(currentNode) ? currentNode.gateway.id : null;
+  const markedRegion = clientRegions[hop];
+  const activeRegionMark =
+    markedRegion &&
+    currentGatewayId &&
+    markedRegion.gatewayId === currentGatewayId
+      ? markedRegion
+      : null;
+  const activeRegionKey =
+    currentNode && isRegionNode(currentNode)
+      ? regionKey('US', currentNode.region)
+      : activeRegionMark
+        ? regionKey(activeRegionMark.countryCode, activeRegionMark.region)
+        : null;
+
   // A draft is only live while the active selection it was based on remains.
-  const activeDraftNode =
+  const activeDraft =
     draft !== null &&
     draft.hop === hop &&
     currentNode !== null &&
     draft.baseKey === nodeKey(currentNode) &&
-    nodeKey(draft.node) !== draft.baseKey
-      ? draft.node
+    draftSelectionKey(draft) !== activeKey &&
+    draftSelectionKey(draft) !== activeRegionKey
+      ? draft
       : null;
 
   // Keep showing the staged selection while the apply request is in flight.
-  const draftNode =
-    applying && draft && draft.hop === hop ? draft.node : activeDraftNode;
+  const shownDraft =
+    applying && draft && draft.hop === hop ? draft : activeDraft;
+  const draftNode = shownDraft ? shownDraft.node : null;
+  const draftRegion = shownDraft?.region ?? null;
 
   const shownNode = draftNode ?? currentNode;
   const shownView = useMemo(
     () => (shownNode ? resolveNode(shownNode, list) : null),
     [shownNode, list],
   );
-  const activeKey = currentNode ? nodeKey(currentNode) : null;
-  const shownKey = shownNode ? nodeKey(shownNode) : null;
+  const shownKey = shownDraft ? draftSelectionKey(shownDraft) : activeKey;
+  const selectedCode = draftRegion?.countryCode ?? shownView?.countryCode ?? null;
 
   const selectedAuto = shownNode !== null && isAutoNode(shownNode);
   const selectedRandom = shownNode !== null && isRandomNode(shownNode);
@@ -1409,10 +1501,13 @@ export function LocationsScreen({
     tunnel !== null &&
     ('connected' in tunnel || 'connecting' in tunnel);
 
+  const isActiveSelectionKey = (key: string) =>
+    key === activeKey || key === activeRegionKey;
+
   const stageNode = (node: SelectedNode) => {
     if (!currentNode || applying) return;
     const baseKey = nodeKey(currentNode);
-    if (nodeKey(node) === baseKey) {
+    if (isActiveSelectionKey(nodeKey(node))) {
       setDraft(null);
       return;
     }
@@ -1435,8 +1530,23 @@ export function LocationsScreen({
     stageNode({ country: { code } });
   };
 
-  const handleSelectRegion = (region: string) => {
-    stageNode({ region });
+  const handleSelectRegion = (
+    countryCode: string,
+    name: string,
+    native: boolean,
+  ) => {
+    if (!currentNode || applying) return;
+    const key = regionKey(countryCode, name);
+    if (isActiveSelectionKey(key)) {
+      setDraft(null);
+      return;
+    }
+    setDraft({
+      hop,
+      baseKey: nodeKey(currentNode),
+      node: { region: name },
+      region: { countryCode, name, native },
+    });
   };
 
   const handleSelectGateway = (gw: Gateway) => {
@@ -1444,9 +1554,44 @@ export function LocationsScreen({
   };
 
   const applyDraft = async () => {
-    if (!activeDraftNode || applying) return;
+    if (!activeDraft || applying) return;
     setApplying(true);
-    const ok = await selectNode(hop, activeDraftNode);
+    let node: SelectedNode = activeDraft.node;
+    let regionMark: ClientRegionMark | null = null;
+    const region = activeDraft.region;
+    if (region) {
+      if (region.native) {
+        node = { region: region.name };
+      } else {
+        const countryGroup = groups.find(
+          (g) =>
+            g.country.code.toLowerCase() === region.countryCode.toLowerCase(),
+        );
+        const candidates = countryGroup
+          ? countryGroup.filtered.filter(
+              (gw) => gatewayRegionKey(gw) === region.name,
+            )
+          : [];
+        if (candidates.length === 0) {
+          setApplying(false);
+          notify({
+            kind: 'warn',
+            text: `No matching gateways in ${region.name} for the current filters.`,
+          });
+          return;
+        }
+        // Client-side regions pin a random gateway from the region's
+        // (filtered) gateway group; a new Apply rolls again.
+        const gw = candidates[Math.floor(Math.random() * candidates.length)];
+        node = { gateway: { id: gw.id } };
+        regionMark = {
+          gatewayId: gw.id,
+          countryCode: region.countryCode,
+          region: region.name,
+        };
+      }
+    }
+    const ok = await selectNode(hop, node, regionMark);
     setApplying(false);
     if (ok) setDraft(null);
   };
@@ -1470,6 +1615,7 @@ export function LocationsScreen({
         hop={hop}
         draftNode={draftNode}
         draftView={shownView}
+        draftRegion={draftRegion}
         list={list}
         reconnect={tunnelActive}
         busy={applying}
@@ -1622,8 +1768,9 @@ export function LocationsScreen({
           hop={hop}
           type={type}
           activeKey={activeKey}
+          activeRegionKey={activeRegionKey}
           shownKey={shownKey}
-          selectedCode={shownView?.countryCode ?? null}
+          selectedCode={selectedCode}
           currentCode={activeView?.countryCode ?? null}
           selectedAuto={selectedAuto}
           selectedRandom={selectedRandom}
@@ -1645,6 +1792,7 @@ export function LocationsScreen({
           hop={hop}
           type={type}
           activeKey={activeKey}
+          activeRegionKey={activeRegionKey}
           shownKey={shownKey}
           pref={pref}
           filterActive={filterActive}

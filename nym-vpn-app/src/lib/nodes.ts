@@ -45,7 +45,9 @@ export function isPinnedGateway(
   return typeof node === 'object' && node !== null && 'gateway' in node;
 }
 
-export function isGatewayNode(node: SelectedNode): boolean {
+export function isGatewayNode(
+  node: SelectedNode,
+): node is { gateway: { id: string } } {
   return isPinnedGateway(node);
 }
 

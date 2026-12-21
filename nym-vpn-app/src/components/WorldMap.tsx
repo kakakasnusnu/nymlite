@@ -3,15 +3,15 @@ import { WORLD_COUNTRIES } from '../assets/world-countries';
 import {
   FULL_VIEW,
   MAP_HEIGHT,
-  MAP_LAT_TOP,
   MAP_WIDTH,
+  latToPxY,
+  lonToPxX,
   viewBoxAttr,
   type MapView,
 } from '../lib/map';
 
 const GRID_LATS = [-30, 0, 30, 60];
 const GRID_LONS = [-150, -120, -90, -60, -30, 0, 30, 60, 90, 120, 150];
-const SCALE = MAP_WIDTH / 360; // px per degree in SVG units
 
 /**
  * World map backdrop. By default the frame keeps the SVG's aspect ratio so
@@ -82,7 +82,7 @@ export function WorldMap({
         </g>
         <g className="wm-grid">
           {GRID_LATS.map((lat) => {
-            const y = (MAP_LAT_TOP - lat) * SCALE;
+            const y = latToPxY(lat);
             return (
               <line
                 key={`lat-${lat}`}
@@ -94,7 +94,7 @@ export function WorldMap({
             );
           })}
           {GRID_LONS.map((lon) => {
-            const x = (lon + 180) * SCALE;
+            const x = lonToPxX(lon);
             return (
               <line
                 key={`lon-${lon}`}

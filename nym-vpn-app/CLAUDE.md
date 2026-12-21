@@ -23,8 +23,8 @@ only as historical reference.
     reconnecting/offline action), Disconnecting…, Connection failed, Offline;
     tooltip carries daemon and error detail.
   - World map: `scripts/generate-world-map.mjs` downloads Natural Earth 110m
-    admin-0 countries and writes `src/assets/world-countries.ts` (equirectangular
-    SVG paths, one per country). `src/components/WorldMap.tsx` renders them as
+    admin-0 countries and writes `src/assets/world-countries.ts` (Web Mercator
+    SVG paths cropped to 84°N..58°S, one per country; ~1.50:1 aspect). `src/components/WorldMap.tsx` renders them as
     inline SVG with hover/selected country highlighting and an optional
     `availableCountries` set (countries with matching gateways in Locations are
     brighter); projections, view clamping and zoom math live in `src/lib/map.ts`,
@@ -50,23 +50,38 @@ only as historical reference.
       chevron button (`loc-row-toggle`) expands/collapses inline details, while
       the flag/name button (`loc-row-pick`) selects the whole country. The
       Apply bar is a footer below the list only while a draft is staged.
-    - **Draft + Apply**: clicking a country/dot, gateway row, region header, or
-      Automatic/Random pill only stages a `DraftState` in `LocationsScreen`
-      (visual-first; no daemon call, no reconnect). `ApplyBar` renders only
-      when a draft exists: summarizes the staged selection with `Cancel`,
-      `Apply` (saves for the next connection when disconnected) or
-      `Apply & reconnect` (calls `selectNode` when a tunnel is active/connecting).
-      Drafts survive Map↔List and reset on Entry↔Exit switches or clicking the
-      already-active Entry/Exit tab (`changeHop`). `selectNode` returns a
-      boolean so a failed apply keeps the draft.
-    - **Regions are accordions**: clicking any region header toggles its
-      gateway list (`collapsed` set in `CountryRegions`, expanded by default);
-      the chevron rotates with `aria-expanded`. Region selection is **US-only**:
-      selectable region headers (staging `{ region }` as well as toggling) render
-      only for `country.code === "US"` groups where every gateway has a non-empty
-      `location.region === name` (the daemon hard-codes `Country("US")` for
-      `Region`). Everywhere else (e.g. Moscow) region names are plain toggle
-      headers and the selectable choices are the whole country or gateways.
+    - **Draft + Apply**: clicking a country/dot, gateway row, region selector
+      control, or Automatic/Random pill only stages a `DraftState` in
+      `LocationsScreen` (visual-first; no daemon call, no reconnect).
+      `DraftState.region` carries `{ countryCode, name, native }` for region
+      drafts. `ApplyBar` renders only when a draft exists: summarizes the staged
+      selection with `Cancel`, `Apply` (saves for the next connection when
+      disconnected) or `Apply & reconnect` (calls `selectNode` when a tunnel is
+      active/connecting). Drafts survive Map↔List and reset on Entry↔Exit
+      switches or clicking the already-active Entry/Exit tab (`changeHop`).
+      `selectNode` returns a boolean so a failed apply keeps the draft.
+    - **Regions are accordions + selector**: clicking any region header
+      (chevron/name/count, `region-toggle`) only expands/collapses its gateway
+      list (`collapsed` set in `CountryRegions`, expanded by default; chevron
+      rotates with `aria-expanded`) and never stages anything. A separate compact
+      target button (`region-pick-btn` with `TargetIcon`) on every region header
+      stages the region without changing the collapse state.
+    - **Region selection (native or client-side)**: if the group is an exact US
+      state (`country.code === "US"`, `name !== "Other"`, and every gateway in
+      that region group has `location.region === name`), Apply sends the native
+      `{ region: name }` node (the daemon hard-codes `Country("US")` for
+      `Region`). Every other region (non-US, city groups, `"Other"`) is handled
+      client-side: at Apply, pick a random gateway from that region group within
+      the current filtered gateway list (class filter + search) and send it as a
+      pinned `{ gateway: { id } }` through `selectNode`; no candidates shows a
+      notice and keeps the draft. A new Apply re-rolls; reconnect reuses the
+      pinned gateway. `selectNode(hop, node, regionMark?)` stores a
+      `ClientRegionMark { gatewayId, countryCode, region }` in the store
+      (`clientRegions`, persisted per hop in `localStorage`
+      `nymlite.client-regions`) on success (or clears it for any non-client-region
+      selection, including Refresh). While the active gateway matches the mark,
+      the region header shows "Active" and the gateway row also shows "Active"
+      (Option A).
     - **Whole country + no per-item CTAs**: there is no standalone "Whole
       country" row. The map rail country header (`panel-pick` in
       `CountryPanel`) and the list row's flag/name button (`loc-row-pick`)
