@@ -1,0 +1,5 @@
+Nouveautés :
+- Expiration des identifiants
+- Lecture du code QR pour les identifiants
+- Lien kill switch
+- Améliorations de l'interface utilisateur

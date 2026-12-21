@@ -1,0 +1,7 @@
+Nouveautés :
+- Configuration du compte : prise en charge de la création et de l'inscription de compte dans l'application.
+- Intégration Privy : liez vos comptes facilement grâce au nouveau support Privy.
+- Réglage du mixnet : nouvelle interface pour affiner vos paramètres de confidentialité et de connexion.
+- Correctifs de stabilité : résolution des problèmes de VPN Always-On après les redémarrages système et correction des plantages de l'application.
+- Meilleure connectivité : architecture VPN améliorée pour des reconnexions plus fiables et dynamiques, et interface des informations de compte mise à jour.
+- Mise à jour du workflow de traduction.

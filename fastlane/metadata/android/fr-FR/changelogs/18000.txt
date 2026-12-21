@@ -1,0 +1,3 @@
+Nouveautés :
+- Corrections de plantages et améliorations de la stabilité
+- Ajustements dans la navigation

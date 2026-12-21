@@ -1,0 +1,4 @@
+Có gì mới:
+- Sử dụng DoH (DNS qua HTTPS) và DoT (DNS qua TLS) để tăng cường khả năng chặn quảng cáo 
+- Loại bỏ Google khỏi tính năng tạo tài khoản trong ứng dụng Android 
+- Khắc phục lỗi trình phân giải hệ thống Hickory bị treo

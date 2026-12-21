@@ -1,0 +1,2 @@
+Nouveautés :
+- Correction pour les changements d'API

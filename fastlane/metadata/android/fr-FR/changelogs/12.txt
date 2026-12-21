@@ -1,0 +1,4 @@
+Nouveautés :
+- Ajout du fractionnement ABI pour l'optimisation de la taille de l'APK
+- Ajout d'un test de fumée
+- Correction du bug de minification

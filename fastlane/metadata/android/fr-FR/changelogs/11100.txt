@@ -1,0 +1,4 @@
+Nouveautés :
+- Amélioration de la batterie
+- Correction d'un bug du scanner de QR
+- Corrections et améliorations diverses

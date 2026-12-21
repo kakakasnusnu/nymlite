@@ -1,0 +1,4 @@
+Nouveautés :
+- Correction du bug d'animation de navigation
+- Correction des bugs de l'écran des identifiants
+- Correction de l'API et de la recherche de la liste des pays

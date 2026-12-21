@@ -1,0 +1,5 @@
+Nouveautés :
+- Détails de la sélection de passerelle
+- Optimisation de la consommation de données
+- Corrections de synchronisation des tuiles
+- Autres corrections de bugs et améliorations

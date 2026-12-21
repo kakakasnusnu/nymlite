@@ -1,0 +1,13 @@
+Tự động kết nối sau khi đổi phiếu miễn phí hoặc sau khi đăng nhập bằng mã QR. Tính năng này được bật theo mặc định, nhưng bạn có thể tắt nó đi.
+
+Tính năng tìm kiếm mới trong phần Cài đặt.
+
+Xem địa chỉ IP xuất khi đang kết nối, cùng với các chỉ báo giúp phát hiện bất kỳ cài đặt nào khác với mặc định.
+
+Màn hình Điều chỉnh mixnet được làm mới để đồng bộ với các ứng dụng khác của chúng tôi, với thanh trượt lưu lượng liên tục từ 0,7 đến 2 Mbps.
+
+Quá trình chuyển đổi trạng thái kết nối diễn ra mượt mà hơn.
+
+Đã khắc phục lỗi ứng dụng bị treo khi bật/tắt tính năng Chặn quảng cáo và trình theo dõi.
+
+Kết nối nhanh hơn, đáng tin cậy hơn nhờ cơ chế thử lại thông minh hơn trên các địa chỉ API.

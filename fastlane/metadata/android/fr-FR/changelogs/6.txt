@@ -1,0 +1,4 @@
+Nouveautés :
+- Ajout de l'écran des logs
+- Amélioration de l'affichage du statut VPN
+- Ajout de Sentry

@@ -1,0 +1,2 @@
+Nouveautés :
+- Amélioration de la fiabilité de la connexion

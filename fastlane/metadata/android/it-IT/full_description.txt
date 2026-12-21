@@ -1,0 +1,64 @@
+NymVPN: la VPN più privata al mondo. Una dVPN svizzera sicura, decentralizzata, anonima e senza log. Velocità di WireGuard, anonimato tramite Noise Generating Mixnet. Nessuna iscrizione via e-mail. Nessuna pubblicità.
+
+<b>7 giorni di prova VPN gratuita</b>
+
+Prova gratuitamente per 7 giorni, senza impegno.
+
+<b>Privacy by design</b>
+
+La maggior parte delle VPN dichiara una politica “no logs”: possono registrare i log, ma promettono di non farlo. Le VPN gratuite ti tracciano per vendere i tuoi dati. L’architettura di NymVPN rende impossibili i log di traffico significativi: nessun singolo server vede allo stesso tempo chi sei e cosa fai. Neanche Nym può collegare la tua identità alla tua attività.
+
+<b>Due modalità VPN, un’unica app</b>
+
+• Modalità dVPN: dVPN a 2 hop basata su AmneziaWG (WireGuard). Streaming e navigazione veloci su una rete decentralizzata.
+
+• Modalità Mixnet: Noise Generating Mixnet a 5 hop, un successore di Tor più privato. Mescola il traffico con quello di altri utenti, aggiunge rumore e traffico di copertura. La VPN per consumatori più anonima. Perfetta per criptovalute, e-mail e messaggistica privata come Signal.
+
+<b>Perché NymVPN è diversa</b>
+
+• Architettura zero-knowledge: la tua identità rimane invisibile anche a Nym
+• Nessun log per architettura: la rete non può conservare log di traffico significativi
+• Rete proxy decentralizzata: nessun server centrale da compromettere
+• Giurisdizione svizzera: fuori dai 14 Eyes, leggi rigorose sulla privacy
+• Protocolli WireGuard e Mixnet
+• Nessuna registrazione tramite e-mail: creazione di account anonimo
+• Completamente open source, verificato da ricercatori indipendenti
+• Oltre 70 paesi: rete globale di server per lo streaming e l’accesso
+• Fino a 10 dispositivi su un unico account
+
+<b>Funzioni di privacy e sicurezza</b>
+
+• Kill switch (VPN sempre attiva): interruzione automatica del traffico se la VPN si disconnette
+• Resistenza alla censura: aggira il blocco delle VPN con QUIC e AmneziaWG
+• Crittografia onion a più livelli
+• Selezione del server di entrata e di uscita
+• Split tunneling: instrada solo le app selezionate attraverso la VPN
+• DNS personalizzato: utilizza qualsiasi server DNS di cui ti fidi
+• Blocco pubblicità con tecnologia Brave
+
+<b>Cosa puoi fare con NymVPN</b>
+
+• Naviga in modo anonimo senza lasciare tracce
+• Crittografa il tuo traffico sulle reti Wi-Fi pubbliche in aeroporti, bar e hotel
+• Aggira la censura su Internet nelle regioni soggette a restrizioni
+• Proteggi le comunicazioni sensibili per il giornalismo e l’attivismo
+• Impedisci agli ISP di tracciare la tua navigazione per la pubblicità mirata
+• Blocca siti dannosi, tracker e pubblicità
+
+<b>Privacy svizzera by design</b>
+
+NymVPN opera secondo la legislazione svizzera: al di fuori dell’alleanza di sorveglianza «14 Eyes», con diritti alla privacy tutelati dalla Costituzione e senza obbligo di conservazione dei dati. Grazie alla nostra architettura decentralizzata e senza log, i tuoi dati sono protetti sia dalla legge sia dalla progettazione.
+
+<b>Realizzato da crittografi accademici</b>
+
+NymVPN è sviluppato da Nym, di cui si fidano giornalisti, attivisti e utenti attenti alla privacy in tutto il mondo. Protocolli open source, verificati da ricercatori di sicurezza indipendenti.
+
+<b>Cosa non facciamo</b>
+
+• Non chiediamo né e-mail né nome
+• Non possiamo tracciare i siti che visiti
+• Non possiamo vendere, condividere o affittare i tuoi dati
+
+<b>Inizia</b>
+
+Scarica NymVPN, crea un account anonimo senza e-mail né nome e inizia a navigare in privato.

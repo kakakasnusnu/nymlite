@@ -1,0 +1,259 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+    <id>net.nymtech.NymVPN</id>
+    <name>NymVPN</name>
+    <url type="homepage">https://nymtech.net/</url>
+    <developer id="net.nymtech">
+        <name>Nym Technologies SA</name>
+    </developer>
+    <summary>Decentralized, no-logs Swiss dVPN</summary>
+    <metadata_license>MIT</metadata_license>
+    <project_license>GPL-3.0-only</project_license>
+    <description>
+        <p>
+            NymVPN is a decentralized VPN powered by the Noise Generating Mixnet.
+            It protects not just your traffic but your metadata: the patterns of who
+            you talk to, when, and from where. No single server sees who you are and
+            what you do, so there are no meaningful traffic logs to keep or hand over.
+        </p>
+        <p>Two modes, one app:</p>
+        <ul>
+            <li><em>dVPN mode</em>: 2-hop WireGuard (AmneziaWG) for fast streaming and browsing on a decentralized network.</li>
+            <li><em>Mixnet mode</em>: 5-hop routing through the Noise Generating Mixnet, a more private successor to Tor, with cover traffic to defeat traffic analysis. Ideal for crypto, email, and messaging.</li>
+        </ul>
+        <p>What you get:</p>
+        <ul>
+            <li>Anonymous accounts: no email, no name</li>
+            <li>Pay with crypto or cash; zero-knowledge credentials delink your payment from your VPN use</li>
+            <li>Anti-censorship technology: beat VPN blocking with QUIC, AmneziaWG, and more</li>
+            <li>Swiss jurisdiction, outside the 14 Eyes</li>
+            <li>Fully open source, independently audited</li>
+            <li>70+ countries, with entry and exit server selection</li>
+            <li>Kill switch, custom DNS, split tunneling, and an ad and tracker blocker powered by Brave</li>
+        </ul>
+        <p>
+            NOTE: This package provides the <em>client</em> application only.
+            The VPN also needs the daemon, <code>nym-vpnd</code>, installed and running:
+        </p>
+        <ul>
+            <li>deb package (set up the Nym deb repository first): <code>nym-vpnd</code></li>
+            <li>AUR packages: <code>nym-vpnd</code> and <code>nym-vpnd-bin</code></li>
+        </ul>
+        <p>For more details, see https://nym.com/en/download/linux</p>
+    </description>
+    <releases>
+        <release version="2026.17.0" date="2026-12-03">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.17.0</url>
+        </release>
+        <release version="2026.16.0" date="2026-11-18">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.16.0</url>
+        </release>
+        <release version="2026.16.0" date="2026-11-18">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.16.0</url>
+        </release>
+        <release version="2026.15.0" date="2026-11-05">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.15.0</url>
+        </release>
+        <release version="2026.14.0" date="2026-10-21">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.14.0</url>
+        </release>
+        <release version="2026.13.0" date="2026-10-09">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.13.0</url>
+        </release>
+        <release version="2026.12.4" date="2026-09-16">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.12.4</url>
+        </release>
+        <release version="2026.12.2" date="2026-08-25">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.12.2</url>
+        </release>
+        <release version="2026.12.1" date="2026-08-22">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.12.1</url>
+        </release>
+        <release version="2026.11.0" date="2026-07-10">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-v2026.11.0</url>
+        </release>
+        <release version="2026.10.0" date="2026-06-09">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v2026.10.0</url>
+        </release>
+        <release version="1.30.0" date="2026-05-29">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.30.0</url>
+        </release>
+        <release version="1.29.4" date="2026-05-07">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.29.4</url>
+        </release>
+        <release version="1.29.3" date="2026-05-04">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.29.3</url>
+        </release>
+        <release version="1.29.2" date="2026-05-01">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.29.2</url>
+        </release>
+        <release version="1.29.0" date="2026-04-29">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.29.0</url>
+        </release>
+        <release version="1.28.0" date="2026-04-14">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.28.0</url>
+        </release>
+        <release version="1.27.0" date="2026-03-31">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.27.0</url>
+        </release>
+        <release version="1.26.0" date="2026-03-17">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.26.0</url>
+        </release>
+        <release version="1.25.0" date="2026-03-02">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.25.0</url>
+        </release>
+        <release version="1.24.0" date="2026-02-17">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.24.0</url>
+        </release>
+        <release version="1.23.0" date="2026-02-02">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.23.0</url>
+        </release>
+        <release version="1.22.0" date="2026-01-16">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.22.0</url>
+        </release>
+        <release version="1.22.0" date="2026-01-16">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.22.0-kiwi</url>
+        </release>
+        <release version="1.21.0" date="2025-12-18">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.21.0</url>
+        </release>
+        <release version="1.20.3" date="2025-12-09">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.20.3</url>
+        </release>
+        <release version="1.20.0" date="2025-12-02">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.20.0</url>
+        </release>
+        <release version="1.19.0" date="2025-11-19">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.19.0</url>
+        </release>
+        <release version="1.18.0" date="2025-11-03">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.18.0</url>
+        </release>
+        <release version="1.17.1" date="2025-10-20">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.17.1</url>
+        </release>
+        <release version="1.17.0" date="2025-10-17">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.17.0</url>
+        </release>
+        <release version="1.16.0" date="2025-09-26">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.16.0</url>
+        </release>
+        <release version="1.15.0" date="2025-09-10">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.15.0</url>
+        </release>
+        <release version="1.14.0" date="2025-08-26">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.14.0</url>
+        </release>
+        <release version="1.13.0" date="2025-07-30">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.13.0</url>
+        </release>
+        <release version="1.12.0" date="2025-07-18">
+            <url type="details">https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.12.0</url>
+        </release>
+        <release version="1.11.0" date="2025-06-18">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.11.0
+            </url>
+        </release>
+        <release version="1.10.0" date="2025-06-03">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.10.0
+            </url>
+        </release>
+        <release version="1.9.0" date="2025-05-20">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.9.0
+            </url>
+        </release>
+        <release version="1.8.0" date="2025-04-25">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.8.0
+            </url>
+        </release>
+        <release version="1.7.0" date="2025-04-10">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.7.0
+            </url>
+        </release>
+        <release version="1.6.0" date="2025-03-26">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.6.0
+            </url>
+        </release>
+        <release version="1.5.1" date="2025-03-21">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.5.1
+            </url>
+        </release>
+        <release version="1.5.0" date="2025-03-12">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.5.0
+            </url>
+        </release>
+        <release version="1.4.0" date="2025-02-27">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.4.0
+            </url>
+        </release>
+        <release version="1.3.0" date="2025-02-12">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.3.0
+            </url>
+        </release>
+        <release version="1.1.0" date="2024-12-12">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.1.0
+            </url>
+        </release>
+        <release version="1.0.0" date="2024-11-29">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v1.0.0
+            </url>
+        </release>
+        <release version="0.2.3" date="2024-10-11">
+            <url type="details">
+                https://github.com/nymtech/nym-vpn-client/releases/tag/nym-vpn-app-v0.2.3
+            </url>
+        </release>
+    </releases>
+    <launchable type="desktop-id">net.nymtech.NymVPN.desktop</launchable>
+    <screenshots>
+        <screenshot type="default">
+            <image>
+                https://raw.githubusercontent.com/nymtech/nym-vpn-client/e33568f/nym-vpn-app/.pkg/screenshots/home-connected.png
+            </image>
+            <caption>Connect in dVPN or Mixnet mode and choose your entry and exit servers</caption>
+        </screenshot>
+        <screenshot>
+            <image>
+                https://raw.githubusercontent.com/nymtech/nym-vpn-client/e33568f/nym-vpn-app/.pkg/screenshots/profiles.png
+            </image>
+            <caption>Connect quickly with a profile tuned for speed, anonymity, or variety</caption>
+        </screenshot>
+        <screenshot>
+            <image>
+                https://raw.githubusercontent.com/nymtech/nym-vpn-client/e33568f/nym-vpn-app/.pkg/screenshots/settings.png
+            </image>
+            <caption>Manage privacy settings including the kill switch and ad blocker</caption>
+        </screenshot>
+        <screenshot>
+            <image>
+                https://raw.githubusercontent.com/nymtech/nym-vpn-client/e33568f/nym-vpn-app/.pkg/screenshots/anti-censorship.png
+            </image>
+            <caption>Get past VPN blocking with anti-censorship bridges and traffic obfuscation</caption>
+        </screenshot>
+        <screenshot>
+            <image>
+                https://raw.githubusercontent.com/nymtech/nym-vpn-client/e33568f/nym-vpn-app/.pkg/screenshots/mixnet-tuning.png
+            </image>
+            <caption>Tune Mixnet cover traffic and packet mixing to balance speed and anonymity</caption>
+        </screenshot>
+        <screenshot>
+            <image>
+                https://raw.githubusercontent.com/nymtech/nym-vpn-client/e33568f/nym-vpn-app/.pkg/screenshots/dns.png
+            </image>
+            <caption>Add custom DNS servers for ad-blocking, filtering, or a preferred provider</caption>
+        </screenshot>
+    </screenshots>
+    <content_rating type="oars-1.1"/>
+</component>

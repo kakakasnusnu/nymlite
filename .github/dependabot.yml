@@ -1,0 +1,119 @@
+version: 2
+multi-ecosystem-groups:
+  # tauri requires JS and Rust packages on the same major/minor,
+  # so both sides are bumped together in one PR
+  tauri:
+    schedule:
+      interval: weekly
+    assignees:
+      - "agentpietrucha"
+    milestone: 6
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - "/"
+      - "/.github/actions/*"
+    schedule:
+      interval: weekly
+    assignees:
+      - "pronebird"
+    milestone: 6
+  - package-ecosystem: bundler
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    assignees:
+      - "pronebird"
+    milestone: 6
+  - package-ecosystem: gradle
+    directory: /nym-vpn-android
+    assignees:
+      - "mrkiwi"
+    schedule:
+      interval: weekly
+    milestone: 6
+    groups:
+      patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+  - package-ecosystem: swift
+    directory: /nym-vpn-apple
+    schedule:
+      interval: weekly
+    milestone: 6
+    assignees:
+      - "pronebird"
+  - package-ecosystem: cargo
+    directory: /nym-vpn-core
+    assignees:
+      - "pronebird"
+      - "neacsu"
+    schedule:
+      interval: weekly
+    milestone: 6
+    ignore:
+      - dependency-name: "nym-*"
+    groups:
+      patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+  # - package-ecosystem: cargo
+  #   directory: /nym-vpn-app/src-tauri
+  #   assignees:
+  #     - "agentpietrucha"
+  #   schedule:
+  #     interval: weekly
+  #   milestone: 6
+  #   groups:
+  #     patch-updates:
+  #       patterns:
+  #         - "*"
+  #       update-types:
+  #         - "patch"
+  - package-ecosystem: npm
+    directory: /nym-vpn-app
+    assignees:
+      - "agentpietrucha"
+    schedule:
+      interval: weekly
+    milestone: 6
+    ignore:
+      # updated by the tauri multi-ecosystem group
+      - dependency-name: "@tauri-apps/*"
+    groups:
+      patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+  - package-ecosystem: npm
+    directory: /.github/indexer
+    assignees:
+      - "mfahampshire"
+    schedule:
+      interval: weekly
+    ignore:
+      # a git tag pin, re-pinned by hand with each package release
+      - dependency-name: "@nymproject/retrieval-indexer"
+    groups:
+      patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+  - package-ecosystem: npm
+    directory: /nym-vpn-app
+    multi-ecosystem-group: tauri
+    patterns:
+      - "@tauri-apps/*"
+  - package-ecosystem: cargo
+    directory: /nym-vpn-app/src-tauri
+    multi-ecosystem-group: tauri
+    patterns:
+      - "tauri"
+      - "tauri-*"

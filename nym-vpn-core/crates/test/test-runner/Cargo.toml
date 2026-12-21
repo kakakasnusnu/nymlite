@@ -1,0 +1,47 @@
+[package]
+name = "test-runner"
+description = "Runs inside the VM where the Nym VPN app is being tested"
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+dirs = { workspace = true }
+futures = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+rand = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
+surge-ping = { workspace = true }
+tarpc = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = [
+    "process",
+    "fs",
+    "net",
+    "rt-multi-thread",
+    "macros",
+] }
+tokio-serial = { workspace = true }
+tokio-util = { workspace = true, features = ["codec"] }
+
+test-rpc = { workspace = true }
+nym-ipc = { workspace = true }
+nym-vpn-proto = { workspace = true, features = ["rpc_client"] }
+nym-vpn-lib-types = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user", "net"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rs-release = { workspace = true }

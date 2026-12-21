@@ -1,0 +1,83 @@
+name: publish-nym-vpn-android
+
+# Bundle-only: uploads the .aab
+on:
+  workflow_call:
+    inputs:
+      track:
+        type: string
+        default: "none"
+      play_artifact_name:
+        description: "The name of the Play Store artifact (aab)"
+        type: string
+        required: false
+        default: ""
+    secrets:
+      ANDROID_SERVICE_ACCOUNT_JSON:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  UPLOAD_DIR_ANDROID: android_artifacts_play
+  RELEASE_NOTES: ""
+
+jobs:
+  publish-play:
+    runs-on: arc-linux-latest
+    timeout-minutes: 30
+    env:
+      RUBYOPT: "-rresolv-replace"
+      BUNDLE_TIMEOUT: "120"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup ruby
+        uses: ruby/setup-ruby@7eaac3fe3108dfb746bef3a3c1a21344d57923c7 # v1.348.0
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+
+      - name: Create service_account.json
+        id: createServiceAccount
+        working-directory: nym-vpn-android
+        env:
+          ANDROID_SERVICE_ACCOUNT_JSON: ${{ secrets.ANDROID_SERVICE_ACCOUNT_JSON }}
+        run: |
+          printf '%s' "$ANDROID_SERVICE_ACCOUNT_JSON" > service_account.json
+
+      - name: Install fastlane
+        working-directory: nym-vpn-android
+        run: bundle install
+
+      - name: Set locale (for Fastlane)
+        run: |
+          echo "LC_ALL=C.utf8" >> $GITHUB_ENV
+          echo "LANG=C.utf8" >> $GITHUB_ENV
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.UPLOAD_DIR_ANDROID }}
+
+      - name: Distribute app to fastlane track ${{ inputs.track }} 🚀
+        env:
+          FASTLANE_OPT_OUT_USAGE: "YES"
+          ARTIFACT_FILE: ${{ inputs.play_artifact_name }}
+          TRACK: ${{ inputs.track }}
+        run: |
+          if [ -z "$ARTIFACT_FILE" ]; then
+            echo "::error:: No artifact file specified!"
+            exit 1
+          fi
+
+          echo "🚀 Uploading app bundle to Google Play Store... (track=$TRACK)"
+
+          bundle exec fastlane supply --aab "$ARTIFACT_FILE" \
+            --track "$TRACK" \
+            --skip_upload_aab false \
+            --skip_upload_metadata true \
+            --skip_upload_images true \
+            --skip_upload_screenshots true \
+            --skip_upload_changelogs true

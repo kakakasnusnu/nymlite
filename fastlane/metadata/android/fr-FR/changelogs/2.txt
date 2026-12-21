@@ -1,0 +1,3 @@
+Nouveautés :
+- Correction de Proguard
+- Mise à jour de l'interface

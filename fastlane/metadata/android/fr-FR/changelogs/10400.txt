@@ -1,0 +1,4 @@
+Nouveautés :
+- Amélioration de la journalisation vers un fichier
+- Correctifs de bugs
+- Autres optimisations et améliorations

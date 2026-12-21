@@ -1,0 +1,4 @@
+Nouveautés :
+- Sélection individuelle des passerelles
+- Correctifs de bugs
+- Améliorations d'optimisation

@@ -1,0 +1,5 @@
+Ce qui change :
+- Ajout des détails du nœud dans les paramètres rapides et nouvel écran de compte
+- Introduction du split tunneling bi-mode sur Android
+- Interface des paramètres, confidentialité, censure et navigation mise à jour
+- Amélioration de la stabilité de la connexion et de la gestion des erreurs

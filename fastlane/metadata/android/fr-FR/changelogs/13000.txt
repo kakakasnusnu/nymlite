@@ -1,0 +1,4 @@
+Nouveautés :
+- Correctifs de bugs du logger
+- Amélioration de la stabilité
+- Messages de mise à jour du client

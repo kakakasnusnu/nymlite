@@ -1,0 +1,150 @@
+name: sign-st-driver-windows
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      SSL_COM_USERNAME:
+        required: true
+      SSL_COM_PASSWORD:
+        required: true
+      SSL_COM_TOTP_SECRET:
+        required: true
+    outputs:
+      UPLOAD_DIR_WINDOWS:
+        value: ${{ jobs.sign-cab.outputs.UPLOAD_DIR_WINDOWS }}
+
+permissions:
+  contents: read
+
+env:
+  UPLOAD_DIR_WINDOWS: signed-st-driver
+
+jobs:
+  build-driver:
+    uses: ./.github/workflows/build-st-driver-windows.yml
+
+  sign-cab:
+    needs: build-driver
+    runs-on: custom-windows-11
+    outputs:
+      UPLOAD_DIR_WINDOWS: ${{ env.UPLOAD_DIR_WINDOWS }}
+
+    steps:
+      - name: "Cleanup working directory"
+        shell: bash
+        run: |
+          ls -la ./
+          rm -rf ./* || true
+          rm -rf ./.??* || true
+          ls -la ./
+
+      - name: Download driver artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: st-driver
+          path: st-driver
+
+      - name: List downloaded files
+        shell: bash
+        run: ls -la st-driver/
+
+      - name: Build CAB file (x64)
+        shell: pwsh
+        run: |
+          $lines = @(
+            '.OPTION EXPLICIT',
+            '.Set CabinetNameTemplate=nymvpn-split-tunnel-x64.cab',
+            '.Set DiskDirectory1=.',
+            '.Set CompressionType=MSZIP',
+            '.Set DestinationDir=driver',
+            '"st-driver\x64-Release\nymvpn-split-tunnel.sys" "nymvpn-split-tunnel.sys"',
+            '"st-driver\x64-Release\nymvpn-split-tunnel.cat" "nymvpn-split-tunnel.cat"',
+            '"st-driver\x64-Release\nymvpn-split-tunnel.inf" "nymvpn-split-tunnel.inf"'
+          )
+          $lines | Set-Content -Path nymvpn-split-tunnel-x64.ddf
+          makecab /F nymvpn-split-tunnel-x64.ddf
+
+      - name: Build CAB file (arm64)
+        shell: pwsh
+        run: |
+          $lines = @(
+            '.OPTION EXPLICIT',
+            '.Set CabinetNameTemplate=nymvpn-split-tunnel-arm64.cab',
+            '.Set DiskDirectory1=.',
+            '.Set CompressionType=MSZIP',
+            '.Set DestinationDir=driver',
+            '"st-driver\ARM64-Release\nymvpn-split-tunnel.sys" "nymvpn-split-tunnel.sys"',
+            '"st-driver\ARM64-Release\nymvpn-split-tunnel.cat" "nymvpn-split-tunnel.cat"',
+            '"st-driver\ARM64-Release\nymvpn-split-tunnel.inf" "nymvpn-split-tunnel.inf"'
+          )
+          $lines | Set-Content -Path nymvpn-split-tunnel-arm64.ddf
+          makecab /F nymvpn-split-tunnel-arm64.ddf
+
+      - name: Download EV CodeSignTool from ssl.com
+        shell: bash
+        run: |
+          curl -L0 https://www.ssl.com/download/codesigntool-for-linux-and-macos/ -o codesigntool.zip
+          unzip codesigntool.zip
+
+      - name: Get EV certificate credential id
+        id: get_credential_ids
+        shell: bash
+        run: |
+          echo "SSL_COM_CREDENTIAL_ID=$(./CodeSignTool.sh get_credential_ids -username=${{ secrets.SSL_COM_USERNAME }} -password=${{ secrets.SSL_COM_PASSWORD }} | sed -n '1!p' | sed 's/- //')" >> "$GITHUB_OUTPUT"
+
+      - name: Sign CAB file (x64)
+        shell: bash
+        env:
+          SSL_COM_USERNAME: ${{ secrets.SSL_COM_USERNAME }}
+          SSL_COM_PASSWORD: ${{ secrets.SSL_COM_PASSWORD }}
+          SSL_COM_TOTP_SECRET: ${{ secrets.SSL_COM_TOTP_SECRET }}
+          SSL_COM_CREDENTIAL_ID: ${{ steps.get_credential_ids.outputs.SSL_COM_CREDENTIAL_ID }}
+        run: |
+          mkdir -p signed
+          ./CodeSignTool.sh sign \
+            -username="$SSL_COM_USERNAME" \
+            -password="$SSL_COM_PASSWORD" \
+            -totp_secret="$SSL_COM_TOTP_SECRET" \
+            -credential_id="$SSL_COM_CREDENTIAL_ID" \
+            -input_file_path="nymvpn-split-tunnel-x64.cab" \
+            -output_dir_path=signed
+
+      - name: Sign CAB file (arm64)
+        shell: bash
+        env:
+          SSL_COM_USERNAME: ${{ secrets.SSL_COM_USERNAME }}
+          SSL_COM_PASSWORD: ${{ secrets.SSL_COM_PASSWORD }}
+          SSL_COM_TOTP_SECRET: ${{ secrets.SSL_COM_TOTP_SECRET }}
+          SSL_COM_CREDENTIAL_ID: ${{ steps.get_credential_ids.outputs.SSL_COM_CREDENTIAL_ID }}
+        run: |
+          mkdir -p signed
+          ./CodeSignTool.sh sign \
+            -username="$SSL_COM_USERNAME" \
+            -password="$SSL_COM_PASSWORD" \
+            -totp_secret="$SSL_COM_TOTP_SECRET" \
+            -credential_id="$SSL_COM_CREDENTIAL_ID" \
+            -input_file_path="nymvpn-split-tunnel-arm64.cab" \
+            -output_dir_path=signed
+
+      - name: Move things around to prepare for upload
+        shell: bash
+        run: |
+          rm -rf ${{ env.UPLOAD_DIR_WINDOWS }} || true
+          mkdir ${{ env.UPLOAD_DIR_WINDOWS }}
+          cp -vp signed/nymvpn-split-tunnel-x64.cab ${{ env.UPLOAD_DIR_WINDOWS }}/
+          cp -vp signed/nymvpn-split-tunnel-arm64.cab ${{ env.UPLOAD_DIR_WINDOWS }}/
+
+      - name: Upload artifact
+        id: upload_artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.UPLOAD_DIR_WINDOWS }}
+          path: ${{ env.UPLOAD_DIR_WINDOWS }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Print download link
+        shell: bash
+        run: |
+          echo "Signed CAB artifacts ready for submission to Microsoft."
+          echo "Download from: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"

@@ -1,0 +1,6 @@
+Nouveautés :
+- Implémentation de la fonctionnalité et de l'interface de connexion automatique.
+- Introduction un outil de diagnostic.
+- Ajout d'une option "Aléatoire" pour les emplacements d'entrée et de sortie.
+- Ajout d'une bannière d'information affichant le statut de votre abonnement.
+- Améliorations techniques : optimisation des vérifications de connexion Privy.

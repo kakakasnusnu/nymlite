@@ -1,0 +1,5 @@
+Nouveautés :
+- Ajout des vérifications d'abonnement, des résumés de compte et de la possibilité de lier un compte tiers.
+- Masquage des champs de mot de passe et correction des erreurs de connexion.
+- Suppression de la déconnexion des paramètres et correction des alertes d'erreur de l'écran principal.
+- Correction des bugs de démarrage de l'appareil (récepteur de démarrage).

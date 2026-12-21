@@ -1,0 +1,6 @@
+Yenilikler:
+- Otomatik giriş özelliği ve arayüzü eklendi.
+- Tanılama aracı eklendi.
+- Giriş ve çıkış konumları için “Rastgele” seçeneği eklendi.
+- Mevcut abonelik durumunuzu gösteren bilgi çubuğu eklendi.
+- Teknik iyileştirmeler: Privy bağlantı kontrolleri optimize edildi.

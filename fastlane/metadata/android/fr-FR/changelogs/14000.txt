@@ -1,0 +1,12 @@
+Nouveautés :
+
+Optimisations :
+- Mise à jour des paires de couleurs et des styles
+- Mise à jour du menu Paramètres / Assistance et commentaires
+
+Bugs :
+- Correction lors de la réouverture d'une application minimisée, Connexion menant à l'écran de connexion
+- Correction de l'erreur forSyncAccount
+- Corrections des coupures et instabilités de connexion
+- Corrections des plantages lors des tests de vitesse en mode mixnet
+[Android 12] Correction de la déconnexion/du gel après 1 ou 2 heures

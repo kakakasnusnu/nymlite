@@ -1,0 +1,67 @@
+name: build-wireguard-go-ios
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+    paths:
+      - "wireguard/**"
+      - ".github/workflows/build-wireguard-go-ios.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-libwg-ios:
+    runs-on: custom-macos-15
+    timeout-minutes: 5
+
+    steps:
+      - name: "Cleanup working directory"
+        shell: bash
+        run: |
+          ls -la ./
+          rm -rf ./* || true
+          rm -rf ./.??* || true
+          ls -la ./
+
+      - name: Checkout nym-vpn-client
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Dotenv Action
+        uses: xom9ikk/dotenv@d0a56edc74279820eabbe34477511327e710d0de # v2.4.0
+
+      - name: Cache libwg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: build/lib
+          key: >-
+            libwg-ios-go${{ env.GOLANG_VERSION }}-${{ hashFiles(
+              '.github/workflows/build-wireguard-go-ios.yml',
+              'wireguard/libwg/**/*.go',
+              'wireguard/libwg/**/*.diff',
+              'wireguard/libwg/**/*.mod',
+              'wireguard/libwg/**/go.sum',
+              'wireguard/build-wireguard-go.sh'
+            ) }}
+
+      - name: Install Go
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GOLANG_VERSION }}
+          cache-dependency-path: wireguard/libwg/go.sum
+
+      - name: Build wireguard
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: ./wireguard/build-wireguard-go.sh --ios
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wireguard-go_ios_universal
+          path: build/lib
+          if-no-files-found: error
+          retention-days: 1

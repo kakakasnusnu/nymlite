@@ -1,0 +1,94 @@
+[package]
+name = "nym-vpn-lib-uniffi"
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib", "staticlib"]
+
+[lints]
+workspace = true
+
+# Common dependencies for all platforms
+[dependencies]
+async-trait.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util = { workspace = true, features = ["codec", "rt"] }
+thiserror.workspace = true
+tracing.workspace = true
+uniffi = { workspace = true, features = ["tokio"] }
+nym-gateway-directory.workspace = true
+nym-http-api-client.workspace = true
+nym-offline-monitor.workspace = true
+nym-vpn-api-client.workspace = true
+nym-vpn-lib-types = { workspace = true, features = [
+    "uniffi-bindings",
+    "nym-type-conversions",
+    "serde",
+] }
+nym-vpn-network-config.workspace = true
+nym-vpn-store.workspace = true
+nym-common.workspace = true
+nym-favorites.workspace = true
+
+# Dependencies specific to macOS rpc client usage
+[target.'cfg(target_os = "macos")'.dependencies]
+futures.workspace = true
+nym-authorization-service.workspace = true
+nym-vpn-proto = { workspace = true, features = ["rpc_client"] }
+
+# Dependencies for non-macOS platforms, particularly Android and iOS
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ipnetwork.workspace = true
+itertools.workspace = true
+sentry = { workspace = true, features = [
+    "backtrace",
+    "contexts",
+    "debug-images",
+    "panic",
+    "reqwest",
+    "rustls",
+    "tracing",
+    "logs",
+] }
+time.workspace = true
+serde_json.workspace = true
+nym-bandwidth-controller = { workspace = true }
+nym-sdk.workspace = true
+nym-diagnostic.workspace = true
+nym-vpn-lib.workspace = true
+nym-vpn-account-controller.workspace = true
+nym-vpn-store.workspace = true
+nym-platform-metadata = { workspace = true, features = ["user-agent-macro"] }
+
+
+[target.'cfg(target_os = "android")'.dependencies]
+iprange.workspace = true
+ipnet.workspace = true
+jni.workspace = true
+log.workspace = true
+ndk-context.workspace = true
+rand.workspace = true
+tracing-android.workspace = true
+nym-firewall-config.workspace = true
+nym-network-defaults.workspace = true
+webpki-roots.workspace = true
+rustls = { workspace = true, features = [
+    "ring",
+    "std",
+] }
+inventory.workspace = true
+
+[build-dependencies]
+vergen-gitcl = { workspace = true, features = [
+    "build",
+    "cargo",
+    "rustc",
+] }
+
+[package.metadata.cargo-machete]
+ignored = ["vergen"]

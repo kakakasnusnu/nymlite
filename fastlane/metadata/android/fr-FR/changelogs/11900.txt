@@ -1,0 +1,3 @@
+Nouveautés :
+- Détection hors ligne
+- Correctifs de bugs

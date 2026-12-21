@@ -1,0 +1,5 @@
+Nouveautés :
+- Correction des plantages et des problèmes ANR
+- Ajout d'une fenêtre de dialogue concernant l'optimisation de la batterie
+- Ajout d'onglets séparés pour les logs
+- Amélioration de la fiabilité de la connexion

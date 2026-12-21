@@ -1,0 +1,2 @@
+Nouveautés :
+- Builds reproductibles

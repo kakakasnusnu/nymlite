@@ -1,0 +1,7 @@
+Nouveautés :
+- Amélioration des performances de l'API
+- Ajout de raccourcis d'application de base
+- Améliorations de l'interface
+- Correction de la vérification d'expiration des identifiants
+- Correction du bug de synchronisation de l'interface de connexion
+- Amélioration de la synchronisation des tuiles rapides

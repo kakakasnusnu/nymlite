@@ -1,0 +1,3 @@
+Nouveautés :
+- Fonctionnalité de contournement du réseau local
+- Corrections et améliorations de bugs

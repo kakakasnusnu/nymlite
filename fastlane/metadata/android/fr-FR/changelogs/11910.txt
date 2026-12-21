@@ -1,0 +1,2 @@
+Nouveautés :
+- Correction du plantage en arrière-plan
