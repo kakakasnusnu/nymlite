@@ -77,6 +77,7 @@ impl TryFrom<VpnServiceConfig> for nym_vpn_lib_types::VpnServiceConfig {
             netstack: value.netstack,
             min_gateway_vpn_performance: value.min_gateway_vpn_performance,
             residential_exit: value.residential_exit,
+            datacenter_exit: false,
             mixnet_traffic,
             custom_dns: super::custom_dns::from_legacy_ips(!custom_dns.is_empty(), custom_dns),
             ..Default::default()

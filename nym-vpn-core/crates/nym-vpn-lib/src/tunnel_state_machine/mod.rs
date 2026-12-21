@@ -182,6 +182,10 @@ pub struct TunnelSettings {
     /// Select residential exit gateways only.
     pub residential_exit: bool,
 
+    /// Select only exit gateways with an explicitly non-residential (datacenter) ASN.
+    /// Mutually exclusive with `residential_exit`.
+    pub datacenter_exit: bool,
+
     /// Mixnet tunnel options.
     pub mixnet_tunnel_options: MixnetTunnelOptions,
 
@@ -291,6 +295,9 @@ impl TunnelSettings {
         if self.residential_exit != other.residential_exit {
             diff.add(TunnelSettingsDiffFields::ResidentialExit);
         }
+        if self.datacenter_exit != other.datacenter_exit {
+            diff.add(TunnelSettingsDiffFields::DatacenterExit);
+        }
         if self.mixnet_tunnel_options != other.mixnet_tunnel_options {
             diff.add(TunnelSettingsDiffFields::MixnetTunnelOptions);
         }
@@ -367,6 +374,7 @@ pub enum TunnelSettingsDiffFields {
     EnableAdBlocking,
     EnableConflictDetection,
     ResidentialExit,
+    DatacenterExit,
     MixnetTunnelOptions,
     WireguardTunnelOptions,
     QUIC,
@@ -392,6 +400,7 @@ impl TunnelSettingsDiffFields {
             Self::EnableIpv6
             | Self::TunnelType
             | Self::ResidentialExit
+            | Self::DatacenterExit
             | Self::EntryPoint
             | Self::ExitPoint
             | Self::GatewayPerformanceOptions

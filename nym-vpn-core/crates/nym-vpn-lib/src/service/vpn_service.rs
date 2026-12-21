@@ -138,6 +138,7 @@ pub enum VpnServiceCommand {
         Option<nym_vpn_lib_types::BridgeTransport>,
     ),
     SetResidentialExit(oneshot::Sender<()>, bool),
+    SetDatacenterExit(oneshot::Sender<()>, bool),
     SetAutoConnect(oneshot::Sender<()>, bool),
     SetEnableCustomDns(oneshot::Sender<()>, bool),
     SetEnableQuad9(oneshot::Sender<()>, bool),
@@ -1278,6 +1279,10 @@ impl NymVpnService {
                 self.handle_set_residential_exit(residential_exit).await;
                 let _ = tx.send(());
             }
+            VpnServiceCommand::SetDatacenterExit(tx, datacenter_exit) => {
+                self.handle_set_datacenter_exit(datacenter_exit).await;
+                let _ = tx.send(());
+            }
             VpnServiceCommand::SetAutoConnect(tx, auto_connect) => {
                 self.handle_set_auto_connect(auto_connect).await;
                 let _ = tx.send(());
@@ -1712,6 +1717,13 @@ impl NymVpnService {
         self.update_tunnel_settings_with_throttle();
     }
 
+    async fn handle_set_datacenter_exit(&mut self, datacenter_exit: bool) {
+        self.config_manager
+            .set_datacenter_exit(datacenter_exit)
+            .await;
+        self.update_tunnel_settings_with_throttle();
+    }
+
     async fn handle_set_enable_custom_dns(&mut self, enable_custom_dns: bool) {
         if self
             .config_manager
@@ -1934,6 +1946,8 @@ impl NymVpnService {
 
         let exit_filters = if self.config_manager.config().residential_exit {
             GatewayFilters::from(&[GatewayFilter::Residential, GatewayFilter::Exit])
+        } else if self.config_manager.config().datacenter_exit {
+            GatewayFilters::from(&[GatewayFilter::Datacenter, GatewayFilter::Exit])
         } else {
             GatewayFilters::default()
         };
@@ -2115,6 +2129,8 @@ impl NymVpnService {
 
                 let exit_filters = if self.config_manager.config().residential_exit {
                     GatewayFilters::from(&[GatewayFilter::Residential, GatewayFilter::Exit])
+                } else if self.config_manager.config().datacenter_exit {
+                    GatewayFilters::from(&[GatewayFilter::Datacenter, GatewayFilter::Exit])
                 } else {
                     GatewayFilters::default()
                 };

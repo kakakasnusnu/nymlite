@@ -137,7 +137,7 @@ location = "BE"
 "#;
 
     let json_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "entry_point": {
     "country": {
       "two_letter_iso_country_code": "FR"
@@ -159,6 +159,7 @@ location = "BE"
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": false,
     "dns_servers": []
@@ -224,7 +225,7 @@ identity = [ 99, 23, 98, 234, 66, 161, 195, 63, 155, 161, 250, 207, 17, 158, 136
 "#;
 
     let json_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -246,6 +247,7 @@ identity = [ 99, 23, 98, 234, 66, 161, 195, 63, 155, 161, 250, 207, 17, 158, 136
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": false,
     "dns_servers": []
@@ -398,7 +400,7 @@ exit_point = "Random"
 "#;
 
     let json_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "entry_point": "random",
   "exit_point": "random",
   "allow_lan": false,
@@ -412,6 +414,7 @@ exit_point = "Random"
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": false,
     "dns_servers": []
@@ -478,7 +481,7 @@ async fn test_service_config_migrate_from_v1() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -501,6 +504,7 @@ async fn test_service_config_migrate_from_v1() {
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": false,
     "dns_servers": []
@@ -575,7 +579,7 @@ async fn test_service_config_migrate_from_v2() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -598,6 +602,7 @@ async fn test_service_config_migrate_from_v2() {
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": true,
     "dns_servers": [
@@ -683,7 +688,7 @@ async fn test_service_config_migrate_from_v3() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -706,6 +711,7 @@ async fn test_service_config_migrate_from_v3() {
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": true,
     "dns_servers": [
@@ -814,7 +820,7 @@ async fn test_service_config_migrate_from_v4() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -837,6 +843,7 @@ async fn test_service_config_migrate_from_v4() {
   "netstack": false,
   "min_gateway_vpn_performance": 23,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": true,
     "dns_servers": [
@@ -950,7 +957,7 @@ async fn test_service_config_migrate_from_v5() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -973,6 +980,7 @@ async fn test_service_config_migrate_from_v5() {
   "netstack": false,
   "min_gateway_vpn_performance": 23,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": true,
     "dns_servers": [
@@ -1076,7 +1084,7 @@ async fn test_service_config_migrate_from_v6() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -1099,6 +1107,7 @@ async fn test_service_config_migrate_from_v6() {
   "netstack": false,
   "min_gateway_vpn_performance": 23,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": true,
     "dns_servers": [
@@ -1326,7 +1335,8 @@ async fn test_service_config_serialize_full() {
         enable_conflict_detection: true,
         netstack: true,
         min_gateway_vpn_performance: Some(1u8),
-        residential_exit: true,
+        residential_exit: false,
+        datacenter_exit: true,
         fronting_mode: nym_vpn_lib_types::FrontingMode::OnRetry,
         transport_preference: Some(nym_vpn_lib_types::BridgeTransport::Tls),
         auto_connect: true,
@@ -1447,7 +1457,7 @@ async fn test_service_config_migrate_from_v7() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -1470,6 +1480,7 @@ async fn test_service_config_migrate_from_v7() {
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": false,
     "dns_servers": []
@@ -1560,7 +1571,7 @@ async fn test_service_config_migrate_from_v8() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -1583,6 +1594,7 @@ async fn test_service_config_migrate_from_v8() {
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": false,
     "dns_servers": []
@@ -1686,7 +1698,7 @@ async fn test_service_config_migrate_from_v9() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -1709,6 +1721,7 @@ async fn test_service_config_migrate_from_v9() {
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": false,
     "dns_servers": []
@@ -1817,7 +1830,7 @@ async fn test_service_config_migrate_from_v13() {
 }"#;
 
     let json_latest_content = r#"{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": {
     "gateway": {
@@ -1840,6 +1853,7 @@ async fn test_service_config_migrate_from_v13() {
   "netstack": false,
   "min_gateway_vpn_performance": null,
   "residential_exit": false,
+  "datacenter_exit": false,
   "custom_dns": {
     "enabled": false,
     "dns_servers": []
@@ -1948,7 +1962,7 @@ async fn test_service_config_migrate_from_v14() {
 
     let json_latest_content = format!(
         r#"{{
-  "version": "v16",
+  "version": "v17",
   "auto_connect": false,
   "entry_point": "random",
   "exit_point": "random",
@@ -1973,7 +1987,8 @@ async fn test_service_config_migrate_from_v14() {
   }},
   "default_dns": {{
     "enable_quad9": true
-  }},{common}
+  }},
+  "datacenter_exit": false,{common}
 }}"#
     );
 

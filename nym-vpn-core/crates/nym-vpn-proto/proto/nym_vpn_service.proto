@@ -320,6 +320,9 @@ message VpnServiceConfig {
   bool enable_ad_blocking = 27;
   bool enable_conflict_detection = 33;
   bool residential_exit = 15;
+  // NymLite fork: only select exits whose ASN is explicitly non-residential (datacenter/hosting).
+  // Mutually exclusive with `residential_exit`.
+  bool datacenter_exit = 38;
   bool netstack = 13;
   reserved 17; // formerly enable_custom_dns, now CustomDnsSettings.enabled
   CustomDnsSettings custom_dns = 16;
@@ -898,6 +901,8 @@ message GatewayFilter {
     google.protobuf.Empty quic_enabled = 7;
     google.protobuf.Empty exit = 5;
     google.protobuf.Empty vpn = 6;
+    // NymLite fork: gateways whose ASN is explicitly non-residential (hosting/datacenter).
+    google.protobuf.Empty datacenter = 8;
   }
 }
 
@@ -1368,6 +1373,9 @@ service NymVpnService {
   rpc SetNetstack(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   rpc SetAllowLan(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   rpc SetResidentialExit(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+  // NymLite fork: restrict auto-selected exits to explicitly non-residential (datacenter) ASNs.
+  // Setting this to true clears `residential_exit` and vice versa.
+  rpc SetDatacenterExit(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   rpc SetAutoConnect(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   rpc SetEnableCustomDns(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   rpc SetEnableQuad9(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}

@@ -205,6 +205,15 @@ impl RpcClient {
         Ok(())
     }
 
+    pub async fn set_datacenter_exit(&mut self, datacenter_exit: bool) -> Result<()> {
+        self.0
+            .set_datacenter_exit(datacenter_exit)
+            .await
+            .map_err(Error::Rpc)?
+            .into_inner();
+        Ok(())
+    }
+
     pub async fn set_auto_connect(&mut self, auto_connect: bool) -> Result<()> {
         self.0
             .set_auto_connect(auto_connect)

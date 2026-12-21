@@ -109,6 +109,11 @@ pub struct SetArgs {
     /// Only select residential exit nodes.
     #[arg(long, value_parser = clap::value_parser!(BooleanOption))]
     pub residential_exit: Option<BooleanOption>,
+
+    /// Only select exit nodes with an explicitly non-residential (datacenter) ASN.
+    /// Mutually exclusive with --residential-exit.
+    #[arg(long, value_parser = clap::value_parser!(BooleanOption))]
+    pub datacenter_exit: Option<BooleanOption>,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -148,6 +153,10 @@ pub struct FilterArgs {
     #[arg(long)]
     pub residential: bool,
 
+    /// Filter for non-residential (datacenter) gateways only
+    #[arg(long)]
+    pub datacenter: bool,
+
     /// Filter for QUIC enabled gateways only
     #[arg(long)]
     pub quic_enabled: bool,
@@ -162,6 +171,7 @@ impl Args {
                     .row("Entry", display_entry_point(&config.entry_point))
                     .row("Exit", display_exit_point(&config.exit_point))
                     .row("Residential exit", display_on_off(config.residential_exit))
+                    .row("Datacenter exit", display_on_off(config.datacenter_exit))
                     .print();
                 Ok(())
             }
@@ -179,6 +189,10 @@ impl Args {
 
                 if let Some(residential_exit) = args.residential_exit {
                     rpc_client.set_residential_exit(*residential_exit).await?;
+                }
+
+                if let Some(datacenter_exit) = args.datacenter_exit {
+                    rpc_client.set_datacenter_exit(*datacenter_exit).await?;
                 }
 
                 Ok(())
@@ -295,6 +309,10 @@ impl Args {
 
         if filters.residential {
             gateway_filters.filters.push(GatewayFilter::Residential);
+        }
+
+        if filters.datacenter {
+            gateway_filters.filters.push(GatewayFilter::Datacenter);
         }
 
         if filters.quic_enabled {

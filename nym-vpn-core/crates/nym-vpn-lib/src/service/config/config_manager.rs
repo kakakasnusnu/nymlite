@@ -197,8 +197,34 @@ impl VpnServiceConfigManager {
     }
 
     pub async fn set_residential_exit(&mut self, residential_only: bool) {
+        let mut changed = false;
         if self.config.residential_exit != residential_only {
             self.config.residential_exit = residential_only;
+            changed = true;
+        }
+        // NymLite fork: the two exit ASN restrictions are mutually exclusive.
+        if residential_only && self.config.datacenter_exit {
+            self.config.datacenter_exit = false;
+            changed = true;
+        }
+        if changed {
+            self.save_config_and_send_event().await;
+        }
+    }
+
+    /// NymLite fork: restrict auto-selected exits to gateways whose ASN is explicitly
+    /// non-residential (hosting / datacenter). Setting this clears `residential_exit`.
+    pub async fn set_datacenter_exit(&mut self, datacenter_only: bool) {
+        let mut changed = false;
+        if self.config.datacenter_exit != datacenter_only {
+            self.config.datacenter_exit = datacenter_only;
+            changed = true;
+        }
+        if datacenter_only && self.config.residential_exit {
+            self.config.residential_exit = false;
+            changed = true;
+        }
+        if changed {
             self.save_config_and_send_event().await;
         }
     }
@@ -597,6 +623,7 @@ impl VpnServiceConfigManager {
             enable_ad_blocking: self.config.enable_ad_blocking,
             enable_conflict_detection: self.config.enable_conflict_detection,
             residential_exit: self.config.residential_exit,
+            datacenter_exit: self.config.datacenter_exit,
             tunnel_type,
             mixnet_tunnel_options: MixnetTunnelOptions { mtu: None },
             wireguard_tunnel_options: WireguardTunnelOptions {

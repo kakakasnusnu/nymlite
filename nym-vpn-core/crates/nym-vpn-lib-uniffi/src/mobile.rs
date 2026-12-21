@@ -156,6 +156,7 @@ impl VPNConfig {
             netstack: true,
 
             residential_exit: self.residential_exit,
+            datacenter_exit: false,
             custom_dns: self.custom_dns.clone(),
             min_gateway_vpn_performance: None,
             mixnet_traffic: self.mixnet_traffic.clone().unwrap_or_default(),

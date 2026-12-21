@@ -381,6 +381,10 @@ fn select_exit(
     if tunnel_settings.residential_exit {
         exit_filter_items.push(GatewayFilter::Exit);
         exit_filter_items.push(GatewayFilter::Residential);
+    } else if tunnel_settings.datacenter_exit {
+        // NymLite fork: only exits with an explicitly non-residential (datacenter) ASN.
+        exit_filter_items.push(GatewayFilter::Exit);
+        exit_filter_items.push(GatewayFilter::Datacenter);
     }
     let pinned_exit = matches!(
         tunnel_settings.exit_point.as_ref(),

@@ -144,6 +144,45 @@ fn test_matching_residential() {
 }
 
 #[test]
+fn test_matching_datacenter() {
+    let with_asn = |kind: AsnKind| {
+        Gateway::builder()
+            .identity(
+                NodeIdentity::from_base58_string("7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42")
+                    .unwrap(),
+            )
+            .location(Location {
+                asn: Some(Asn {
+                    kind,
+                    asn: "".to_owned(),
+                    name: "".to_owned(),
+                    route: "10.10.10.10/16".parse().unwrap(),
+                }),
+                ..Default::default()
+            })
+            .build()
+    };
+
+    // Explicitly non-residential ASNs match the datacenter filter, residential ones do not.
+    assert!(with_asn(AsnKind::Other).matches_filter(None, &GatewayFilter::Datacenter));
+    assert!(!with_asn(AsnKind::Residential).matches_filter(None, &GatewayFilter::Datacenter));
+
+    // Missing ASN information matches neither restricted filter.
+    let no_asn = Gateway::builder()
+        .identity(
+            NodeIdentity::from_base58_string("7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42")
+                .unwrap(),
+        )
+        .build();
+    assert!(!no_asn.matches_filter(None, &GatewayFilter::Datacenter));
+    assert!(!no_asn.matches_filter(None, &GatewayFilter::Residential));
+
+    // The two filters are mutually exclusive.
+    let datacenter = with_asn(AsnKind::Other);
+    assert!(!datacenter.matches_filter(None, &GatewayFilter::Residential));
+}
+
+#[test]
 fn test_matching_quic_enabled() {
     let gateway = Gateway::builder()
         .identity(

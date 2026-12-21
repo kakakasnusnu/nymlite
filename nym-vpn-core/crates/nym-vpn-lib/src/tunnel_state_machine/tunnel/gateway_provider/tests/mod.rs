@@ -202,6 +202,7 @@ pub fn default_tunnel_settings() -> TunnelSettings {
         enable_ad_blocking: false,
         enable_conflict_detection: false,
         residential_exit: false,
+        datacenter_exit: false,
         mixnet_tunnel_options: Default::default(),
         wireguard_tunnel_options: Default::default(),
         gateway_performance_options: Default::default(),

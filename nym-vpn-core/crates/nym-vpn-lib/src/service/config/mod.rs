@@ -22,6 +22,7 @@ mod v13;
 mod v14;
 mod v15;
 mod v16;
+mod v17;
 mod v2;
 mod v3;
 mod v4;
@@ -124,12 +125,13 @@ enum VpnServiceConfigVersion {
     V14,
     V15,
     V16,
+    V17,
 }
 
 impl VpnServiceConfigVersion {
     /// Returns the latest version of the config file.
     pub fn latest() -> Self {
-        VpnServiceConfigVersion::V16
+        VpnServiceConfigVersion::V17
     }
 }
 
@@ -152,6 +154,7 @@ impl fmt::Display for VpnServiceConfigVersion {
             VpnServiceConfigVersion::V14 => "v14",
             VpnServiceConfigVersion::V15 => "v15",
             VpnServiceConfigVersion::V16 => "v16",
+            VpnServiceConfigVersion::V17 => "v17",
         })
     }
 }
@@ -176,6 +179,7 @@ enum VpnServiceConfigExt {
     V14(v14::VpnServiceConfig),
     V15(v15::VpnServiceConfig),
     V16(v16::VpnServiceConfig),
+    V17(v17::VpnServiceConfig),
 }
 
 impl VpnServiceConfigExt {
@@ -197,6 +201,7 @@ impl VpnServiceConfigExt {
             VpnServiceConfigExt::V14(_) => VpnServiceConfigVersion::V14,
             VpnServiceConfigExt::V15(_) => VpnServiceConfigVersion::V15,
             VpnServiceConfigExt::V16(_) => VpnServiceConfigVersion::V16,
+            VpnServiceConfigExt::V17(_) => VpnServiceConfigVersion::V17,
         }
     }
 }
@@ -222,6 +227,7 @@ impl TryFrom<VpnServiceConfigExt> for nym_vpn_lib_types::VpnServiceConfig {
             VpnServiceConfigExt::V14(v14) => nym_vpn_lib_types::VpnServiceConfig::try_from(v14),
             VpnServiceConfigExt::V15(v15) => nym_vpn_lib_types::VpnServiceConfig::try_from(v15),
             VpnServiceConfigExt::V16(v16) => nym_vpn_lib_types::VpnServiceConfig::try_from(v16),
+            VpnServiceConfigExt::V17(v17) => nym_vpn_lib_types::VpnServiceConfig::try_from(v17),
         }
     }
 }
@@ -251,7 +257,7 @@ impl TryFrom<&nym_vpn_lib_types::VpnServiceConfig> for VpnServiceConfigExt {
 
         let gateway_independence = GatewayIndependence::from(&value.gateway_independence);
 
-        let v16 = v16::VpnServiceConfig {
+        let v17 = v17::VpnServiceConfig {
             entry_point,
             exit_point,
             allow_lan: value.allow_lan,
@@ -265,6 +271,7 @@ impl TryFrom<&nym_vpn_lib_types::VpnServiceConfig> for VpnServiceConfigExt {
             netstack: value.netstack,
             min_gateway_vpn_performance: value.min_gateway_vpn_performance,
             residential_exit: value.residential_exit,
+            datacenter_exit: value.datacenter_exit,
             custom_dns,
             default_dns,
             mixnet_traffic,
@@ -276,7 +283,7 @@ impl TryFrom<&nym_vpn_lib_types::VpnServiceConfig> for VpnServiceConfigExt {
             auto_connect: value.auto_connect,
         };
 
-        Ok(VpnServiceConfigExt::V16(v16))
+        Ok(VpnServiceConfigExt::V17(v17))
     }
 }
 

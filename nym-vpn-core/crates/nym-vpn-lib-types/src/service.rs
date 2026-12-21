@@ -51,6 +51,9 @@ pub struct VpnServiceConfig {
     pub netstack: bool,
     pub min_gateway_vpn_performance: Option<u8>,
     pub residential_exit: bool,
+    /// Only select exit gateways whose ASN is explicitly classified as non-residential
+    /// (hosting / datacenter). Mutually exclusive with `residential_exit`; used by the NymLite fork.
+    pub datacenter_exit: bool,
     pub custom_dns: CustomDnsSettings,
     pub default_dns: DefaultDnsSettings,
     pub mixnet_traffic: MixnetTrafficConfig,
@@ -86,6 +89,7 @@ impl fmt::Display for VpnServiceConfig {
             self.min_gateway_vpn_performance
         )?;
         writeln!(f, "residential_exit: {}", self.residential_exit)?;
+        writeln!(f, "datacenter_exit: {}", self.datacenter_exit)?;
         writeln!(
             f,
             "custom_dns: enabled: {}, servers: {:?}",
@@ -133,6 +137,7 @@ impl Default for VpnServiceConfig {
             netstack: false,
             min_gateway_vpn_performance: None,
             residential_exit: false,
+            datacenter_exit: false,
             custom_dns: CustomDnsSettings::default(),
             default_dns: DefaultDnsSettings::default(),
             network_stats: Default::default(),

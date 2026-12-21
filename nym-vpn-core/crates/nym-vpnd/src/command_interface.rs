@@ -294,6 +294,22 @@ impl NymVpnService for CommandInterface {
         Ok(tonic::Response::new(()))
     }
 
+    async fn set_datacenter_exit(
+        &self,
+        request: tonic::Request<bool>,
+    ) -> Result<tonic::Response<()>> {
+        let datacenter_exit = request.into_inner();
+
+        let _ = self
+            .send_and_wait(VpnServiceCommand::SetDatacenterExit, datacenter_exit)
+            .await
+            .map_err(|e| {
+                tonic::Status::internal(format!("Failed to set datacenter exit only: {e}"))
+            })?;
+
+        Ok(tonic::Response::new(()))
+    }
+
     async fn set_auto_connect(&self, request: tonic::Request<bool>) -> Result<tonic::Response<()>> {
         let auto_connect = request.into_inner();
 

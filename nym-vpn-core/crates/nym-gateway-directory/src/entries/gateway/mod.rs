@@ -197,6 +197,16 @@ impl Gateway {
         })
     }
 
+    /// Returns true when the gateway has ASN information and the ASN is explicitly classified
+    /// as non-residential, i.e. hosting / datacenter (`AsnKind::Other`). Gateways with missing
+    /// ASN information do not match.
+    pub fn is_datacenter_asn(&self) -> bool {
+        self.location
+            .as_ref()
+            .and_then(|v| v.asn.as_ref())
+            .is_some_and(|v| v.kind == AsnKind::Other)
+    }
+
     pub fn is_quic_enabled(&self) -> bool {
         self.get_bridge_params()
             .map(|bp| matches!(bp, BridgeParameters::QuicPlain(_)))
@@ -304,6 +314,7 @@ impl Gateway {
             GatewayFilter::Country(code) => self.is_in_country(code),
             GatewayFilter::Region(region) => self.is_in_region(region),
             GatewayFilter::Residential => self.is_residential_asn(),
+            GatewayFilter::Datacenter => self.is_datacenter_asn(),
             GatewayFilter::QuicEnabled => self.is_quic_enabled(),
             GatewayFilter::TlsEnabled => {
                 self.has_bridge(|t| matches!(t, BridgeParameters::TlsPlain(_)))
@@ -1250,13 +1261,23 @@ impl GatewayList {
     pub fn build_exit_filters(
         min_score: Option<ScoreValue>,
         residential_exit: bool,
+        datacenter_exit: bool,
     ) -> Vec<GatewayFilter> {
         let mut filters = Vec::new();
         if let Some(min_score) = min_score {
             filters.push(GatewayFilter::MinScore(min_score));
         }
-        if residential_exit {
+        if residential_exit && datacenter_exit {
+            // The daemon normalises the persisted flags so that this cannot happen; if a caller
+            // constructs both, no exit can satisfy both filters and an empty list is returned.
+            filters.push(GatewayFilter::Exit);
             filters.push(GatewayFilter::Residential);
+            filters.push(GatewayFilter::Datacenter);
+        } else if residential_exit {
+            filters.push(GatewayFilter::Residential);
+            filters.push(GatewayFilter::Exit);
+        } else if datacenter_exit {
+            filters.push(GatewayFilter::Datacenter);
             filters.push(GatewayFilter::Exit);
         }
         filters
@@ -1316,6 +1337,7 @@ pub enum GatewayFilter {
     Country(String),                     // Two-letter ISO country code
     Region(String),                      // Region name
     Residential,                         // Has a residential ASN
+    Datacenter,                          // Has a non-residential (hosting/datacenter) ASN
     QuicEnabled,                         // Has QUIC enabled
     TlsEnabled,                          // Has a TLS bridge
     SshEnabled,                          // Has an SSH bridge
