@@ -60,19 +60,36 @@ official Nym Technologies release.
     `nymlite.locations-view`). Both views share the search box, Entry/Exit
     switch, Any / Residential / Datacenter class filter with counts, and
     Automatic/Random pills.
-    - **Map view** — an interactive Natural Earth 110m world map rendered as
-      inline SVG country polygons (`scripts/generate-world-map.mjs` generates
-      `src/assets/world-countries.ts`), with pointer drag-to-pan, wheel zoom at
-      the cursor, double-click zoom, keyboard shortcuts (+, -, 0, arrows), and
-      zoom / Fit HUD controls. Countries that have gateways matching the
-      current filters are highlighted and can be hovered and clicked; country
-      dots sit at averaged gateway coordinates (sized by gateway count,
-      colored by class, with a ring/pulse on the selected country). A persistent
-      right-hand details rail shows the selected country's regions, gateways
-      and class badges, so the map never resizes when a selection changes.
-    - **List view** — full-width country rows with flag, class composition,
-      gateway count and Selected badge; clicking a row expands its regions and
-      gateways inline, with "Use whole country", "Use region" and pin actions.
+    - **Map view** — Locations fills the window width and remaining height. The
+      map is an interactive Natural Earth 110m world map rendered as inline SVG
+      country polygons (`scripts/generate-world-map.mjs` generates
+      `src/assets/world-countries.ts`), in fill mode: the SVG letterboxes into
+      the full stage and dot/overlay coordinates are computed against the actual
+      stage size. Pointer drag-to-pan, wheel zoom at the cursor, double-click
+      zoom, keyboard shortcuts (+, -, 0, arrows), and zoom / Fit HUD controls.
+      Countries that have gateways matching the current filters are highlighted
+      and can be hovered and clicked; country dots sit at averaged gateway
+      coordinates (sized by gateway count, colored by class; the active
+      connection pulses while a staged selection gets a ring). A persistent
+      right-hand details rail (380px) shows the selected country's gateways,
+      class badges and the Apply bar, so the map never resizes when a selection
+      changes.
+    - **List view** — full-width country rows that fill the remaining height and
+      scroll internally, with flag, class composition, gateway count and
+      Active/Staged badge; clicking a row expands its options inline and the
+      Apply bar stays as a footer below the list.
+    - **Visual-first selection** — map/list clicks (country, dot, gateway,
+      region, Automatic/Random) only stage a draft selection and never touch the
+      daemon. A persistent Apply bar summarizes the staged or current exit/entry
+      and has `Cancel`, plus `Apply` when disconnected (saves for the next
+      connection) or `Apply & reconnect` when a tunnel is active. Drafts survive
+      Map/List switches and reset when switching Entry/Exit.
+    - **Selectable items** — the "Whole country" row, gateway rows, and US-state
+      region headers (only regions the daemon supports: `country == "US"` with
+      a real non-empty `location.region`) are clickable rows themselves; there
+      are no per-item action buttons or helper lines. Non-US region labels are
+      plain grouping headers. Active selection keeps an "Active" marker and a
+      pending draft is highlighted as "Staged".
     - Class is derived from the operator's ASN (ipinfo), not the server's
       physical location. The "?" help icon next to the class filter explains
       this in a real tooltip (hover, focus or click; Escape/outside click

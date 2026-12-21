@@ -159,7 +159,11 @@ export function resolveNode(
 
   if (isRegionNode(node)) {
     const all = flattenGateways(countries);
-    const gw = all.find((g) => g.location.region === node.region);
+    // The daemon resolves region selections inside the US only.
+    const gw =
+      all.find(
+        (g) => g.country.code === 'US' && g.location.region === node.region,
+      ) ?? all.find((g) => g.location.region === node.region);
     if (gw) {
       return {
         kind: 'region',

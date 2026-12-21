@@ -92,6 +92,93 @@ export function viewBoxAttr(view: MapView = FULL_VIEW): string {
   return `${view.x} ${view.y} ${view.width} ${view.height}`;
 }
 
+/** How a viewBox is letterboxed inside an arbitrary rectangular container. */
+export type MapFit = {
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  contentWidth: number;
+  contentHeight: number;
+};
+
+/**
+ * Layout of an SVG using `preserveAspectRatio="xMidYMid meet"` inside a
+ * container of the given pixel size. Matches how the browser draws the map.
+ */
+export function mapFit(
+  containerWidth: number,
+  containerHeight: number,
+  view: MapView = FULL_VIEW,
+): MapFit {
+  const v = clampView(view);
+  const scale =
+    containerWidth > 0 && containerHeight > 0
+      ? Math.min(containerWidth / v.width, containerHeight / v.height)
+      : 0;
+  const contentWidth = v.width * scale;
+  const contentHeight = v.height * scale;
+  return {
+    scale,
+    contentWidth,
+    contentHeight,
+    offsetX: (containerWidth - contentWidth) / 2,
+    offsetY: (containerHeight - contentHeight) / 2,
+  };
+}
+
+/**
+ * Position of a full-map point as a percentage of a container that letterboxes
+ * the map (fill mode). Unlike `toViewPercent`, this accounts for the empty
+ * margins when the container aspect differs from the map aspect.
+ */
+export function toStagePercent(
+  px: MapPx,
+  view: MapView,
+  containerWidth: number,
+  containerHeight: number,
+): MapPoint {
+  const v = clampView(view);
+  const fit = mapFit(containerWidth, containerHeight, v);
+  if (fit.scale <= 0) return { left: -999, top: -999 };
+  return {
+    left:
+      ((fit.offsetX + (px.x - v.x) * fit.scale) / containerWidth) * 100,
+    top: ((fit.offsetY + (px.y - v.y) * fit.scale) / containerHeight) * 100,
+  };
+}
+
+/** Convert a container-relative pixel position into a viewBox fraction. */
+export function pointToViewFraction(
+  x: number,
+  y: number,
+  containerWidth: number,
+  containerHeight: number,
+  view: MapView,
+): { fx: number; fy: number } {
+  const fit = mapFit(containerWidth, containerHeight, view);
+  if (fit.scale <= 0) return { fx: 0.5, fy: 0.5 };
+  return {
+    fx: Math.min(1, Math.max(0, (x - fit.offsetX) / fit.contentWidth)),
+    fy: Math.min(1, Math.max(0, (y - fit.offsetY) / fit.contentHeight)),
+  };
+}
+
+/** Convert a container pixel drag delta into a fraction of the current view. */
+export function pixelDeltaToViewFraction(
+  dx: number,
+  dy: number,
+  containerWidth: number,
+  containerHeight: number,
+  view: MapView,
+): { fx: number; fy: number } {
+  const fit = mapFit(containerWidth, containerHeight, view);
+  if (fit.scale <= 0) return { fx: 0, fy: 0 };
+  return {
+    fx: dx / fit.contentWidth,
+    fy: dy / fit.contentHeight,
+  };
+}
+
 /** Deepest interactive zoom (10× relative to the full world). */
 export const MIN_ZOOM_WIDTH = 100;
 

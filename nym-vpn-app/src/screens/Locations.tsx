@@ -6,6 +6,7 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from 'react';
 import type {
   Gateway,
@@ -19,7 +20,10 @@ import {
   classCounts,
   gatewayClass,
   isAutoNode,
+  isCountryNode,
   isGatewayNode,
+  isRegionNode,
+  isRandomNode,
   matchesFilter,
   resolveNode,
   typeForHop,
@@ -29,7 +33,9 @@ import {
   MAP_WIDTH,
   MIN_ZOOM_WIDTH,
   gatewayCentroidPx,
-  toViewPercent,
+  pixelDeltaToViewFraction,
+  pointToViewFraction,
+  toStagePercent,
   zoomFactor,
   type MapPx,
 } from '../lib/map';
@@ -50,7 +56,6 @@ import {
   ListIcon,
   MapIcon,
   MinusIcon,
-  PinIcon,
   PlusIcon,
   SearchIcon,
   ServerIcon,
@@ -82,6 +87,31 @@ function saveViewMode(mode: ViewMode): void {
   }
 }
 
+function countryKey(code: string): string {
+  return `country:${code.toLowerCase()}`;
+}
+
+function regionKey(region: string): string {
+  return `region:${region}`;
+}
+
+function gatewayKey(id: string): string {
+  return `gateway:${id}`;
+}
+
+/** Stable identity for a selection, used to compare drafts with the active node. */
+function nodeKey(node: SelectedNode): string {
+  if (node === 'random') return 'random';
+  if (isAutoNode(node)) {
+    return `auto:${node.auto.exclude_user_country ? 1 : 0}:${
+      node.auto.exclude_entry_point_country ? 1 : 0
+    }`;
+  }
+  if (isCountryNode(node)) return countryKey(node.country.code);
+  if (isRegionNode(node)) return regionKey(node.region);
+  return gatewayKey(node.gateway.id);
+}
+
 function gwMatches(gw: Gateway, q: string): boolean {
   if (!q) return true;
   return (
@@ -92,6 +122,37 @@ function gwMatches(gw: Gateway, q: string): boolean {
     (gw.asn?.name.toLowerCase().includes(q) ?? false) ||
     (gw.asn?.asn.toLowerCase().includes(q) ?? false)
   );
+}
+
+function summarizeSelection(
+  node: SelectedNode,
+  view: ReturnType<typeof resolveNode>,
+  list: GatewaysByCountry[] | undefined,
+): { title: string; detail: string } {
+  if (isAutoNode(node)) {
+    return { title: 'Automatic', detail: view.detail };
+  }
+  if (isRandomNode(node)) {
+    return { title: 'Random', detail: 'Any matching gateway' };
+  }
+  if (isCountryNode(node)) {
+    return { title: view.title, detail: 'Whole country' };
+  }
+  if (isRegionNode(node)) {
+    const code = view.countryCode ?? 'US';
+    const country =
+      list?.find((c) => c.country.code === code)?.country.name ??
+      'United States';
+    return {
+      title: `${country} — ${view.title}`,
+      detail: code === 'US' ? 'US state' : 'Region',
+    };
+  }
+  const gw = view.gateway;
+  return {
+    title: gw?.name ?? view.title,
+    detail: gw ? `${gw.location.city}, ${gw.country.name}` : view.detail,
+  };
 }
 
 function ScoreBars({ score }: { score: Gateway['wgScore'] }) {
@@ -159,6 +220,24 @@ function ClassMix({ counts }: { counts: ReturnType<typeof classCounts> }) {
   );
 }
 
+function PickState({ active, staged }: { active: boolean; staged: boolean }) {
+  if (active) {
+    return (
+      <span className="badge neutral pick-badge">
+        <CheckIcon width={11} height={11} /> Active
+      </span>
+    );
+  }
+  if (staged) {
+    return (
+      <span className="badge staged pick-badge">
+        <CheckIcon width={11} height={11} /> Staged
+      </span>
+    );
+  }
+  return null;
+}
+
 type CountryGroup = {
   country: GatewaysByCountry['country'];
   all: Gateway[];
@@ -166,7 +245,7 @@ type CountryGroup = {
   point: MapPx | null;
 };
 
-type PickHandlers = {
+type SelectionHandlers = {
   onSelectCountry: (code: string) => void;
   onSelectRegion: (region: string) => void;
   onSelectGateway: (gw: Gateway) => void;
@@ -216,6 +295,86 @@ function StateCard({
   );
 }
 
+/* ── apply bar ───────────────────────────────────────────────────────── */
+
+function ApplyBar({
+  hop,
+  activeNode,
+  activeView,
+  draftNode,
+  draftView,
+  list,
+  reconnect,
+  busy,
+  onApply,
+  onCancel,
+}: {
+  hop: Hop;
+  activeNode: SelectedNode | null;
+  activeView: ReturnType<typeof resolveNode> | null;
+  draftNode: SelectedNode | null;
+  draftView: ReturnType<typeof resolveNode> | null;
+  list: GatewaysByCountry[] | undefined;
+  reconnect: boolean;
+  busy: boolean;
+  onApply: () => void;
+  onCancel: () => void;
+}) {
+  const staged = draftNode !== null && draftView !== null;
+  const node = staged ? draftNode : activeNode;
+  const view = staged ? draftView : activeView;
+  const summary = node && view ? summarizeSelection(node, view, list) : null;
+
+  return (
+    <div
+      className={`apply-bar ${staged ? 'staged' : ''}`}
+      role="region"
+      aria-label="Selection actions"
+    >
+      <div className="apply-bar-info" aria-live="polite">
+        <span className="apply-bar-eyebrow">
+          {staged ? `Staged ${hop} change` : `Current ${hop}`}
+        </span>
+        {summary ? (
+          <>
+            <strong className="apply-bar-title" title={summary.title}>
+              {summary.title}
+            </strong>
+            <span className="apply-bar-detail">{summary.detail}</span>
+          </>
+        ) : (
+          <span className="apply-bar-detail">Nothing selected</span>
+        )}
+      </div>
+      <div className="apply-bar-actions">
+        {staged && (
+          <button
+            type="button"
+            className="btn sm ghost"
+            onClick={onCancel}
+            disabled={busy}
+          >
+            Cancel
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn sm primary"
+          onClick={onApply}
+          disabled={!staged || busy}
+          title={
+            reconnect
+              ? 'Apply this selection and reconnect the active tunnel'
+              : 'Save this selection for the next connection'
+          }
+        >
+          {busy ? 'Applying…' : reconnect ? 'Apply & reconnect' : 'Apply'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /* ── map view ─────────────────────────────────────────────────────────── */
 
 type DragState = {
@@ -236,39 +395,46 @@ function LocationMapView({
   availableCodes,
   hop,
   type,
-  view,
+  activeKey,
+  shownKey,
+  selectedCode,
+  currentCode,
+  selectedAuto,
+  selectedRandom,
   pref,
   filterActive,
   loadingBlock,
   showEmpty,
-  selectedCode,
-  selectedAuto,
-  selectedRandom,
   onSelectAuto,
   onSelectRandom,
   onSelectCountry,
   onSelectRegion,
   onSelectGateway,
   onClearFilters,
-}: PickHandlers & {
+  applyBar,
+}: SelectionHandlers & {
   onSelectAuto: () => void;
   onSelectRandom: () => void;
   groups: CountryGroup[];
   availableCodes: ReadonlySet<string>;
   hop: Hop;
   type: Gateway['type'];
-  view: ReturnType<typeof resolveNode> | null;
+  activeKey: string | null;
+  shownKey: string | null;
   pref: ClassFilter;
   filterActive: boolean;
   loadingBlock: boolean;
   showEmpty: boolean;
   selectedCode: string | null;
+  currentCode: string | null;
   selectedAuto: boolean;
   selectedRandom: boolean;
   onClearFilters: () => void;
+  applyBar: ReactNode;
 }) {
   const {
     view: mapView,
+    getView,
     zoomAt,
     zoomBy,
     panByFraction,
@@ -279,6 +445,7 @@ function LocationMapView({
   const [dragging, setDragging] = useState(false);
   const [hoveredCode, setHoveredCode] = useState<string | null>(null);
   const [activeCode, setActiveCode] = useState<string | null>(null);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
 
   const panel = activeCode
     ? (groups.find((g) => g.country.code === activeCode) ?? null)
@@ -304,6 +471,30 @@ function LocationMapView({
     return () => window.removeEventListener('keydown', onKey);
   }, [activeCode]);
 
+  // Track the stage size for fill-mode dot placement and cursor-anchored zoom.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const width = Math.round(rect.width);
+      const height = Math.round(rect.height);
+      setStageSize((prev) =>
+        prev.width === width && prev.height === height
+          ? prev
+          : { width, height },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', measure);
+      return () => window.removeEventListener('resize', measure);
+    }
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   // Wheel zoom needs a non-passive native listener so the page does not scroll.
   useEffect(() => {
     const el = stageRef.current;
@@ -312,8 +503,13 @@ function LocationMapView({
       e.preventDefault();
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) return;
-      const fx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-      const fy = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+      const { fx, fy } = pointToViewFraction(
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        rect.width,
+        rect.height,
+        getView(),
+      );
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1;
       const factor = Math.min(
         2,
@@ -323,7 +519,7 @@ function LocationMapView({
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [zoomAt]);
+  }, [zoomAt, getView]);
 
   const isWorld = mapView.width >= MAP_WIDTH - WORLD_EPSILON;
   const atMinZoom = mapView.width <= MIN_ZOOM_WIDTH + WORLD_EPSILON;
@@ -377,10 +573,14 @@ function LocationMapView({
 
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
-    panByFraction(
-      -(e.clientX - drag.lastX) / rect.width,
-      -(e.clientY - drag.lastY) / rect.height,
+    const { fx, fy } = pixelDeltaToViewFraction(
+      e.clientX - drag.lastX,
+      e.clientY - drag.lastY,
+      rect.width,
+      rect.height,
+      getView(),
     );
+    panByFraction(-fx, -fy);
     drag.lastX = e.clientX;
     drag.lastY = e.clientY;
   };
@@ -457,10 +657,17 @@ function LocationMapView({
     if (target.closest('button, [data-map-ui]')) return;
     const rect = e.currentTarget.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
-    const fx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    const fy = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    const { fx, fy } = pointToViewFraction(
+      e.clientX - rect.left,
+      e.clientY - rect.top,
+      rect.width,
+      rect.height,
+      getView(),
+    );
     zoomAt(1.8, fx, fy, true);
   };
+
+  const hasStage = stageSize.width > 0 && stageSize.height > 0;
 
   return (
     <div className="loc-layout">
@@ -484,14 +691,20 @@ function LocationMapView({
       >
         <WorldMap
           className="loc-map"
+          fill
           view={mapView}
           selectedCountry={selectedCode}
           hoveredCountry={hoveredCode}
           availableCountries={availableCodes}
         >
           {groups.map(({ country, filtered, point }) => {
-            if (!point) return null;
-            const pos = toViewPercent(point, mapView);
+            if (!point || !hasStage) return null;
+            const pos = toStagePercent(
+              point,
+              mapView,
+              stageSize.width,
+              stageSize.height,
+            );
             if (
               pos.left < -3 ||
               pos.left > 103 ||
@@ -513,14 +726,15 @@ function LocationMapView({
               8 + Math.min(10, Math.log2(filtered.length + 1) * 2.4),
             );
             const selected = selectedCode === country.code;
+            const current = currentCode === country.code;
             const active = activeCode === country.code;
             return (
               <button
                 key={country.code}
                 type="button"
                 className={`loc-dot ${dotClass} ${selected ? 'selected' : ''} ${
-                  active ? 'active' : ''
-                }`}
+                  current ? 'current' : ''
+                } ${active ? 'active' : ''}`}
                 style={
                   {
                     left: `${pos.left}%`,
@@ -531,7 +745,7 @@ function LocationMapView({
                 aria-label={`${country.name}: ${filtered.length} ${
                   filtered.length === 1 ? 'gateway' : 'gateways'
                 }`}
-                aria-pressed={selected}
+                aria-pressed={current}
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -655,9 +869,10 @@ function LocationMapView({
             group={panel}
             hop={hop}
             type={type}
-            view={view}
+            activeKey={activeKey}
+            shownKey={shownKey}
             onClose={() => setActiveCode(null)}
-            onSelectCountry={() => onSelectCountry(panel.country.code)}
+            onSelectCountry={onSelectCountry}
             onSelectRegion={onSelectRegion}
             onSelectGateway={onSelectGateway}
           />
@@ -668,8 +883,8 @@ function LocationMapView({
             </div>
             <strong>Explore locations</strong>
             <p>
-              Select a dot or a highlighted country on the map to see its
-              regions and gateways.
+              Select a dot or a highlighted country on the map to stage it,
+              review its gateways, then apply.
             </p>
             <div className="rail-tips">
               <span>
@@ -684,6 +899,7 @@ function LocationMapView({
             </div>
           </div>
         )}
+        {applyBar}
       </aside>
     </div>
   );
@@ -695,29 +911,31 @@ function LocationListView({
   groups,
   hop,
   type,
-  view,
+  activeKey,
+  shownKey,
   pref,
   filterActive,
   loadingBlock,
   showEmpty,
   hasList,
-  selectedCode,
   onSelectCountry,
   onSelectRegion,
   onSelectGateway,
   onClearFilters,
-}: PickHandlers & {
+  applyBar,
+}: SelectionHandlers & {
   groups: CountryGroup[];
   hop: Hop;
   type: Gateway['type'];
-  view: ReturnType<typeof resolveNode> | null;
+  activeKey: string | null;
+  shownKey: string | null;
   pref: ClassFilter;
   filterActive: boolean;
   loadingBlock: boolean;
   showEmpty: boolean;
   hasList: boolean;
-  selectedCode: string | null;
   onClearFilters: () => void;
+  applyBar: ReactNode;
 }) {
   const [activeCode, setActiveCode] = useState<string | null>(null);
 
@@ -739,92 +957,81 @@ function LocationListView({
     return () => window.removeEventListener('keydown', onKey);
   }, [activeCode]);
 
-  if (loadingBlock || showEmpty || !hasList) {
-    return (
-      <div className="loc-list-state">
-        <StateCard
-          loading={loadingBlock}
-          filterActive={filterActive}
-          pref={pref}
-          onClearFilters={onClearFilters}
-        />
-      </div>
-    );
-  }
+  const emptyState = loadingBlock || showEmpty || !hasList;
 
   return (
-    <div className="loc-list">
-      {groups.map((group) => {
-        const { country, filtered } = group;
-        const expanded = activeCode === country.code;
-        const selected = selectedCode === country.code;
-        const countrySelected =
-          view?.kind === 'country' && view.countryCode === country.code;
-        const counts = classCounts(filtered);
-        return (
-          <div
-            key={country.code}
-            className={`loc-row-group ${expanded ? 'open' : ''} ${
-              selected ? 'selected' : ''
-            }`}
-          >
-            <button
-              type="button"
-              className="loc-row"
-              aria-expanded={expanded}
-              aria-controls={`loc-detail-${country.code}`}
-              onClick={() => setActiveCode(expanded ? null : country.code)}
-            >
-              <ChevronRightIcon className="loc-row-chevron" />
-              <Flag code={country.code} alt="" className="loc-row-flag" />
-              <span className="loc-row-name truncate">{country.name}</span>
-              {selected && (
-                <span className="badge neutral loc-row-selected">
-                  <CheckIcon width={11} height={11} /> Selected
-                </span>
-              )}
-              <span className="loc-row-mix">
-                <ClassMix counts={counts} />
-              </span>
-              <span className="loc-row-count">
-                {filtered.length}{' '}
-                {filtered.length === 1 ? 'gateway' : 'gateways'}
-              </span>
-            </button>
-            {expanded && (
-              <div className="loc-row-detail" id={`loc-detail-${country.code}`}>
-                <div className="loc-row-actions">
-                  <span className="muted">
-                    Pick a whole country, a region, or pin a specific gateway.
+    <div className="loc-list-wrap">
+      {emptyState ? (
+        <div className="loc-list-state">
+          <StateCard
+            loading={loadingBlock}
+            filterActive={filterActive}
+            pref={pref}
+            onClearFilters={onClearFilters}
+          />
+        </div>
+      ) : (
+        <div className="loc-list">
+          {groups.map((group) => {
+            const { country, filtered } = group;
+            const expanded = activeCode === country.code;
+            const cKey = countryKey(country.code);
+            const active = activeKey === cKey;
+            const staged = shownKey === cKey && !active;
+            const counts = classCounts(filtered);
+            return (
+              <div
+                key={country.code}
+                className={`loc-row-group ${expanded ? 'open' : ''} ${
+                  active ? 'active' : ''
+                } ${staged ? 'staged' : ''}`}
+              >
+                <button
+                  type="button"
+                  className="loc-row"
+                  aria-expanded={expanded}
+                  aria-controls={`loc-detail-${country.code}`}
+                  onClick={() => setActiveCode(expanded ? null : country.code)}
+                >
+                  <ChevronRightIcon className="loc-row-chevron" />
+                  <Flag code={country.code} alt="" className="loc-row-flag" />
+                  <span className="loc-row-name truncate">
+                    {country.name}
                   </span>
-                  <button
-                    type="button"
-                    className={`btn sm ${countrySelected ? '' : 'primary'}`}
-                    onClick={() => onSelectCountry(country.code)}
-                    disabled={countrySelected}
+                  {(active || staged) && (
+                    <PickState active={active} staged={staged} />
+                  )}
+                  <span className="loc-row-mix">
+                    <ClassMix counts={counts} />
+                  </span>
+                  <span className="loc-row-count">
+                    {filtered.length}{' '}
+                    {filtered.length === 1 ? 'gateway' : 'gateways'}
+                  </span>
+                </button>
+                {expanded && (
+                  <div
+                    className="loc-row-detail"
+                    id={`loc-detail-${country.code}`}
                   >
-                    {countrySelected ? (
-                      <>
-                        <CheckIcon width={13} height={13} /> Country selected
-                      </>
-                    ) : (
-                      'Use whole country'
-                    )}
-                  </button>
-                </div>
-                <CountryRegions
-                  group={group}
-                  hop={hop}
-                  type={type}
-                  view={view}
-                  onSelectRegion={onSelectRegion}
-                  onSelectGateway={onSelectGateway}
-                />
+                    <CountryRegions
+                      group={group}
+                      hop={hop}
+                      type={type}
+                      activeKey={activeKey}
+                      shownKey={shownKey}
+                      onSelectCountry={onSelectCountry}
+                      onSelectRegion={onSelectRegion}
+                      onSelectGateway={onSelectGateway}
+                    />
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        );
-      })}
+            );
+          })}
+        </div>
+      )}
+      {applyBar}
     </div>
   );
 }
@@ -835,28 +1042,29 @@ function CountryPanel({
   group,
   hop,
   type,
-  view,
+  activeKey,
+  shownKey,
   onClose,
   onSelectCountry,
   onSelectRegion,
   onSelectGateway,
-}: {
+}: SelectionHandlers & {
   group: CountryGroup;
   hop: Hop;
   type: Gateway['type'];
-  view: ReturnType<typeof resolveNode> | null;
+  activeKey: string | null;
+  shownKey: string | null;
   onClose: () => void;
-  onSelectCountry: () => void;
-  onSelectRegion: (region: string) => void;
-  onSelectGateway: (gw: Gateway) => void;
 }) {
   const { country, all, filtered } = group;
-  const countrySelected =
-    view?.kind === 'country' && view.countryCode === country.code;
   const counts = classCounts(filtered);
 
   return (
-    <div className="country-panel" role="region" aria-label={`${country.name} locations`}>
+    <div
+      className="country-panel"
+      role="region"
+      aria-label={`${country.name} locations`}
+    >
       <div className="panel-head">
         <Flag code={country.code} alt="" variant="flag" className="flag" />
         <div className="country-panel-title">
@@ -885,29 +1093,14 @@ function CountryPanel({
         </div>
       </div>
 
-      <div className="country-panel-action">
-        <button
-          type="button"
-          className={`btn sm ${countrySelected ? '' : 'primary'}`}
-          onClick={onSelectCountry}
-          disabled={countrySelected}
-        >
-          {countrySelected ? (
-            <>
-              <CheckIcon width={13} height={13} /> Country selected
-            </>
-          ) : (
-            'Use whole country'
-          )}
-        </button>
-      </div>
-
       <div className="sheet-body">
         <CountryRegions
           group={group}
           hop={hop}
           type={type}
-          view={view}
+          activeKey={activeKey}
+          shownKey={shownKey}
+          onSelectCountry={onSelectCountry}
           onSelectRegion={onSelectRegion}
           onSelectGateway={onSelectGateway}
         />
@@ -920,21 +1113,26 @@ function CountryRegions({
   group,
   hop,
   type,
-  view,
+  activeKey,
+  shownKey,
+  onSelectCountry,
   onSelectRegion,
   onSelectGateway,
-}: {
+}: SelectionHandlers & {
   group: CountryGroup;
   hop: Hop;
   type: Gateway['type'];
-  view: ReturnType<typeof resolveNode> | null;
-  onSelectRegion: (region: string) => void;
-  onSelectGateway: (gw: Gateway) => void;
+  activeKey: string | null;
+  shownKey: string | null;
 }) {
   const { country, filtered } = group;
   const isExit = hop === 'exit';
+  const isUS = country.code.toUpperCase() === 'US';
+  const cKey = countryKey(country.code);
+  const wholeActive = activeKey === cKey;
+  const wholeStaged = shownKey === cKey && !wholeActive;
 
-  // Group filtered gateways by region name.
+  // Group filtered gateways by region name (falling back to city/Other).
   const regions = new Map<string, Gateway[]>();
   for (const gw of filtered) {
     const key = gw.location.region || gw.location.city || 'Other';
@@ -946,60 +1144,86 @@ function CountryRegions({
 
   return (
     <>
+      <button
+        type="button"
+        className={`pick-row pick-country ${wholeActive ? 'active' : ''} ${
+          wholeStaged ? 'staged' : ''
+        }`}
+        onClick={() => onSelectCountry(country.code)}
+        title={
+          isExit
+            ? `Select ${country.name} as a whole country for the exit`
+            : `Select ${country.name} as a whole country for the entry`
+        }
+      >
+        <span className="pick-row-main">
+          <span className="pick-row-title">Whole country</span>
+          <span className="pick-row-sub">
+            {filtered.length}{' '}
+            {filtered.length === 1 ? 'gateway' : 'gateways'} · let the service
+            pick one in {country.name}
+          </span>
+        </span>
+        <PickState active={wholeActive} staged={wholeStaged} />
+      </button>
       {regionNames.map((name) => {
         const gws = regions.get(name) ?? [];
-        const regionSelected =
-          view?.kind === 'region' &&
-          view.countryCode === country.code &&
-          view.title === name;
+        // Regions are a US-only daemon selector and require an exact region
+        // match, so only offer them when every gateway in the group has it.
+        const regionSelectable =
+          isUS &&
+          name !== 'Other' &&
+          gws.every((g) => g.location.region === name);
+        const rKey = regionKey(name);
+        const regionActive = activeKey === rKey;
+        const regionStaged = shownKey === rKey && !regionActive;
         return (
           <div className="region-block" key={name}>
-            <div className="region-head">
-              <span>{name}</span>
-              <span className="badge neutral">{gws.length}</span>
-              <div className="spacer" />
+            {regionSelectable ? (
               <button
                 type="button"
-                className={`btn sm ${regionSelected ? '' : 'ghost'}`}
+                className={`region-head region-pick ${
+                  regionActive ? 'active' : ''
+                } ${regionStaged ? 'staged' : ''}`}
                 onClick={() => onSelectRegion(name)}
-                disabled={regionSelected}
-                title={
-                  isExit
-                    ? `Use a gateway in ${name} as exit`
-                    : `Use a gateway in ${name} as entry`
-                }
+                title={`Select ${name} (US state) as a region`}
               >
-                {regionSelected ? (
-                  <>
-                    <CheckIcon width={12} height={12} /> Selected
-                  </>
-                ) : (
-                  'Use region'
-                )}
+                <span className="region-name">{name}</span>
+                <span className="badge neutral">{gws.length}</span>
+                <span className="spacer" />
+                <PickState active={regionActive} staged={regionStaged} />
               </button>
-            </div>
+            ) : (
+              <div className="region-head">
+                <span className="region-name">{name}</span>
+                <span className="badge neutral">{gws.length}</span>
+              </div>
+            )}
             {gws.map((gw) => {
-              const selected =
-                view?.kind === 'gateway' &&
-                view.gateway?.id === gw.id &&
-                view.countryCode === country.code;
+              const gKey = gatewayKey(gw.id);
+              const active = activeKey === gKey;
+              const staged = shownKey === gKey && !active;
               const score = type === 'wg' ? gw.wgScore : gw.mxScore;
               return (
-                <div
-                  className={`gw-row ${selected ? 'selected' : ''}`}
+                <button
+                  type="button"
+                  className={`gw-row ${active ? 'active' : ''} ${
+                    staged ? 'staged' : ''
+                  }`}
                   key={gw.id}
+                  onClick={() => onSelectGateway(gw)}
+                  title={
+                    isExit
+                      ? `Select ${gw.name} as the exit gateway`
+                      : `Select ${gw.name} as the entry gateway`
+                  }
                 >
-                  <div className="gw-main">
-                    <div className="gw-name">
+                  <span className="gw-main">
+                    <span className="gw-name">
                       <span className="truncate">{gw.name}</span>
                       <ClassBadge gw={gw} />
-                      {selected && (
-                        <span className="badge neutral">
-                          <PinIcon width={11} height={11} /> Pinned
-                        </span>
-                      )}
-                    </div>
-                    <div className="gw-meta">
+                    </span>
+                    <span className="gw-meta">
                       <span>{gw.location.city}</span>
                       <span className="sep">·</span>
                       <span className="mono">{gw.id.slice(0, 10)}</span>
@@ -1023,34 +1247,13 @@ function CountryRegions({
                           </span>
                         </>
                       )}
-                    </div>
-                  </div>
+                    </span>
+                  </span>
                   <span className="row gap-6" title={`Score: ${score}`}>
                     <ScoreBars score={score} />
                   </span>
-                  <button
-                    type="button"
-                    className={`btn sm ${selected ? '' : 'primary'}`}
-                    onClick={() => onSelectGateway(gw)}
-                    disabled={selected}
-                    title={
-                      isExit
-                        ? 'Pin this exit gateway. Pinning clears the automatic class restriction.'
-                        : 'Pin this entry gateway.'
-                    }
-                  >
-                    {selected ? (
-                      <>
-                        <CheckIcon width={12} height={12} /> Selected
-                      </>
-                    ) : (
-                      <>
-                        {isExit ? <PinIcon width={12} height={12} /> : null}
-                        {isExit ? 'Pin exit' : 'Select'}
-                      </>
-                    )}
-                  </button>
-                </div>
+                  <PickState active={active} staged={staged} />
+                </button>
               );
             })}
           </div>
@@ -1062,6 +1265,12 @@ function CountryRegions({
 
 /* ── main locations screen ────────────────────────────────────────────── */
 
+type DraftState = {
+  hop: Hop;
+  baseKey: string;
+  node: SelectedNode;
+};
+
 export function LocationsScreen({
   hop,
   onHopChange,
@@ -1070,6 +1279,7 @@ export function LocationsScreen({
   onHopChange: (hop: Hop) => void;
 }) {
   const config = useApp((s) => s.config);
+  const tunnel = useApp((s) => s.tunnel);
   const exitClassPref = useApp((s) => s.exitClassPref);
   const selectNode = useApp((s) => s.selectNode);
   const selectExitClass = useApp((s) => s.selectExitClass);
@@ -1084,10 +1294,18 @@ export function LocationsScreen({
 
   const [query, setQuery] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>(loadViewMode);
+  const [draft, setDraft] = useState<DraftState | null>(null);
+  const [applying, setApplying] = useState(false);
 
   useEffect(() => {
     ensureGatewaysForMode(mode);
   }, [mode, ensureGatewaysForMode]);
+
+  // A draft belongs to a single hop; switching Entry/Exit discards it.
+  useEffect(() => {
+    setDraft(null);
+    setApplying(false);
+  }, [hop]);
 
   const changeView = (next: ViewMode) => {
     setViewMode(next);
@@ -1112,7 +1330,7 @@ export function LocationsScreen({
     !isGatewayNode(currentNode) &&
     currentNode !== 'random';
 
-  const view = useMemo(
+  const activeView = useMemo(
     () => (currentNode ? resolveNode(currentNode, list) : null),
     [currentNode, list],
   );
@@ -1152,35 +1370,98 @@ export function LocationsScreen({
 
   const loadingBlock = loading && !list;
   const showEmpty = !loadingBlock && !!list && groups.length === 0;
-  const selectedAuto = currentNode !== null && isAutoNode(currentNode);
-  const selectedRandom = currentNode === 'random';
-  const selectedCode = view?.countryCode ?? null;
+
+  // A draft is only live while the active selection it was based on remains.
+  const activeDraftNode =
+    draft !== null &&
+    draft.hop === hop &&
+    currentNode !== null &&
+    draft.baseKey === nodeKey(currentNode) &&
+    nodeKey(draft.node) !== draft.baseKey
+      ? draft.node
+      : null;
+
+  // Keep showing the staged selection while the apply request is in flight.
+  const draftNode =
+    applying && draft && draft.hop === hop ? draft.node : activeDraftNode;
+
+  const shownNode = draftNode ?? currentNode;
+  const shownView = useMemo(
+    () => (shownNode ? resolveNode(shownNode, list) : null),
+    [shownNode, list],
+  );
+  const activeKey = currentNode ? nodeKey(currentNode) : null;
+  const shownKey = shownNode ? nodeKey(shownNode) : null;
+
+  const selectedAuto = shownNode !== null && isAutoNode(shownNode);
+  const selectedRandom = shownNode !== null && isRandomNode(shownNode);
+
+  const tunnelActive =
+    typeof tunnel === 'object' &&
+    tunnel !== null &&
+    ('connected' in tunnel || 'connecting' in tunnel);
+
+  const stageNode = (node: SelectedNode) => {
+    if (!currentNode || applying) return;
+    const baseKey = nodeKey(currentNode);
+    if (nodeKey(node) === baseKey) {
+      setDraft(null);
+      return;
+    }
+    setDraft({ hop, baseKey, node });
+  };
 
   const pickAuto = () => {
-    const node = selectedAuto && currentNode ? currentNode : DEFAULT_AUTO;
-    void selectNode(hop, node);
+    const node =
+      currentNode !== null && isAutoNode(currentNode)
+        ? currentNode
+        : DEFAULT_AUTO;
+    stageNode(node);
   };
 
   const pickRandom = () => {
-    void selectNode(hop, 'random');
+    stageNode('random');
   };
 
   const handleSelectCountry = (code: string) => {
-    void selectNode(hop, { country: { code } });
+    stageNode({ country: { code } });
   };
 
   const handleSelectRegion = (region: string) => {
-    void selectNode(hop, { region });
+    stageNode({ region });
   };
 
   const handleSelectGateway = (gw: Gateway) => {
-    void selectNode(hop, { gateway: { id: gw.id } });
+    stageNode({ gateway: { id: gw.id } });
+  };
+
+  const applyDraft = async () => {
+    if (!activeDraftNode || applying) return;
+    setApplying(true);
+    const ok = await selectNode(hop, activeDraftNode);
+    setApplying(false);
+    if (ok) setDraft(null);
   };
 
   const clearFilters = () => {
     setQuery('');
     void selectExitClass('any');
   };
+
+  const applyBar = (
+    <ApplyBar
+      hop={hop}
+      activeNode={currentNode}
+      activeView={activeView}
+      draftNode={draftNode}
+      draftView={draftNode ? shownView : null}
+      list={list}
+      reconnect={tunnelActive}
+      busy={applying}
+      onApply={() => void applyDraft()}
+      onCancel={() => setDraft(null)}
+    />
+  );
 
   return (
     <div className="page loc-page">
@@ -1310,8 +1591,8 @@ export function LocationsScreen({
             {!isExit ? (
               <>
                 The class filter is <b>browse-only for entry gateways</b>.
-                Automatic entry selection ignores it — pick a country or gateway
-                to use one of the gateways shown.
+                Automatic entry selection ignores it — stage a country or
+                gateway to use one of the gateways shown, then Apply.
               </>
             ) : liveFilter ? (
               <>
@@ -1326,7 +1607,7 @@ export function LocationsScreen({
               <>
                 Your exit is{' '}
                 {selectedRandom ? 'set to random' : 'pinned to a specific gateway'},
-                so this filter only narrows the map and lists below. Choose
+                so this filter only narrows the map and lists below. Stage
                 Automatic, a country or a region to apply it to automatic exit
                 selection.
               </>
@@ -1357,37 +1638,41 @@ export function LocationsScreen({
           availableCodes={availableCodes}
           hop={hop}
           type={type}
-          view={view}
+          activeKey={activeKey}
+          shownKey={shownKey}
+          selectedCode={shownView?.countryCode ?? null}
+          currentCode={activeView?.countryCode ?? null}
+          selectedAuto={selectedAuto}
+          selectedRandom={selectedRandom}
           pref={pref}
           filterActive={filterActive}
           loadingBlock={loadingBlock}
           showEmpty={showEmpty}
-          selectedCode={selectedCode}
-          selectedAuto={selectedAuto}
-          selectedRandom={selectedRandom}
           onSelectCountry={handleSelectCountry}
           onSelectRegion={handleSelectRegion}
           onSelectGateway={handleSelectGateway}
           onClearFilters={clearFilters}
           onSelectAuto={pickAuto}
           onSelectRandom={pickRandom}
+          applyBar={applyBar}
         />
       ) : (
         <LocationListView
           groups={groups}
           hop={hop}
           type={type}
-          view={view}
+          activeKey={activeKey}
+          shownKey={shownKey}
           pref={pref}
           filterActive={filterActive}
           loadingBlock={loadingBlock}
           showEmpty={showEmpty}
           hasList={!!list}
-          selectedCode={selectedCode}
           onSelectCountry={handleSelectCountry}
           onSelectRegion={handleSelectRegion}
           onSelectGateway={handleSelectGateway}
           onClearFilters={clearFilters}
+          applyBar={applyBar}
         />
       )}
     </div>

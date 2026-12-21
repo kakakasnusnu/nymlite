@@ -177,7 +177,15 @@ export default function App() {
         </div>
       </header>
 
-      <main className={`main ${screen === 'connect' ? 'main-connect' : ''}`}>
+      <main
+        className={`main ${
+          screen === 'connect'
+            ? 'main-connect'
+            : screen === 'locations'
+              ? 'main-locations'
+              : ''
+        }`}
+      >
         {bootError && (
           <div className="boot-error">
             <div className="banner danger" role="alert">

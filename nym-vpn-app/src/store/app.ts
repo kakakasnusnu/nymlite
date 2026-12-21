@@ -102,7 +102,8 @@ type AppState = {
   connect: () => Promise<void>;
   disconnect: () => Promise<void>;
   setMode: (mode: VpnMode) => Promise<void>;
-  selectNode: (hop: Hop, node: SelectedNode) => Promise<void>;
+  /** Save/apply a hop selection. Resolves false when the daemon call failed. */
+  selectNode: (hop: Hop, node: SelectedNode) => Promise<boolean>;
   refreshExit: () => Promise<void>;
   selectExitClass: (cls: ClassFilter) => Promise<void>;
   loadGateways: (type: GatewayType, force?: boolean) => Promise<void>;
@@ -268,7 +269,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   selectNode: async (hop, node) => {
     const { config, exitClassPref } = get();
-    if (!config) return;
+    if (!config) return false;
 
     // A pinned gateway or a random exit is explicit: the daemon's class
     // restriction is switched off so the choice is never rejected or narrowed,
@@ -307,7 +308,7 @@ export const useApp = create<AppState>((set, get) => ({
         config: prev,
         notice: { kind: 'danger', text: friendlyError(e) },
       });
-      return;
+      return false;
     }
 
     if (hop === 'exit') {
@@ -315,6 +316,7 @@ export const useApp = create<AppState>((set, get) => ({
       const view = resolveNode(node, get().gateways[type]);
       if (view.countryCode) recordExitLocation(view.countryCode);
     }
+    return true;
   },
 
   refreshExit: async () => {

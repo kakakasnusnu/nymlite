@@ -27,16 +27,39 @@ only as historical reference.
     and the pan/zoom state hook is `src/lib/use-map-viewport.ts`. The Connect map
     zooms to the entry/exit markers. Locations has a remembered Map/List toggle
     (`localStorage` `nymlite.locations-view`):
-    - Map: stage with drag pan, wheel zoom at cursor, double-click zoom,
-      keyboard +/-/0/arrows, zoom/Fit HUD, Automatic/Random pills, legend,
-      country polygons (countries with matching gateways are brighter via
-      `availableCountries`) and class-colored country dots; a persistent right-hand
-      details rail (`CountryPanel` / `CountryRegions`) shows the selected
-      country's regions and gateways. Clicking a dot or highlighted country
-      selects that country. On narrow widths the rail stacks below the map.
-    - List: full-width `loc-row` groups whose row click only expands inline
-      details; selection happens via "Use whole country", region or gateway
-      buttons.
+    - **Layout**: Locations (`main-locations`) fills the window width and the
+      remaining height below the top bar. Map and list grow to fill it; only the
+      list/rail scroll internally. At ≤1080px the layout stacks and the page
+      scrolls.
+    - **Map**: `WorldMap fill` fills the stage (no fixed aspect box); the SVG
+      still letterboxes the view, and dots/pointer math use `mapFit` /
+      `toStagePercent` / `pointToViewFraction` / `pixelDeltaToViewFraction`
+      from `src/lib/map.ts` against the measured stage size (ResizeObserver).
+      Drag pan, wheel zoom at cursor, double-click zoom, keyboard +/-/0/arrows,
+      zoom/Fit HUD, Automatic/Random pills, legend, country polygons (countries
+      with matching gateways are brighter via `availableCountries`) and
+      class-colored country dots (pulse on the active connection, ring on the
+      staged selection). A persistent 380px details rail (`CountryPanel` /
+      `CountryRegions`) shows gateway rows and the Apply bar.
+    - **List**: full-width `loc-row` groups in a scrollable panel with the Apply
+      bar as a footer; row click only expands inline details.
+    - **Draft + Apply**: clicking a country/dot, gateway row, "Whole country"
+      row, selectable US-state region header, or Automatic/Random pill only
+      stages a `DraftState` in `LocationsScreen` (visual-first; no daemon call,
+      no reconnect). The persistent `ApplyBar` summarizes the staged/current
+      selection; `Apply` saves it for the next connection when disconnected,
+      `Apply & reconnect` calls `selectNode` when a tunnel is active, and
+      `Cancel` discards the draft. Drafts survive Map↔List and reset on
+      Entry↔Exit switches; `selectNode` returns a boolean so a failed apply
+      keeps the draft.
+    - **Region selection is US-only**: render selectable region headers only
+      for `country.code === "US"` groups where every gateway has a non-empty
+      `location.region === name` (the daemon hard-codes `Country("US")` for
+      `Region`). Everywhere else region names are static grouping labels and
+      the selectable choices are the whole-country row or individual gateways.
+    - **No per-item CTAs**: active selection shows an "Active" badge, a pending
+      draft shows "Staged" + row highlight, and `CountryRegions` has no "Use
+      whole country"/"Use region"/"Pin exit" buttons or helper lines.
   - `src/components/HelpTip.tsx` is the "?" help popover used by the Locations
     class filter (hover/focus/click, Escape or outside click closes). It replaces
     explanatory sublines about ASN-based classification.
