@@ -172,9 +172,8 @@ export function SettingsScreen() {
               <div className="set-label">Default exit class</div>
               <div className="set-desc">
                 Applied to automatic exit selection (Automatic, country or region).
-                Pinning a specific gateway overrides it. Classification is based on
-                the gateway operator&apos;s ASN, not the server&apos;s physical
-                location.
+                Pinning a specific gateway overrides it. Changes apply from your
+                next connection.
                 {!exitIsApplied && (
                   <div className="set-note">
                     Currently overridden by a pinned or random exit.

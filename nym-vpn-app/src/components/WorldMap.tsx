@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { WORLD_COUNTRIES } from '../assets/world-countries';
 import {
   FULL_VIEW,
   MAP_HEIGHT,
@@ -16,17 +17,30 @@ const SCALE = MAP_WIDTH / 360; // px per degree in SVG units
  * World map backdrop. The frame keeps the SVG's aspect ratio so children
  * (markers, dots) can be absolutely positioned using percentages. Pass a
  * `view` to crop/zoom the map; position children with `toViewPercent`.
+ *
+ * Country shapes come from Natural Earth 110m admin-0 data and can be
+ * highlighted via `selectedCountry` / `hoveredCountry`. Clicks are delegated
+ * by the parent map stage through each path's `data-country` attribute.
  */
 export function WorldMap({
   children,
   className,
   view = FULL_VIEW,
+  selectedCountry = null,
+  hoveredCountry = null,
+  availableCountries = null,
 }: {
   children?: ReactNode;
   className?: string;
   view?: MapView;
+  selectedCountry?: string | null;
+  hoveredCountry?: string | null;
+  /** Countries that have selectable gateways; rendered slightly brighter. */
+  availableCountries?: ReadonlySet<string> | null;
 }) {
   const frameClass = ['map-frame', className].filter(Boolean).join(' ');
+  const selected = selectedCountry?.toLowerCase() ?? null;
+  const hovered = hoveredCountry?.toLowerCase() ?? null;
   return (
     <div
       className={frameClass}
@@ -38,13 +52,27 @@ export function WorldMap({
         preserveAspectRatio="xMidYMid meet"
         aria-hidden="true"
       >
-        <image
-          href="/world-map.svg"
-          x={0}
-          y={0}
-          width={MAP_WIDTH}
-          height={MAP_HEIGHT}
-        />
+        <g className="wm-countries">
+          {WORLD_COUNTRIES.map((country) => {
+            const code = country.code.toLowerCase();
+            const cls =
+              code === selected
+                ? 'wm-country selected'
+                : code === hovered
+                  ? 'wm-country hovered'
+                  : availableCountries?.has(country.code)
+                    ? 'wm-country available'
+                    : 'wm-country';
+            return (
+              <path
+                key={country.code}
+                data-country={country.code}
+                className={cls}
+                d={country.d}
+              />
+            );
+          })}
+        </g>
         <g className="wm-grid">
           {GRID_LATS.map((lat) => {
             const y = (MAP_LAT_TOP - lat) * SCALE;

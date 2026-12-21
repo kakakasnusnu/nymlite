@@ -18,10 +18,28 @@ only as historical reference.
   - Screens: `src/screens/Connect.tsx`, `Locations.tsx`, `Settings.tsx`,
     `Onboarding.tsx`. Shell: `src/App.tsx` (top bar: Refresh button left,
     centered nav, daemon status right).
-  - World map: `public/world-map.svg` (Natural Earth 110m land, generated
-    equirectangular SVG) rendered by `src/components/WorldMap.tsx`; map
-    projections/zooming live in `src/lib/map.ts`. The Connect map zooms to the
-    entry/exit markers; Locations shows the full world with country dots.
+  - World map: `scripts/generate-world-map.mjs` downloads Natural Earth 110m
+    admin-0 countries and writes `src/assets/world-countries.ts` (equirectangular
+    SVG paths, one per country). `src/components/WorldMap.tsx` renders them as
+    inline SVG with hover/selected country highlighting and an optional
+    `availableCountries` set (countries with matching gateways in Locations are
+    brighter); projections, view clamping and zoom math live in `src/lib/map.ts`,
+    and the pan/zoom state hook is `src/lib/use-map-viewport.ts`. The Connect map
+    zooms to the entry/exit markers. Locations has a remembered Map/List toggle
+    (`localStorage` `nymlite.locations-view`):
+    - Map: stage with drag pan, wheel zoom at cursor, double-click zoom,
+      keyboard +/-/0/arrows, zoom/Fit HUD, Automatic/Random pills, legend,
+      country polygons (countries with matching gateways are brighter via
+      `availableCountries`) and class-colored country dots; a persistent right-hand
+      details rail (`CountryPanel` / `CountryRegions`) shows the selected
+      country's regions and gateways. Clicking a dot or highlighted country
+      selects that country. On narrow widths the rail stacks below the map.
+    - List: full-width `loc-row` groups whose row click only expands inline
+      details; selection happens via "Use whole country", region or gateway
+      buttons.
+  - `src/components/HelpTip.tsx` is the "?" help popover used by the Locations
+    class filter (hover/focus/click, Escape or outside click closes). It replaces
+    explanatory sublines about ASN-based classification.
   - Refresh button (`refreshExit` in the store + `src/lib/exit-rotation.ts`):
     picks a random eligible exit country for the current mode and class
     preference that has not been used within 24 hours, then selects it via the
@@ -62,6 +80,13 @@ additions; regenerate after changing any `#[derive(TS)]` type.
 - The exit class preference (`Any` / `Residential` / `Datacenter`) is stored
   in the daemon flags and applies to automatic exits: Automatic, country and
   region selection.
+- Changing the exit class **never reconnects** an active tunnel. The daemon
+  setters only persist the flags; `set_target_state(Secured)` and
+  `reconnect_tunnel()` both push the latest tunnel settings right before
+  `Connect`, and node/setting changes push them through
+  `update_tunnel_settings_with_throttle()`. So a new class applies from the
+  next connection (including a reconnect), or immediately with the next node
+  selection. The Settings UI says "Changes apply from your next connection."
 - Pinning a specific exit gateway or choosing a random exit is explicit: the
   UI clears the daemon flags (Any) so the choice is never rejected or narrowed
   by the class filter, while the UI keeps the user's saved preference in

@@ -3,8 +3,8 @@
 NymLite is an independent, minimal Windows desktop client for the NymVPN
 network, forked from [`nym-vpn-client`](https://github.com/nymtech/nym-vpn-client)
 at tag `nym-vpn-v2026.18.1`. It keeps the upstream `nym-vpnd` daemon and Rust
-core, and replaces the React UI with a dark-first, wide layout and a horizontal
-country browser.
+core, and replaces the React UI with a dark-first, wide layout and an
+interactive world map / list locations browser.
 
 NymLite is licensed under the GNU GPL v3, like the upstream code it is based on.
 "NymVPN" and "Nym" are trademarks of their respective owner. This is not an
@@ -27,9 +27,12 @@ official Nym Technologies release.
     support (`nym-vpnc gateway set --datacenter-exit on`,
     `nym-vpnc gateway get` shows "Datacenter exit",
     `nym-vpnc gateway list --datacenter`).
-  - `nym-vpn-lib`: config manager setters keep the flags mutually exclusive;
-    the tunnel state machine treats a change as requiring a reconnect;
-    auto-selection and the SOCKS5 exit filter respect both flags.
+  - `nym-vpn-lib`: config manager setters keep the flags mutually exclusive.
+    Changing a flag persists it without pushing new tunnel settings, so it
+    never reconnects an active tunnel. The latest settings are sent before
+    every connect and reconnect (and on node/other setting changes), so a new
+    flag takes effect from the next connection or node change. Auto-selection
+    and the SOCKS5 exit filter respect both flags.
   - Service config schema bumped to **v17** with `datacenter_exit` defaulting to
     `false`. v16 and older configs migrate automatically.
 - The flags only affect **automatic exit selection** (Automatic, country or
@@ -53,14 +56,31 @@ official Nym Technologies release.
     shows the connection state, timer, symmetrical Entry/Exit summaries, a
     simple rectangular Connect/Disconnect button, and the WireGuard / Mixnet
     mode toggle.
-  - **Locations** — dedicated world-map view with clickable country dots
-    (averaged gateway coordinates, sized by gateway count, colored by class).
-    Top controls provide search, Entry/Exit selection, the Any / Residential /
-    Datacenter class filter, Automatic/Random pills and counts; clicking a dot
-    opens a centered country sheet with regions, gateway pinning, and class
-    badges. Class is derived from the operator's ASN (ipinfo), not the server's
-    physical location; missing ASN data is shown as "Unknown" and excluded from
-    both class filters.
+  - **Locations** — Map / List view toggle (remembered in `localStorage` key
+    `nymlite.locations-view`). Both views share the search box, Entry/Exit
+    switch, Any / Residential / Datacenter class filter with counts, and
+    Automatic/Random pills.
+    - **Map view** — an interactive Natural Earth 110m world map rendered as
+      inline SVG country polygons (`scripts/generate-world-map.mjs` generates
+      `src/assets/world-countries.ts`), with pointer drag-to-pan, wheel zoom at
+      the cursor, double-click zoom, keyboard shortcuts (+, -, 0, arrows), and
+      zoom / Fit HUD controls. Countries that have gateways matching the
+      current filters are highlighted and can be hovered and clicked; country
+      dots sit at averaged gateway coordinates (sized by gateway count,
+      colored by class, with a ring/pulse on the selected country). A persistent
+      right-hand details rail shows the selected country's regions, gateways
+      and class badges, so the map never resizes when a selection changes.
+    - **List view** — full-width country rows with flag, class composition,
+      gateway count and Selected badge; clicking a row expands its regions and
+      gateways inline, with "Use whole country", "Use region" and pin actions.
+    - Class is derived from the operator's ASN (ipinfo), not the server's
+      physical location. The "?" help icon next to the class filter explains
+      this in a real tooltip (hover, focus or click; Escape/outside click
+      dismisses). Gateways without ASN data are shown as "Unknown" and excluded
+      from both restricted filters.
+    - Changing the exit class never reconnects an active tunnel; the new class
+      applies from the next connection, or immediately when the next automatic
+      exit is selected.
   - **Settings** — mode, default exit class, LAN access, IPv6, ad blocking,
     conflict detection, bridge mode, account status/ID/traffic, forget device.
   - **Onboarding** — 24-word recovery phrase entry with links to create/sign

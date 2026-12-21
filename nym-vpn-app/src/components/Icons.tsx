@@ -20,6 +20,40 @@ export const PowerIcon = (p: P) => (
   </svg>
 );
 
+export const MapIcon = (p: P) => (
+  <svg {...base(p)}>
+    <path d="m3 6 6-2 6 2 6-2v14l-6 2-6-2-6 2V6Z" />
+    <path d="M9 4v14M15 6v14" />
+  </svg>
+);
+
+export const ListIcon = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M8.5 6.5H21M8.5 12H21M8.5 17.5H21" />
+    <circle cx="4" cy="6.5" r="0.7" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="12" r="0.7" fill="currentColor" stroke="none" />
+    <circle cx="4" cy="17.5" r="0.7" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+export const PlusIcon = (p: P) => (
+  <svg {...base({ strokeWidth: 2.2, ...p })}>
+    <path d="M12 5v14M5 12h14" />
+  </svg>
+);
+
+export const MinusIcon = (p: P) => (
+  <svg {...base({ strokeWidth: 2.2, ...p })}>
+    <path d="M5 12h14" />
+  </svg>
+);
+
+export const FitIcon = (p: P) => (
+  <svg {...base(p)}>
+    <path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" />
+  </svg>
+);
+
 export const RefreshIcon = (p: P) => (
   <svg {...base(p)}>
     <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />

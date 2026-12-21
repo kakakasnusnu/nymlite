@@ -1093,6 +1093,10 @@ impl NymVpnService {
             match new_state {
                 TargetState::Secured => {
                     self.statistics_event_sender.report_connection_request();
+                    // NymLite fork: push the latest config (including the exit
+                    // class flags, which are persisted without a tunnel update)
+                    // before connecting, so a new connection always uses them.
+                    self.update_tunnel_settings();
                     let _ = self.command_sender.send(TunnelCommand::Connect);
                 }
                 TargetState::Unsecured => {
@@ -1113,11 +1117,14 @@ impl NymVpnService {
                 // Flush any settings update that is still pending behind the
                 // throttle timer so the upcoming Connect uses the latest config.
                 // Otherwise a reconnect can race ahead of the throttled
-                // SetTunnelSettings and re-run with stale settings
+                // SetTunnelSettings and re-run with stale settings.
                 if !self.tunnel_settings_update_timer.is_terminated() {
                     self.tunnel_settings_update_timer.set(Fuse::terminated());
-                    self.update_tunnel_settings();
                 }
+                // NymLite fork: always push the latest config on reconnect too,
+                // so persisted exit-class flags changed since the last
+                // connection apply without a separate settings update.
+                self.update_tunnel_settings();
                 self.statistics_event_sender.report_connection_request();
                 let _ = self.command_sender.send(TunnelCommand::Connect);
                 true
@@ -1711,17 +1718,20 @@ impl NymVpnService {
     }
 
     async fn handle_set_residential_exit(&mut self, residential_exit: bool) {
+        // NymLite fork: the exit class only narrows automatic exit selection.
+        // Persist it without pushing new tunnel settings, so changing the
+        // preference never reconnects an active tunnel. The new flag is picked
+        // up on the next connect, node change or reconnect.
         self.config_manager
             .set_residential_exit(residential_exit)
             .await;
-        self.update_tunnel_settings_with_throttle();
     }
 
     async fn handle_set_datacenter_exit(&mut self, datacenter_exit: bool) {
+        // NymLite fork: see handle_set_residential_exit.
         self.config_manager
             .set_datacenter_exit(datacenter_exit)
             .await;
-        self.update_tunnel_settings_with_throttle();
     }
 
     async fn handle_set_enable_custom_dns(&mut self, enable_custom_dns: bool) {
