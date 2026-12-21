@@ -21,7 +21,6 @@ import {
   gatewayClass,
   isAutoNode,
   isCountryNode,
-  isGatewayNode,
   isRegionNode,
   isRandomNode,
   matchesFilter,
@@ -51,7 +50,6 @@ import {
   FitIcon,
   GlobeIcon,
   HomeIcon,
-  InfoIcon,
   LayersIcon,
   ListIcon,
   MapIcon,
@@ -299,8 +297,6 @@ function StateCard({
 
 function ApplyBar({
   hop,
-  activeNode,
-  activeView,
   draftNode,
   draftView,
   list,
@@ -310,58 +306,43 @@ function ApplyBar({
   onCancel,
 }: {
   hop: Hop;
-  activeNode: SelectedNode | null;
-  activeView: ReturnType<typeof resolveNode> | null;
-  draftNode: SelectedNode | null;
-  draftView: ReturnType<typeof resolveNode> | null;
+  draftNode: SelectedNode;
+  draftView: ReturnType<typeof resolveNode>;
   list: GatewaysByCountry[] | undefined;
   reconnect: boolean;
   busy: boolean;
   onApply: () => void;
   onCancel: () => void;
 }) {
-  const staged = draftNode !== null && draftView !== null;
-  const node = staged ? draftNode : activeNode;
-  const view = staged ? draftView : activeView;
-  const summary = node && view ? summarizeSelection(node, view, list) : null;
+  const summary = summarizeSelection(draftNode, draftView, list);
 
   return (
     <div
-      className={`apply-bar ${staged ? 'staged' : ''}`}
+      className="apply-bar staged"
       role="region"
-      aria-label="Selection actions"
+      aria-label="Staged selection actions"
     >
       <div className="apply-bar-info" aria-live="polite">
-        <span className="apply-bar-eyebrow">
-          {staged ? `Staged ${hop} change` : `Current ${hop}`}
-        </span>
-        {summary ? (
-          <>
-            <strong className="apply-bar-title" title={summary.title}>
-              {summary.title}
-            </strong>
-            <span className="apply-bar-detail">{summary.detail}</span>
-          </>
-        ) : (
-          <span className="apply-bar-detail">Nothing selected</span>
-        )}
+        <span className="apply-bar-eyebrow">Staged {hop} change</span>
+        <strong className="apply-bar-title" title={summary.title}>
+          {summary.title}
+        </strong>
+        <span className="apply-bar-detail">{summary.detail}</span>
       </div>
       <div className="apply-bar-actions">
-        {staged && (
-          <button
-            type="button"
-            className="btn sm ghost"
-            onClick={onCancel}
-            disabled={busy}
-          >
-            Cancel
-          </button>
-        )}
+        <button
+          type="button"
+          className="btn sm ghost"
+          onClick={onCancel}
+          disabled={busy}
+        >
+          Cancel
+        </button>
         <button
           type="button"
           className="btn sm primary"
           onClick={onApply}
-          disabled={!staged || busy}
+          disabled={busy}
           title={
             reconnect
               ? 'Apply this selection and reconnect the active tunnel'
@@ -986,29 +967,48 @@ function LocationListView({
                   active ? 'active' : ''
                 } ${staged ? 'staged' : ''}`}
               >
-                <button
-                  type="button"
-                  className="loc-row"
-                  aria-expanded={expanded}
-                  aria-controls={`loc-detail-${country.code}`}
-                  onClick={() => setActiveCode(expanded ? null : country.code)}
-                >
-                  <ChevronRightIcon className="loc-row-chevron" />
-                  <Flag code={country.code} alt="" className="loc-row-flag" />
-                  <span className="loc-row-name truncate">
-                    {country.name}
-                  </span>
-                  {(active || staged) && (
-                    <PickState active={active} staged={staged} />
-                  )}
-                  <span className="loc-row-mix">
-                    <ClassMix counts={counts} />
-                  </span>
-                  <span className="loc-row-count">
-                    {filtered.length}{' '}
-                    {filtered.length === 1 ? 'gateway' : 'gateways'}
-                  </span>
-                </button>
+                <div className="loc-row">
+                  <button
+                    type="button"
+                    className="loc-row-toggle"
+                    aria-expanded={expanded}
+                    aria-controls={`loc-detail-${country.code}`}
+                    aria-label={`${
+                      expanded ? 'Collapse' : 'Expand'
+                    } ${country.name} gateways`}
+                    title={expanded ? 'Collapse gateways' : 'Show gateways'}
+                    onClick={() =>
+                      setActiveCode(expanded ? null : country.code)
+                    }
+                  >
+                    <ChevronRightIcon className="loc-row-chevron" />
+                  </button>
+                  <button
+                    type="button"
+                    className="loc-row-pick"
+                    onClick={() => onSelectCountry(country.code)}
+                    title={
+                      hop === 'exit'
+                        ? `Select ${country.name} as a whole country for the exit`
+                        : `Select ${country.name} as a whole country for the entry`
+                    }
+                  >
+                    <Flag code={country.code} alt="" className="loc-row-flag" />
+                    <span className="loc-row-name truncate">
+                      {country.name}
+                    </span>
+                    {(active || staged) && (
+                      <PickState active={active} staged={staged} />
+                    )}
+                    <span className="loc-row-mix">
+                      <ClassMix counts={counts} />
+                    </span>
+                    <span className="loc-row-count">
+                      {filtered.length}{' '}
+                      {filtered.length === 1 ? 'gateway' : 'gateways'}
+                    </span>
+                  </button>
+                </div>
                 {expanded && (
                   <div
                     className="loc-row-detail"
@@ -1058,6 +1058,9 @@ function CountryPanel({
 }) {
   const { country, all, filtered } = group;
   const counts = classCounts(filtered);
+  const cKey = countryKey(country.code);
+  const wholeActive = activeKey === cKey;
+  const wholeStaged = shownKey === cKey && !wholeActive;
 
   return (
     <div
@@ -1066,20 +1069,38 @@ function CountryPanel({
       aria-label={`${country.name} locations`}
     >
       <div className="panel-head">
-        <Flag code={country.code} alt="" variant="flag" className="flag" />
-        <div className="country-panel-title">
-          <div className="panel-title">{country.name}</div>
-          <div className="panel-sub">
-            {filtered.length}
-            {filtered.length !== all.length ? ` of ${all.length}` : ''}{' '}
-            {filtered.length === 1 ? 'gateway' : 'gateways'}
-            {counts.residential > 0
-              ? ` · ${counts.residential} residential`
-              : ''}
-            {counts.datacenter > 0 ? ` · ${counts.datacenter} datacenter` : ''}
-            {counts.unknown > 0 ? ` · ${counts.unknown} unknown` : ''}
-          </div>
-        </div>
+        <button
+          type="button"
+          className={`panel-pick ${wholeActive ? 'active' : ''} ${
+            wholeStaged ? 'staged' : ''
+          }`}
+          onClick={() => onSelectCountry(country.code)}
+          title={
+            hop === 'exit'
+              ? `Select ${country.name} as a whole country for the exit`
+              : `Select ${country.name} as a whole country for the entry`
+          }
+        >
+          <Flag code={country.code} alt="" variant="flag" className="flag" />
+          <span className="country-panel-title">
+            <span className="panel-title-row">
+              <span className="panel-title">{country.name}</span>
+              <PickState active={wholeActive} staged={wholeStaged} />
+            </span>
+            <span className="panel-sub">
+              {filtered.length}
+              {filtered.length !== all.length ? ` of ${all.length}` : ''}{' '}
+              {filtered.length === 1 ? 'gateway' : 'gateways'}
+              {counts.residential > 0
+                ? ` · ${counts.residential} residential`
+                : ''}
+              {counts.datacenter > 0
+                ? ` · ${counts.datacenter} datacenter`
+                : ''}
+              {counts.unknown > 0 ? ` · ${counts.unknown} unknown` : ''}
+            </span>
+          </span>
+        </button>
         <div className="panel-actions">
           <button
             type="button"
@@ -1095,6 +1116,7 @@ function CountryPanel({
 
       <div className="sheet-body">
         <CountryRegions
+          key={country.code}
           group={group}
           hop={hop}
           type={type}
@@ -1115,7 +1137,6 @@ function CountryRegions({
   type,
   activeKey,
   shownKey,
-  onSelectCountry,
   onSelectRegion,
   onSelectGateway,
 }: SelectionHandlers & {
@@ -1128,9 +1149,6 @@ function CountryRegions({
   const { country, filtered } = group;
   const isExit = hop === 'exit';
   const isUS = country.code.toUpperCase() === 'US';
-  const cKey = countryKey(country.code);
-  const wholeActive = activeKey === cKey;
-  const wholeStaged = shownKey === cKey && !wholeActive;
 
   // Group filtered gateways by region name (falling back to city/Other).
   const regions = new Map<string, Gateway[]>();
@@ -1142,30 +1160,19 @@ function CountryRegions({
   }
   const regionNames = [...regions.keys()].sort((a, b) => a.localeCompare(b));
 
+  // Region sections start expanded; clicking a header toggles its gateways.
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const toggleRegion = (name: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
   return (
     <>
-      <button
-        type="button"
-        className={`pick-row pick-country ${wholeActive ? 'active' : ''} ${
-          wholeStaged ? 'staged' : ''
-        }`}
-        onClick={() => onSelectCountry(country.code)}
-        title={
-          isExit
-            ? `Select ${country.name} as a whole country for the exit`
-            : `Select ${country.name} as a whole country for the entry`
-        }
-      >
-        <span className="pick-row-main">
-          <span className="pick-row-title">Whole country</span>
-          <span className="pick-row-sub">
-            {filtered.length}{' '}
-            {filtered.length === 1 ? 'gateway' : 'gateways'} · let the service
-            pick one in {country.name}
-          </span>
-        </span>
-        <PickState active={wholeActive} staged={wholeStaged} />
-      </button>
       {regionNames.map((name) => {
         const gws = regions.get(name) ?? [];
         // Regions are a US-only daemon selector and require an exact region
@@ -1177,29 +1184,38 @@ function CountryRegions({
         const rKey = regionKey(name);
         const regionActive = activeKey === rKey;
         const regionStaged = shownKey === rKey && !regionActive;
+        const isCollapsed = collapsed.has(name);
         return (
-          <div className="region-block" key={name}>
-            {regionSelectable ? (
-              <button
-                type="button"
-                className={`region-head region-pick ${
-                  regionActive ? 'active' : ''
-                } ${regionStaged ? 'staged' : ''}`}
-                onClick={() => onSelectRegion(name)}
-                title={`Select ${name} (US state) as a region`}
-              >
-                <span className="region-name">{name}</span>
-                <span className="badge neutral">{gws.length}</span>
-                <span className="spacer" />
-                <PickState active={regionActive} staged={regionStaged} />
-              </button>
-            ) : (
-              <div className="region-head">
-                <span className="region-name">{name}</span>
-                <span className="badge neutral">{gws.length}</span>
-              </div>
-            )}
-            {gws.map((gw) => {
+          <div
+            className={`region-block ${isCollapsed ? 'collapsed' : ''}`}
+            key={name}
+          >
+            <button
+              type="button"
+              className={`region-head region-toggle ${
+                regionSelectable ? 'region-pick' : ''
+              } ${regionActive ? 'active' : ''} ${
+                regionStaged ? 'staged' : ''
+              }`}
+              aria-expanded={!isCollapsed}
+              onClick={() => {
+                toggleRegion(name);
+                if (regionSelectable) onSelectRegion(name);
+              }}
+              title={
+                regionSelectable
+                  ? `Select ${name} as a region and collapse or expand its gateways`
+                  : `Show or hide gateways in ${name}`
+              }
+            >
+              <ChevronRightIcon className="region-chevron" />
+              <span className="region-name">{name}</span>
+              <span className="badge neutral">{gws.length}</span>
+              <span className="spacer" />
+              <PickState active={regionActive} staged={regionStaged} />
+            </button>
+            {!isCollapsed &&
+              gws.map((gw) => {
               const gKey = gatewayKey(gw.id);
               const active = activeKey === gKey;
               const staged = shownKey === gKey && !active;
@@ -1322,14 +1338,6 @@ export function LocationsScreen({
   const filterActive = pref !== 'any';
   const isExit = hop === 'exit';
 
-  // The class filter is enforced by the daemon only for auto/country/region
-  // exits. Pinned exits and entry selection are browse-only.
-  const liveFilter =
-    isExit &&
-    currentNode !== null &&
-    !isGatewayNode(currentNode) &&
-    currentNode !== 'random';
-
   const activeView = useMemo(
     () => (currentNode ? resolveNode(currentNode, list) : null),
     [currentNode, list],
@@ -1448,20 +1456,27 @@ export function LocationsScreen({
     void selectExitClass('any');
   };
 
-  const applyBar = (
-    <ApplyBar
-      hop={hop}
-      activeNode={currentNode}
-      activeView={activeView}
-      draftNode={draftNode}
-      draftView={draftNode ? shownView : null}
-      list={list}
-      reconnect={tunnelActive}
-      busy={applying}
-      onApply={() => void applyDraft()}
-      onCancel={() => setDraft(null)}
-    />
-  );
+  // Clicking the active hop (e.g. Exit while already on Exit) also discards a
+  // staged draft for that hop, not only switching to the other hop.
+  const changeHop = (next: Hop) => {
+    setDraft(null);
+    setApplying(false);
+    onHopChange(next);
+  };
+
+  const applyBar =
+    draftNode && shownView ? (
+      <ApplyBar
+        hop={hop}
+        draftNode={draftNode}
+        draftView={shownView}
+        list={list}
+        reconnect={tunnelActive}
+        busy={applying}
+        onApply={() => void applyDraft()}
+        onCancel={() => setDraft(null)}
+      />
+    ) : null;
 
   return (
     <div className="page loc-page">
@@ -1502,7 +1517,7 @@ export function LocationsScreen({
               role="radio"
               aria-checked={hop === 'entry'}
               className={hop === 'entry' ? 'active' : ''}
-              onClick={() => onHopChange('entry')}
+              onClick={() => changeHop('entry')}
             >
               Entry
             </button>
@@ -1511,7 +1526,7 @@ export function LocationsScreen({
               role="radio"
               aria-checked={hop === 'exit'}
               className={hop === 'exit' ? 'active' : ''}
-              onClick={() => onHopChange('exit')}
+              onClick={() => changeHop('exit')}
             >
               Exit
             </button>
@@ -1583,38 +1598,6 @@ export function LocationsScreen({
           </span>
         </div>
       </div>
-
-      {filterActive && (
-        <div className="banner info loc-hint">
-          <InfoIcon />
-          <div>
-            {!isExit ? (
-              <>
-                The class filter is <b>browse-only for entry gateways</b>.
-                Automatic entry selection ignores it — stage a country or
-                gateway to use one of the gateways shown, then Apply.
-              </>
-            ) : liveFilter ? (
-              <>
-                Automatic exit selection is limited to{' '}
-                <b>
-                  {pref === 'residential' ? 'residential' : 'datacenter'}
-                </b>{' '}
-                ASNs. Pinning a specific exit gateway overrides this restriction.
-                Changes apply from your next connection.
-              </>
-            ) : (
-              <>
-                Your exit is{' '}
-                {selectedRandom ? 'set to random' : 'pinned to a specific gateway'},
-                so this filter only narrows the map and lists below. Stage
-                Automatic, a country or a region to apply it to automatic exit
-                selection.
-              </>
-            )}
-          </div>
-        </div>
-      )}
 
       {error && !list && (
         <div className="banner danger loc-hint">

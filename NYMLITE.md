@@ -46,7 +46,10 @@ official Nym Technologies release.
   new directory, so it does not clash with an official NymVPN install.
 - New React UI (plain CSS design system, no Tailwind/i18n frameworks):
   - **Shell** — horizontal top bar: a Refresh button on the left, centered
-    Connect / Locations / Settings buttons, daemon status on the right.
+    Connect / Locations / Settings buttons, and live status on the right that
+    follows daemon reachability and tunnel events (Service connected / Connected
+    / Connecting… / Reconnecting… / Disconnecting… / Connection failed /
+    Offline; tooltip carries daemon and error detail).
     Refresh picks a fresh exit location for the current mode and class
     preference, skipping any exit country used in the last 24 hours
     (`localStorage` key `nymlite.exit-history`; the cooldown is
@@ -71,30 +74,36 @@ official Nym Technologies release.
       and can be hovered and clicked; country dots sit at averaged gateway
       coordinates (sized by gateway count, colored by class; the active
       connection pulses while a staged selection gets a ring). A persistent
-      right-hand details rail (380px) shows the selected country's gateways,
-      class badges and the Apply bar, so the map never resizes when a selection
-      changes.
-    - **List view** — full-width country rows that fill the remaining height and
+      right-hand details rail (380px) shows the selected country's gateways and
+      class badges (no resize on selection); the Apply bar sits at the bottom of
+      the rail only while a change is staged.
+    - **List view** — full-width country rows fill the remaining height and
       scroll internally, with flag, class composition, gateway count and
-      Active/Staged badge; clicking a row expands its options inline and the
-      Apply bar stays as a footer below the list.
+      Active/Staged badge. A dedicated chevron toggles the row's inline
+      regions/gateways; clicking the flag/name selects the whole country. The
+      Apply bar is a footer below the list only while a change is staged.
     - **Visual-first selection** — map/list clicks (country, dot, gateway,
       region, Automatic/Random) only stage a draft selection and never touch the
-      daemon. A persistent Apply bar summarizes the staged or current exit/entry
-      and has `Cancel`, plus `Apply` when disconnected (saves for the next
-      connection) or `Apply & reconnect` when a tunnel is active. Drafts survive
-      Map/List switches and reset when switching Entry/Exit.
-    - **Selectable items** — the "Whole country" row, gateway rows, and US-state
-      region headers (only regions the daemon supports: `country == "US"` with
-      a real non-empty `location.region`) are clickable rows themselves; there
-      are no per-item action buttons or helper lines. Non-US region labels are
-      plain grouping headers. Active selection keeps an "Active" marker and a
-      pending draft is highlighted as "Staged".
+      daemon. The Apply bar appears only while a draft exists: it summarizes the
+      staged selection and offers `Cancel`, plus `Apply` when disconnected
+      (saves for the next connection) or `Apply & reconnect` when a tunnel is
+      active. Drafts survive Map/List switches and reset when switching
+      Entry/Exit or clicking the already-active Entry/Exit tab.
+    - **Selectable items** — the country header in the map rail and the
+      flag/name part of each list row select the whole country; gateway rows and
+      selectable US-state region headers (only regions the daemon supports:
+      `country == "US"` with a real non-empty `location.region`) are clickable
+      rows themselves. Region sections are accordions: clicking a region header
+      collapses/expands its gateway list (US-state headers also stage the
+      region). There is no standalone "Whole country" row, no per-item action
+      buttons or helper lines, and active/pending choices carry "Active" /
+      "Staged" markers.
     - Class is derived from the operator's ASN (ipinfo), not the server's
       physical location. The "?" help icon next to the class filter explains
       this in a real tooltip (hover, focus or click; Escape/outside click
-      dismisses). Gateways without ASN data are shown as "Unknown" and excluded
-      from both restricted filters.
+      dismisses); selecting Residential or Datacenter shows no inline banner.
+      Gateways without ASN data are shown as "Unknown" and excluded from both
+      restricted filters.
     - Changing the exit class never reconnects an active tunnel; the new class
       applies from the next connection, or immediately when the next automatic
       exit is selected.

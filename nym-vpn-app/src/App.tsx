@@ -4,7 +4,8 @@ import { ConnectScreen } from './screens/Connect';
 import { LocationsScreen } from './screens/Locations';
 import { SettingsScreen } from './screens/Settings';
 import { OnboardingScreen } from './screens/Onboarding';
-import type { Hop } from './types/tauri';
+import type { Hop, TTunnelState, VpndStatus } from './types/tauri';
+import { describeTunnelError } from './lib/errors';
 import { ipc } from './lib/ipc';
 import {
   AlertIcon,
@@ -20,39 +21,126 @@ type Screen = 'connect' | 'locations' | 'settings';
 // dark UI paints. Show it once, as soon as the first render is committed.
 let windowShown = false;
 
-function daemonInfo(status: ReturnType<typeof useApp.getState>['daemon']): {
+type StatusInfo = {
   tone: 'ok' | 'warn' | 'err';
+  pulse: boolean;
   label: string;
   detail: string;
-} {
-  if (!status) return { tone: 'warn', label: 'Starting…', detail: 'Checking service' };
-  if (status === 'down') {
+};
+
+/**
+ * Top-bar status: daemon reachability first, then the live tunnel state from
+ * `tunnel-state` events (connected / connecting / reconnecting / disconnecting
+ * / offline / failed). Updates as soon as the daemon emits a new state.
+ */
+function statusInfo(
+  daemon: VpndStatus | null,
+  tunnel: TTunnelState,
+  tunnelError: string | null,
+): StatusInfo {
+  if (!daemon) {
+    return {
+      tone: 'warn',
+      pulse: true,
+      label: 'Starting…',
+      detail: 'Checking service',
+    };
+  }
+  if (daemon === 'down') {
     return {
       tone: 'err',
+      pulse: false,
       label: 'Service offline',
       detail: 'nym-vpnd is not reachable',
     };
   }
-  if (status === 'authDenied') {
+  if (daemon === 'authDenied') {
     return {
       tone: 'err',
+      pulse: false,
       label: 'Service refused',
       detail: 'Authentication denied',
     };
   }
-  if ('nonCompat' in status) {
+  if ('nonCompat' in daemon) {
     return {
       tone: 'warn',
+      pulse: false,
       label: 'Version mismatch',
-      detail: `Daemon ${status.nonCompat.current.version} needs ${status.nonCompat.requirement}`,
+      detail: `Daemon ${daemon.nonCompat.current.version} needs ${daemon.nonCompat.requirement}`,
     };
   }
+
+  const serviceDetail = daemon.ok
+    ? `daemon v${daemon.ok.version} · ${daemon.ok.network}`
+    : 'daemon reachable';
+
+  if (typeof tunnel === 'object' && tunnel !== null) {
+    if ('connected' in tunnel) {
+      return {
+        tone: 'ok',
+        pulse: false,
+        label: 'Connected',
+        detail: `Tunnel active · ${serviceDetail}`,
+      };
+    }
+    if ('connecting' in tunnel) {
+      const attempt = tunnel.connecting.retryAttempt;
+      return {
+        tone: 'warn',
+        pulse: true,
+        label: attempt > 0 ? 'Reconnecting…' : 'Connecting…',
+        detail:
+          attempt > 0
+            ? `Retry attempt ${attempt} · ${serviceDetail}`
+            : `Establishing the tunnel · ${serviceDetail}`,
+      };
+    }
+    if ('disconnecting' in tunnel) {
+      const action = tunnel.disconnecting;
+      const reconnecting = action === 'reconnect' || action === 'offline';
+      return {
+        tone: 'warn',
+        pulse: true,
+        label: reconnecting ? 'Reconnecting…' : 'Disconnecting…',
+        detail: reconnecting
+          ? `${
+              action === 'offline'
+                ? 'Network lost, rejoining'
+                : 'Reconnecting the tunnel'
+            } · ${serviceDetail}`
+          : `Closing the tunnel · ${serviceDetail}`,
+      };
+    }
+    if ('offline' in tunnel) {
+      return {
+        tone: 'warn',
+        pulse: tunnel.offline.reconnect,
+        label: tunnel.offline.reconnect ? 'Reconnecting…' : 'Offline',
+        detail: `${
+          tunnel.offline.reconnect
+            ? 'Waiting for the network to come back'
+            : 'No network connection'
+        } · ${serviceDetail}`,
+      };
+    }
+    if ('error' in tunnel) {
+      return {
+        tone: 'err',
+        pulse: false,
+        label: 'Connection failed',
+        detail: `${
+          tunnelError ?? describeTunnelError(tunnel.error)
+        } · ${serviceDetail}`,
+      };
+    }
+  }
+
   return {
     tone: 'ok',
+    pulse: false,
     label: 'Service connected',
-    detail: status.ok
-      ? `v${status.ok.version} · ${status.ok.network}`
-      : 'Connected',
+    detail: serviceDetail,
   };
 }
 
@@ -61,6 +149,7 @@ export default function App() {
   const bootError = useApp((s) => s.bootError);
   const daemon = useApp((s) => s.daemon);
   const tunnel = useApp((s) => s.tunnel);
+  const tunnelError = useApp((s) => s.tunnelError);
   const accountStored = useApp((s) => s.accountStored);
   const notice = useApp((s) => s.notice);
   const init = useApp((s) => s.init);
@@ -96,7 +185,7 @@ export default function App() {
     return <OnboardingScreen />;
   }
 
-  const daemonState = daemonInfo(daemon);
+  const status = statusInfo(daemon, tunnel, tunnelError);
   const connected =
     typeof tunnel === 'object' && tunnel !== null && 'connected' in tunnel;
 
@@ -152,19 +241,15 @@ export default function App() {
         </nav>
 
         <div
-          className="top-status"
-          title={`${daemonState.label} — ${daemonState.detail}`}
+          className={`top-status ${status.tone}`}
+          role="status"
+          aria-live="polite"
+          title={`${status.label} — ${status.detail}`}
         >
           <span
-            className={`dot ${
-              daemonState.tone === 'ok'
-                ? 'ok'
-                : daemonState.tone === 'warn'
-                  ? 'warn pulse'
-                  : 'err'
-            }`}
+            className={`dot ${status.tone} ${status.pulse ? 'pulse' : ''}`}
           />
-          <span className="top-status-label">{daemonState.label}</span>
+          <span className="top-status-label">{status.label}</span>
           {(daemon === 'down' || daemon === 'authDenied') && (
             <button
               type="button"

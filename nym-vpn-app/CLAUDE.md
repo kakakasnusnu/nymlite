@@ -17,7 +17,11 @@ only as historical reference.
     from components.
   - Screens: `src/screens/Connect.tsx`, `Locations.tsx`, `Settings.tsx`,
     `Onboarding.tsx`. Shell: `src/App.tsx` (top bar: Refresh button left,
-    centered nav, daemon status right).
+    centered nav, live status right). The right-hand status (`statusInfo`) is
+    driven by daemon reachability plus `tunnel-state` events: Service connected,
+    Connected, Connecting…, Reconnecting… (connecting retry or
+    reconnecting/offline action), Disconnecting…, Connection failed, Offline;
+    tooltip carries daemon and error detail.
   - World map: `scripts/generate-world-map.mjs` downloads Natural Earth 110m
     admin-0 countries and writes `src/assets/world-countries.ts` (equirectangular
     SVG paths, one per country). `src/components/WorldMap.tsx` renders them as
@@ -40,26 +44,37 @@ only as historical reference.
       with matching gateways are brighter via `availableCountries`) and
       class-colored country dots (pulse on the active connection, ring on the
       staged selection). A persistent 380px details rail (`CountryPanel` /
-      `CountryRegions`) shows gateway rows and the Apply bar.
-    - **List**: full-width `loc-row` groups in a scrollable panel with the Apply
-      bar as a footer; row click only expands inline details.
-    - **Draft + Apply**: clicking a country/dot, gateway row, "Whole country"
-      row, selectable US-state region header, or Automatic/Random pill only
-      stages a `DraftState` in `LocationsScreen` (visual-first; no daemon call,
-      no reconnect). The persistent `ApplyBar` summarizes the staged/current
-      selection; `Apply` saves it for the next connection when disconnected,
-      `Apply & reconnect` calls `selectNode` when a tunnel is active, and
-      `Cancel` discards the draft. Drafts survive Map↔List and reset on
-      Entry↔Exit switches; `selectNode` returns a boolean so a failed apply
-      keeps the draft.
-    - **Region selection is US-only**: render selectable region headers only
-      for `country.code === "US"` groups where every gateway has a non-empty
+      `CountryRegions`) shows gateway rows; the Apply bar appears at the bottom
+      of the rail only while a draft is staged.
+    - **List**: full-width `loc-row` groups in a scrollable panel; the row
+      chevron button (`loc-row-toggle`) expands/collapses inline details, while
+      the flag/name button (`loc-row-pick`) selects the whole country. The
+      Apply bar is a footer below the list only while a draft is staged.
+    - **Draft + Apply**: clicking a country/dot, gateway row, region header, or
+      Automatic/Random pill only stages a `DraftState` in `LocationsScreen`
+      (visual-first; no daemon call, no reconnect). `ApplyBar` renders only
+      when a draft exists: summarizes the staged selection with `Cancel`,
+      `Apply` (saves for the next connection when disconnected) or
+      `Apply & reconnect` (calls `selectNode` when a tunnel is active/connecting).
+      Drafts survive Map↔List and reset on Entry↔Exit switches or clicking the
+      already-active Entry/Exit tab (`changeHop`). `selectNode` returns a
+      boolean so a failed apply keeps the draft.
+    - **Regions are accordions**: clicking any region header toggles its
+      gateway list (`collapsed` set in `CountryRegions`, expanded by default);
+      the chevron rotates with `aria-expanded`. Region selection is **US-only**:
+      selectable region headers (staging `{ region }` as well as toggling) render
+      only for `country.code === "US"` groups where every gateway has a non-empty
       `location.region === name` (the daemon hard-codes `Country("US")` for
-      `Region`). Everywhere else region names are static grouping labels and
-      the selectable choices are the whole-country row or individual gateways.
-    - **No per-item CTAs**: active selection shows an "Active" badge, a pending
-      draft shows "Staged" + row highlight, and `CountryRegions` has no "Use
-      whole country"/"Use region"/"Pin exit" buttons or helper lines.
+      `Region`). Everywhere else (e.g. Moscow) region names are plain toggle
+      headers and the selectable choices are the whole country or gateways.
+    - **Whole country + no per-item CTAs**: there is no standalone "Whole
+      country" row. The map rail country header (`panel-pick` in
+      `CountryPanel`) and the list row's flag/name button (`loc-row-pick`)
+      select the whole country. Active selection shows an "Active" badge, a
+      pending draft shows "Staged" + row highlight, and `CountryRegions` has no
+      "Use whole country"/"Use region"/"Pin exit" buttons or helper lines.
+    - **Class filter**: selecting Residential/Datacenter shows only the "?"
+      `HelpTip` tooltip; there is no inline class-filter banner.
   - `src/components/HelpTip.tsx` is the "?" help popover used by the Locations
     class filter (hover/focus/click, Escape or outside click closes). It replaces
     explanatory sublines about ASN-based classification.
