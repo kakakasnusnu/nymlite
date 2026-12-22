@@ -180,10 +180,17 @@ Port legacy `Locations.tsx` on top of the Phase 2 module/command contract:
 
 ### Cutover and performance sign-off (after Phases 2–5)
 
-- Build release binary (`NymLite.exe` naming decision at cutover; currently binary is
-  `nymlite-desktop.exe`), confirm no Node/npm/Vite/Tauri/WebView2 in runtime/build.
-- Keep `nym-vpn-app` only as reference until parity; then retire it and update
-  `NYMLITE.md` / `CLAUDE.md`/READMEs.
+- **Done in Wave 4 step 2**: release binary renamed/built as `NymLite.exe`
+  (Cargo package/lib remains `nymlite-app`; single-instance mutex, autostart
+  write path, icon embedding, docs updated). Confirmed no Node/npm/Vite/Tauri/
+  WebView2 in runtime or build (`cargo tree` + binary scan + PE imports), and
+  filled the performance sign-off table in `nymlite-desktop/README.md`
+  (static measurements recorded; live runtime metrics remain manual checks for
+  the owner).
+- Legacy `nym-vpn-app` stays runnable and untouched until the owner's manual
+  sign-off; retirement is prepared as a plan only in
+  `nymlite-desktop/README.md` (delete `nym-vpn-app/` and its build entries,
+  then update `NYMLITE.md`, `CLAUDE.md`/READMEs).
 - Compare against Phase 0 baseline targets: idle repaints only when visible timer
   active, 60 fps map pan/zoom, startup to usable UI < 1 s, idle CPU ~0%, single exe
   well below Tauri bundle size and working set; run manual verification checklist

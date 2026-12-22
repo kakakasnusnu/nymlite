@@ -1,19 +1,27 @@
 # NymLite native desktop shell
 
 Rust + egui rewrite of the NymLite desktop client. This workspace is separate
-from the legacy Tauri app in `../nym-vpn-app`, which stays runnable until the
-native shell reaches feature parity.
+from the legacy Tauri app in `../nym-vpn-app`, which stays runnable (untouched)
+until the owner's manual sign-off.
 
-**Status: Wave 2 merged — Phase 3 (Locations screen) and Phase 4 (Settings +
-Onboarding) both complete.** The shell talks to the system `nym-vpnd`
-service over its named-pipe gRPC interface, renders the full Connect screen
-(route map, route cards, timer, mode toggle, live status), the full Locations
-screen (Map/List views, search and gateway-class filters, map pan/zoom/dots/
-details rail, regions accordion, staged draft + Apply bar), Settings (all
-daemon-backed connection/account settings plus lockdown mode and
-auto-connect) and Onboarding (recovery phrase entry, create/sign-in links),
-and sends UI commands (connect, disconnect, mode/location/settings/account
-operations) to the daemon over the bridge command channel.
+**Status: Cutover-ready — Phases 0–5 complete plus pre-cutover polish (Wave 4
+step 2).** The native shell now builds as **`NymLite.exe`** (owner naming
+decision; the Cargo package/lib target stays `nymlite-app`), with all Phases
+0–5 complete and the pre-cutover polish round merged. Final gate in this
+worktree: **164/164 unit tests green**, `cargo fmt --check` clean, release build
+produces `C:\ta-nymlite-w5\release\NymLite.exe` (8,915,968 bytes), and both
+core uniffi checks are green. The shell talks to the system `nym-vpnd` service
+over its named-pipe gRPC interface, renders the full Connect screen (route map,
+route cards, timer, mode toggle, live status), the full Locations screen
+(Map/List views, search and gateway-class filters, map pan/zoom/dots/details
+rail, regions accordion, staged draft + Apply bar), Settings (all daemon-backed
+connection/account settings plus lockdown mode and auto-connect) and Onboarding
+(recovery phrase entry, create/sign-in links), and sends UI commands (connect,
+disconnect, mode/location/settings/account operations) to the daemon over the
+bridge command channel. The legacy Tauri app in `../nym-vpn-app` remains
+runnable until the owner's manual sign-off; see Legacy retirement plan below.
+Historical gate entries below were recorded before the binary rename and use
+the same executable that now builds as `NymLite.exe`.
 
 ## Layout
 
@@ -62,7 +70,7 @@ $env:CARGO_HOME = 'C:\ch'
 $env:CARGO_TARGET_DIR = 'C:\ta-nymlite'   # keep C:\ta\release untouched
 cargo test
 cargo build --release
-& 'C:\ta-nymlite\release\nymlite-desktop.exe'
+& 'C:\ta-nymlite\release\NymLite.exe'
 ```
 
 Renderer: `eframe 0.32.3` + `egui 0.32` with the **glow** (OpenGL) backend,
@@ -97,11 +105,11 @@ combined); `C:\ta\release` was 6 files / 22.4 MB with a 17.6 MB exe.
 
 ```powershell
 # sustained pan: prints per-second frame stats, exits by itself
-& 'C:\ta-nymlite\release\nymlite-desktop.exe' --bench 6
+& 'C:\ta-nymlite\release\NymLite.exe' --bench 6
 
 # idle: prints update timestamps/count, closes after N seconds; sample CPU
 # externally with Get-Process while it runs
-& 'C:\ta-nymlite\release\nymlite-desktop.exe' --idle 6
+& 'C:\ta-nymlite\release\NymLite.exe' --idle 6
 ```
 
 `--bench` and `--idle` are spike diagnostics, not part of the app UI.
@@ -158,7 +166,7 @@ tests and the Retry button just calls `Notify::notify_one` on the bridge.
 Reproduce the live check:
 
 ```powershell
-& 'C:\ta-nymlite\release\nymlite-desktop.exe' --idle 9 --trace
+& 'C:\ta-nymlite\release\NymLite.exe' --idle 9 --trace
 ```
 
 `--trace` (or `NYMLITE_TRACE=1`) prints bridge connects/events and status
@@ -251,7 +259,7 @@ steady repaints.
 | --- | --- |
 | `cargo test` | 42/42 passed (bridge 10, app 6, map 5, nodes 12, status 8, flags 1) |
 | `cargo fmt --check` | clean |
-| `cargo build --release` | clean; `C:\ta-nymlite-w1\release\nymlite-desktop.exe` 7,905,792 bytes |
+| `cargo build --release` | clean; `C:\ta-nymlite-w1\release\NymLite.exe` 7,905,792 bytes |
 | Idle (`--idle 8 --trace`, daemon attached, disconnected) | 46 updates, all startup + one-time 240 ms map framing; 0 further repaints until close; 0 ms CPU over 3 s after startup; 96.6 MB working set |
 | Unit coverage | projection/framing, markers/routes/class badges, tunnel labels/dots/actions, duration/relative-time formatting, exit rotation skip/cooldown/random, status semantics, flag atlas decode, bridge queue/labels/retry |
 
@@ -361,7 +369,7 @@ and client region marks are cleared. The staged draft is in-memory only too.
 | --- | --- |
 | `cargo test` (pre-merge Phase 3 chain) | 66/66 passed (bridge 10, app 6, map 5, nodes 19, status 8, flags 1, locations 16, popovers 1) |
 | `cargo fmt --check` | clean |
-| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\nymlite-desktop.exe` 8,415,744 bytes |
+| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\NymLite.exe` 8,415,744 bytes |
 | Unit coverage | selection keys/conversions, region grouping + US-state native detection (including Other/city fallback and mixed groups), class rules/search/filter/counts, dot class/size, draft staging/liveness, sequential apply command ordering + abort on first failure, per-portion rollback on partial success, class toggle during in-flight apply (both fail -> exit reverts + draft stays live), authoritative config revision bump blocks rollback (different and equal values), hop switch blocked during in-flight apply with notice and `applying` kept in sync, client region mark lifecycle (including pin success + class failure), browse-only class filter, bridge reset rollback, derivation cache reuse/invalidation plus production-path gateway-list CommandResult refresh, empty-state Apply bar actions, HelpTip hover/focus/real pointer click (open, second click closes) and Escape/outside-click dismissal while pinned |
 | Idle repaint policy | no steady repaint: Locations has no timer/animation; only `loadingBlock` schedules 50 ms repaints, otherwise input/bridge events only; active-connection dot pulse is a documented visual deviation |
 
@@ -493,7 +501,7 @@ Secret handling guarantee:
 | `cargo test` (pre-merge Phase 4 chain) | 75/75 passed (bridge 19, app 17, map 5, nodes 12, status 8, flags 1, onboarding 6, settings 7) |
 | `cargo fmt --check` | clean |
 | Core checks/tests | `cargo check -p nym-vpn-lib-types --features uniffi-bindings`, `cargo check -p nym-vpn-lib-uniffi` and `cargo check -p nym-vpnd` clean; `cargo test -p nym-vpn-lib-types --features nym-type-conversions,uniffi-bindings`: 37 passed; `cargo test -p nym-vpn-proto --features conversions`: 3 passed (plain `cargo test` without those features runs 28 and 2 because the extra tests are feature-gated) |
-| `cargo build --release` | clean; `C:\ta-nymlite-w3\release\nymlite-desktop.exe` 8,434,688 bytes |
+| `cargo build --release` | clean; `C:\ta-nymlite-w3\release\NymLite.exe` 8,434,688 bytes |
 | Idle (`--idle 6 --trace`, daemon attached, disconnected) | 47 updates total: startup + one-time config/gateway snapshot, then no steady repaints until close |
 | Live lockdown + auto-connect bridge trace (running `nym-vpnd` v2026.18.1, Disconnected) | `Command::SetLockdownMode(true)` -> ok and `nym-vpnc lockdown get` = on; `SetAutoConnect(true)` -> ok and `nym-vpnc auto-connect get` = on; then both `false` -> ok and CLI = off/off; daemon left Disconnected, lockdown off, auto-connect off (no service stop/start/install) |
 | Unit coverage | account/settings RPC mapping, add-account phrase containment, redacted secret/command debug, known fixed account error codes pass through / unknown errors sanitized before traces/events/UI trace, add-account timeout cancellation drops request without phrase leakage, Add account error routing after `Daemon(Down)`, closed-set/UI known-code mapping, account-details request tracking/failure retry/offline guard, config-event exit-class preference preservation, bridge-reset transient-state clearing, onboarding busy-only repaint, backing-allocation zeroization on express zeroize and Drop (allocator watch), uniffi move-semantics compile test, proto Drop zeroization, fixed internal error text, live-toggle semantics + rollback for lockdown/auto-connect/LAN/IPv6/ad-block/conflict/bridge/exit-class, onboarding normalization/zeroization, settings labels/traffic/subscription/daemon formatting |
@@ -538,7 +546,7 @@ location apply.
 | --- | --- |
 | `cargo test` (merged + follow-up) | 106/106 passed (bridge 19, app 20, map 5, nodes 19, status 8, flags 1, locations 20, popovers 1, onboarding 6, settings 7) |
 | `cargo fmt --check` | clean |
-| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\nymlite-desktop.exe` 8,766,976 bytes |
+| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\NymLite.exe` 8,766,976 bytes |
 | Core checks/tests | `cargo check -p nym-vpn-lib-types --features uniffi-bindings`, `cargo check -p nym-vpn-lib-uniffi` and `cargo check -p nym-vpnd` clean; `cargo test -p nym-vpn-lib-types --features nym-type-conversions,uniffi-bindings`: 37 passed; `cargo test -p nym-vpn-proto --features conversions`: 3 passed (plain `cargo test` without those features runs 28 and 2 because the extra tests are feature-gated) |
 
 Reconciliation: 66 (Phase 3 chain) + 75 (Phase 4 chain) = 141, minus 42
@@ -623,9 +631,11 @@ Review-fix notes:
   `launch_command(current_exe)` case-insensitively (and slash-normalized);
   the cutover pair `nymlite-desktop.exe` / `NymLite.exe` are accepted as
   same-directory aliases and reported which matched, while a moved/stale
-  path reads as disabled until toggled on again. The cutover rename step
-  should still clean/update a stored `nymlite-desktop.exe` Run value to the
-  final `NymLite.exe` path. Legacy `tauri_plugin_autostart` Run values are
+  path reads as disabled until toggled on again. Cutover complete: every WRITE
+  stores the final `NymLite.exe` command (even when toggled from a legacy-named
+  exe in the same directory); reads still accept a stored
+  `nymlite-desktop.exe` Run value in the same directory as enabled-with-note
+  until the entry is rewritten. Legacy `tauri_plugin_autostart` Run values are
   never deleted.
 - Release builds fail if `windres` cannot produce the executable icon
   resource; dev/test (`PROFILE == "debug"`) builds only warn, while release and
@@ -666,7 +676,7 @@ Review-fix notes:
 | --- | --- |
 | `cargo test` | 162/162 passed (154 baseline + 8 regression tests: dpi rescale, busy-connect deadline, in-flight finish path, disconnect deadline phase, first-paint gate, logger panic try_lock, tray poison recovery, autostart casing/alias) |
 | `cargo fmt --check` | clean |
-| `cargo build --release` | clean; `C:\ta-nymlite-w5\release\nymlite-desktop.exe` |
+| `cargo build --release` | clean; `C:\ta-nymlite-w5\release\NymLite.exe` |
 | New regression tests | `shell::window_state::tests::physical_client_size_is_preserved_across_dpi_transition`, `shell::tests::quit_busy_connect_is_bounded_and_forces_finish`, `shell::tests::quit_in_flight_connect_finishing_before_deadline_disconnects_cleanly`, `shell::tests::quit_disconnect_deadline_is_not_preempted_by_busy_phase`, `shell::tests::native_show_is_deferred_until_first_paint`, `shell::logger::tests::panic_hook_drops_line_instead_of_deadlocking_when_append_lock_held`, `shell::tray::tests::poisoned_menu_snapshot_recovers_and_rebuilds_once`, `shell::autostart::tests::casing_variants_read_enabled_and_stale_path_reads_disabled`; hex/octal URL cases added to `shell::external::tests::rejects_whitespace_controls_userinfo_bad_hosts_and_ports` |
 
 Build/test in this worktree used `CARGO_HOME='C:\ch'` and
@@ -735,9 +745,166 @@ Phase 5 manual checks (no screenshots; use the release binary):
     Explorer/taskbar/Alt-Tab show the multi-size icon. Release builds must fail
     if `windres` is unavailable.
 
+## Cutover (Wave 4 step 2): NymLite.exe, runtime confirmation, performance sign-off
+
+### Binary rename and name-keyed updates
+
+- Owner decision: the native shell executable is **`NymLite.exe`**. The Cargo
+  package/lib remains `nymlite-app`; `crates/nymlite-app/Cargo.toml` sets
+  `[[bin]] name = "NymLite"`, `path = "src/main.rs"`.
+- Icon embedding (`build.rs`) uses `cargo:rustc-link-arg-bins=...`, which still
+  applies to the renamed bin target. Verified in the release PE: the `.rsrc`
+  resource directory contains `RT_ICON` (type `0x000003`) with 6 icon entries,
+  and Explorer-style `ExtractAssociatedIcon` returns a 32x32 icon. Release builds
+  still fail hard if `windres` cannot produce the resource.
+- Single-instance mutex: explicit, binary-name-independent prefix
+  `Local\NymLite.SingleInstance.` plus the normalized path hash (case/slash
+  normalized). During the cutover each process also claims the same-directory
+  mutex name for the other cutover filename (`nymlite-desktop.exe` /
+  `NymLite.exe`), so old+new binaries in one directory exclude each other and
+  focus the existing instance, while separate directories/worktrees stay
+  independent.
+- Tray/shell constants are already binary-name independent (`NymLiteShellWindow`,
+  `WM_APP_REOPEN`, `WM_APP_TRAY`) and unchanged.
+- Autostart: writes always store the quoted final `NymLite.exe` command (a
+  legacy-named exe is canonicalized to its `NymLite.exe` sibling); reads still
+  accept a legacy same-directory `nymlite-desktop.exe` entry as
+  `enabled (legacy nymlite-desktop.exe entry; toggle to rewrite as NymLite.exe)`.
+  Legacy `tauri_plugin_autostart` values remain untouched.
+- State/log directory stays `%APPDATA%\NymLite` (`shell-state.ini`,
+  `logs\nymlite.log`), confirmed unchanged.
+- Build/test commands for this cutover used `CARGO_HOME='C:\ch'` and
+  `CARGO_TARGET_DIR='C:\ta-nymlite-w5'` from `nymlite-desktop/`; the release
+  output is `C:\ta-nymlite-w5\release\NymLite.exe`.
+
+### Runtime confirmation (no Node/npm/Vite/Tauri/WebView2)
+
+| Check | Evidence |
+| --- | --- |
+| `cargo tree -p nymlite-app --locked` | 616-line dependency tree; zero matches (case-insensitive) for `tauri`, `webview`, `wry`, or `node`. Direct deps are `earcutr`, `eframe`/`egui` (glow OpenGL), `png`, `raw-window-handle`, `semver`, `tokio`, `tokio-stream`, `windows-sys`, `zeroize`, `nym-vpn-lib-types`, `nym-vpn-proto`. |
+| Binary string scan (`NymLite.exe`, ASCII + UTF-16) | `WebView2`: 0 / 0; `msedgewebview2`: 0 / 0; `wry`: 0 / 0; `tauri`: 0 / 0; `node.exe`: 0 / 0; `vite`: 0 / 0. (An incidental ASCII `nPM` substring in UI key-name data is not npm tooling; no Node runtime is present.) |
+| PE import table (`objdump -p`) | Only expected Windows/system DLLs: `kernel32.dll`, `ntdll.dll`, `shlwapi.dll`, `shell32.dll`, `user32.dll`, `dwmapi.dll`, `advapi32.dll`, `gdi32.dll`, `ole32.dll`, `bcryptprimitives.dll`, `imm32.dll`, `uxtheme.dll`, `OPENGL32.dll`, API-set `api-ms-win-*` shims, and the MSVC CRT (`VCRUNTIME140.dll`, `api-ms-win-crt-*`). No WebView2 loader, no browser process, no Node/Electron runtime. |
+| Runtime shape | Single self-contained exe (8,915,968 bytes); requires only the system OpenGL/Win32 DLLs + MSVC runtime already present on the machine; daemon/CLI are separate `nym-vpnd.exe`/`nym-vpnc.exe` in `C:\Program Files\NymLite` (not touched). |
+
+### Performance sign-off vs Phase 0 baseline
+
+Static measurements were taken in this worktree; live GUI runtime metrics were
+deliberately **not** driven by the cutover automation (no new runtime flags were
+added; only existing diagnostics `--bench`/`--idle` are available for the owner
+to run). Legacy Tauri baseline recorded in this README's Phase 0 section:
+release directory 6 files / 22.4 MB with a 17.6 MB `NymLite.exe`, 53.9 MB
+working set plus ~770 MB across 12 `msedgewebview2.exe` processes; Tauri
+installer size is not recorded in this repo.
+
+| Metric | Baseline target | Measured / status |
+| --- | --- | --- |
+| Single exe size | Well below Tauri bundle size (recorded legacy release dir 22.4 MB / 17.6 MB exe; installer not recorded) | **PASS (static)**: `NymLite.exe` 8,915,968 bytes (8.50 MiB) — 60% below the 22.4 MB release dir and 51% below the 17.6 MB legacy exe; one file. |
+| Runtime dependency footprint | No Node/npm/Vite/Tauri/WebView2 | **PASS (static)**: `cargo tree` 0 matches; binary scan 0 matches for WebView2/wry/tauri; PE imports only system/Win32/OpenGL32 + MSVC CRT (table above). |
+| Build determinism | Two consecutive release builds both green | **PASS**: both `cargo build --release` runs exited 0; identical 8,915,968 bytes and SHA-256 `968A57928DA3C923823530506485370638C98C02F75979BC12FFAE9BD67A39C2`. |
+| Idle repaints | Only when visible Connect timer active (1 Hz while connected); otherwise none | **MANUAL** — see steps 1–2 below. |
+| Map pan/zoom | ~60 fps (Phase 0 measured 164.8 fps at 165 Hz) | **MANUAL** — see step 3 below (`--bench 6` or manual pan/zoom). |
+| Startup to usable UI | < 1 s | **MANUAL** — see step 4 below. |
+| Idle CPU | ~0% | **MANUAL** — see steps 1–2 below with daemon attached/tunnel disconnected and tunnel connected. |
+| Working set | Well below legacy Tauri 53.9 MB + ~770 MB WebView2 (Phase 0 native baseline 83–102 MB) | **MANUAL** — see step 5 below. |
+| Unit / format / core gates | 162+ tests green; fmt clean; uniffi checks green | **PASS**: 164/164 tests (162 baseline + 2 cutover regression tests), `cargo fmt --check` clean, release build green, `cargo check -p nym-vpn-lib-types --features uniffi-bindings` and `cargo check -p nym-vpn-lib-uniffi` both exit 0 (one pre-existing unused-dependency manifest warning). |
+
+### Manual verification list (owner)
+
+Runtime metrics (release exe at `C:\ta-nymlite-w5\release\NymLite.exe`):
+
+1. **Idle CPU / repaints, daemon attached, tunnel disconnected** — Ensure
+   `nym-vpnd` is running and the tunnel is Disconnected, launch
+   `NymLite.exe`, leave the Connect screen visible and do not move the mouse.
+   In PowerShell sample:
+   `$p = Get-Process NymLite; $a = $p.TotalProcessorTime.TotalMilliseconds; Start-Sleep 5; $p.Refresh(); "delta ms: $($p.TotalProcessorTime.TotalMilliseconds - $a)"`.
+   Expect ~0 ms over 5 s. Optional existing diagnostic:
+   `& 'C:\ta-nymlite-w5\release\NymLite.exe' --idle 6` prints update count and
+   self-closes; expect startup settle updates only, then none until close.
+2. **Idle CPU / repaints, tunnel connected** — Connect the tunnel; the timer
+   ticks 1 Hz only on the visible Connect screen. Sample CPU as above (expect
+   ~0%), then switch to Settings/Locations (expect no steady repaints/0% CPU).
+3. **Map pan/zoom fps** — Either run the existing diagnostic
+   `& 'C:\ta-nymlite-w5\release\NymLite.exe' --bench 6` (expect sustained
+   >=60 fps, Phase 0 measured 164.8 fps) or drag/wheel-zoom the Locations map
+   and confirm smooth >=60 fps motion.
+4. **Startup time** — From a cold launch, time from starting
+   `NymLite.exe` until the Connect screen is visible/usable (stopwatch or
+   process start vs window visible); repeat 3 times; target < 1 s.
+5. **Memory working set** — After 5 s idle:
+   `Get-Process NymLite | Select-Object WorkingSet64, PrivateMemorySize64`
+   (divide by 1 MB); compare against the Phase 0 83–102 MB working set and the
+   legacy Tauri 53.9 MB + ~770 MB WebView2 footprint. Record the number.
+
+Rename-sensitive manual checks:
+
+6. **Autostart rewrite** — With a legacy
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NymLite` value pointing
+   at `...\nymlite-desktop.exe`, launch `NymLite.exe` and confirm the log notes
+   the legacy entry as enabled-with-note; toggle `Launch with Windows` off then
+   on and confirm
+   `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NymLite`
+   now holds the quoted `...\NymLite.exe` command. Toggling off removes only
+   this value; any legacy `tauri_plugin_autostart` value stays untouched.
+7. **Tray** — Launch `NymLite.exe`; confirm the tray icon, `NymLite` tooltip,
+   state-aware menu (Show/Hide, Connect/Disconnect, Open Connect/Locations/
+   Settings, Quit), close-to-tray hint, and Explorer-restart re-add still work;
+   the hidden shell window class remains `NymLiteShellWindow`.
+8. **Single-instance across old + new exe** — Put both `nymlite-desktop.exe`
+   (pre-cutover build) and `NymLite.exe` in the same directory. Launch the old
+   exe, then launch `NymLite.exe`: the second exits quickly and focuses the
+   first (no second tray icon). Repeat in reverse order (new first, old second).
+   Confirm a copy in a different directory can still run independently.
+9. **Icon / data dir** — Explorer, taskbar and Alt-Tab show the embedded
+   multi-size NymLite icon; state and logs still live under
+   `%APPDATA%\NymLite\` (`shell-state.ini`, `logs\nymlite.log`).
+
+## Legacy retirement plan
+
+**Deletion is deferred until the owner's manual sign-off.** This cutover commit
+does **not** modify or delete anything under `nym-vpn-app/`; the legacy Tauri
+app stays runnable as the fallback client.
+
+When the owner signs off on the native shell:
+
+1. **Delete `nym-vpn-app/`** entirely (Tauri backend, React frontend, Vite
+   config, `package.json`/lockfile, `e2e/`, `public/`, `.pkg/`, docs and
+   `CHANGELOG.md`). The shared Rust core stays in `nym-vpn-core/`.
+2. **Remove its build/package entries**: `.github/workflows/build-nym-vpn-app-windows.yml`,
+   `build-nym-vpn-app-linux.yml`, `build-nym-vpn-app-macos.yml`, the
+   `nym-vpn-app` update steps in `.github/workflows/bump-all-platforms.yml`,
+   the `nym-vpn-app` entries in `crowdin-configs/linux-windows.yml`,
+   `fastlane/Fastfile`, and `scripts/release-changelog/` references. Add a
+   native-shell build/release workflow (or documented local release step) for
+   `nymlite-desktop/` if CI packaging is still wanted.
+3. **Update docs**:
+   - `NYMLITE.md` — replace the "Desktop app (`nym-vpn-app`)" Tauri/React
+     section with the native `nymlite-desktop/` shell description; drop the
+     Node.js/Tauri desktop prerequisites and `npm run build` / `npm run build:app`
+     build steps; point the desktop build section at
+     `nymlite-desktop/README.md`; remove the "Tauri app remains runnable" note.
+   - Root `README.md` — change the desktop platform row from `nym-vpn-app`
+     (Tauri + TypeScript) to `nymlite-desktop` (native Rust + egui,
+     `NymLite.exe`) and adjust stack/contributing wording.
+   - `nymlite-desktop/README.md` — drop links to `../nym-vpn-app` as a live
+     reference, turn legacy parity notes into historical notes, and remove
+     this retirement plan once executed.
+   - `nymlite-desktop/HANDOFF.md` — mark legacy retirement complete and point
+     to the native shell docs only.
+   - `nym-vpn-app/CLAUDE.md` and `nym-vpn-app/README.md` disappear with the
+     directory; audit remaining `nym-vpn-app` references with
+     `rg nym-vpn-app` (e.g. `scripts/release-changelog/README.md`,
+     `crowdin-configs/`, `fastlane/`, `.github/workflows/`).
+   - Legacy `tauri_plugin_autostart` Run values are not deleted by NymLite;
+     note in the retirement runbook to remove them via the legacy uninstaller
+     or manual registry cleanup if still present.
+4. **Do not touch** `C:\Program Files\NymLite` daemon/CLI or the installed
+   service as part of the file retirement; those stay the system backend.
+
 ## Next phase
 
-Phase 2, Phase 3 (Locations), Phase 4 (Settings + Onboarding) and Phase 5
-(Windows shell integration and review fixes) are complete in this worktree.
-Locations disk persistence (view mode, exit-class preference, client region
-marks) remains intentionally deferred beyond Phase 5.
+Phases 0–5 and the pre-cutover polish round are complete; the native shell is
+cutover-ready as `NymLite.exe` and the performance sign-off static checks pass.
+Remaining: the owner's manual runtime/rename checks above and sign-off before
+executing the legacy retirement plan. Locations disk persistence (view mode,
+exit-class preference, client region marks) remains intentionally deferred
+beyond Phase 5.

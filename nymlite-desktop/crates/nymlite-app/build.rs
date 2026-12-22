@@ -115,6 +115,7 @@ fn embed_icon(manifest_dir: &Path) {
     {
         Ok(output) if output.status.success() && res_path.is_file() => {
             let res = res_path.to_string_lossy().replace('\\', "/");
+            // `bins` applies to the renamed `NymLite.exe` bin target too.
             println!("cargo:rustc-link-arg-bins={res}");
         }
         Ok(output) => {
