@@ -244,7 +244,7 @@ steady repaints.
 
 | Check | Result |
 | --- | --- |
-| `cargo test` | 31/31 passed (bridge 5, map 5, nodes 12, status 8, flags 1) |
+| `cargo test` | 42/42 passed (bridge 10, app 6, map 5, nodes 12, status 8, flags 1) |
 | `cargo fmt --check` | clean |
 | `cargo build --release` | clean; `C:\ta-nymlite-w1\release\nymlite-desktop.exe` 7,905,792 bytes |
 | Idle (`--idle 8 --trace`, daemon attached, disconnected) | 46 updates, all startup + one-time 240 ms map framing; 0 further repaints until close; 0 ms CPU over 3 s after startup; 96.6 MB working set |

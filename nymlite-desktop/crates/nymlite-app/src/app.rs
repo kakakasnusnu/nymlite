@@ -93,6 +93,16 @@ impl Bench {
 /// returns to automatic framing when the route changes.
 pub type RouteKey = (Option<(f64, f64, bool)>, Option<(f64, f64, bool)>);
 
+/// Single in-flight mode change: unlike per-request captured rollback values,
+/// rollback prefers the last authoritative daemon config.
+struct PendingMode {
+    id: RequestId,
+    desired: VpnMode,
+    previous_two_hop: bool,
+}
+
+const REFRESH_WATCHDOG: Duration = Duration::from_secs(30);
+
 /// In-flight top-bar Refresh: restores class flags, then selects a country
 /// exit, reporting a single notice once both bridge commands finish.
 struct PendingRefresh {
@@ -144,10 +154,14 @@ pub struct NymLiteApp {
     pub busy_connect: bool,
     pub pending_connect: Option<RequestId>,
     pending_disconnect: Option<RequestId>,
-    pending_modes: HashMap<RequestId, bool>,
+    pending_mode: Option<PendingMode>,
+    /// Last `enable_two_hop` reported by the daemon (not optimistic UI state).
+    authoritative_two_hop: Option<bool>,
     pub refresh_busy: bool,
     pending_refresh: Option<PendingRefresh>,
-    refresh_after_gateways: bool,
+    /// Gateway type a Refresh click is waiting to load for the current mode.
+    refresh_wait: Option<GatewayType>,
+    refresh_watchdog: Option<Instant>,
     /// Lowercase exit country code -> last used Unix ms (24h rotation).
     exit_history: HashMap<String, i64>,
 
@@ -255,10 +269,12 @@ impl NymLiteApp {
             busy_connect: false,
             pending_connect: None,
             pending_disconnect: None,
-            pending_modes: HashMap::new(),
+            pending_mode: None,
+            authoritative_two_hop: None,
             refresh_busy: false,
             pending_refresh: None,
-            refresh_after_gateways: false,
+            refresh_wait: None,
+            refresh_watchdog: None,
             exit_history: HashMap::new(),
             exit_class_pref: ExitClass::Any,
             gateways: HashMap::new(),
@@ -318,11 +334,11 @@ impl NymLiteApp {
     /// Applies everything the bridge thread has delivered since the last
     /// frame; each daemon event queued one repaint, so nothing is polled.
     fn pump_bridge(&mut self) {
-        let events: Vec<BridgeEvent> = self
+        let (events, disconnected) = self
             .bridge
             .as_ref()
-            .map(|bridge| bridge.events().collect())
-            .unwrap_or_default();
+            .map(Bridge::drain_events)
+            .unwrap_or_else(|| (Vec::new(), true));
 
         for event in events {
             match event {
@@ -331,6 +347,9 @@ impl NymLiteApp {
                         println!("[ui] daemon state: {state:?}");
                     }
                     self.daemon = Some(state);
+                    // A new session (or a down/reconnect event) invalidates
+                    // pending command bookkeeping from the previous session.
+                    self.reset_bridge_pending();
                 }
                 BridgeEvent::Config(config) => {
                     if self.trace {
@@ -385,12 +404,73 @@ impl NymLiteApp {
                 }
             }
         }
+
+        if disconnected {
+            if self.trace {
+                println!("[ui] bridge event channel closed");
+            }
+            if !matches!(self.daemon, Some(DaemonState::Down(_))) {
+                self.daemon = Some(DaemonState::Down(
+                    "The VPN service bridge stopped.".to_owned(),
+                ));
+            }
+            // Always reconcile pending bookkeeping, even if a Down event was
+            // already processed earlier.
+            self.reset_bridge_pending();
+        }
+    }
+
+    /// Clears command/refresh bookkeeping that belongs to a daemon session.
+    fn reset_bridge_pending(&mut self) {
+        self.busy_connect = false;
+        self.pending_connect = None;
+        self.pending_disconnect = None;
+        self.pending_mode = None;
+        self.cancel_refresh_state();
+        self.pending_gateways.clear();
+        self.gateways_loading.clear();
+        self.pending_recent = None;
+    }
+
+    fn cancel_refresh_state(&mut self) {
+        self.refresh_wait = None;
+        self.refresh_watchdog = None;
+        self.refresh_busy = false;
+        if let Some(pending) = self.pending_refresh.take()
+            && let Some(config) = self.config.as_mut()
+        {
+            config.exit_point = pending.previous_exit;
+            config.residential_exit = pending.previous_residential;
+            config.datacenter_exit = pending.previous_datacenter;
+        }
+    }
+
+    fn expire_stale_refresh(&mut self) {
+        if self.refresh_busy
+            && self
+                .refresh_watchdog
+                .is_some_and(|started| started.elapsed() > REFRESH_WATCHDOG)
+        {
+            self.cancel_refresh_state();
+            self.push_notice(NoticeKind::Danger, "Exit refresh timed out. Try again.");
+        }
+    }
+
+    fn mark_bridge_down(&mut self, reason: &str) {
+        self.daemon = Some(DaemonState::Down(reason.to_owned()));
+        self.reset_bridge_pending();
     }
 
     fn apply_config(&mut self, config: Box<VpnServiceConfig>) {
         let mode = VpnMode::from_config(&config);
+        self.authoritative_two_hop = Some(config.enable_two_hop);
         if nodes::exit_uses_class_filter(&config.exit_point) {
             self.exit_class_pref = nodes::exit_class_from_config(&config);
+        }
+        // A daemon config change invalidates any pending gateway-wait refresh.
+        if self.refresh_wait.take().is_some() {
+            self.refresh_busy = false;
+            self.refresh_watchdog = None;
         }
         self.config = Some(config);
         self.ensure_gateways_for_mode(mode);
@@ -469,13 +549,37 @@ impl NymLiteApp {
             }
             return;
         }
-        if let Some(previous_two_hop) = self.pending_modes.remove(&id) {
-            if let Err(err) = result {
-                if let Some(config) = self.config.as_mut() {
-                    config.enable_two_hop = previous_two_hop;
+        if self
+            .pending_mode
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            let pending = self.pending_mode.take().expect("pending mode exists");
+            match result {
+                Ok(_) => {
+                    if let Some(config) = self.config.as_mut() {
+                        config.enable_two_hop = pending.desired == VpnMode::Wg;
+                    }
                 }
-                let text = friendly_error(command, &err);
-                self.push_notice(NoticeKind::Danger, text);
+                Err(err) => {
+                    // Prefer the last daemon-authoritative config over a stale
+                    // per-request captured value.
+                    let restored = self
+                        .authoritative_two_hop
+                        .unwrap_or(pending.previous_two_hop);
+                    if let Some(config) = self.config.as_mut() {
+                        config.enable_two_hop = restored;
+                    }
+                    let restored_mode = if restored {
+                        VpnMode::Wg
+                    } else {
+                        VpnMode::Mixnet
+                    };
+                    self.ensure_gateways_for_mode(restored_mode);
+                    self.ensure_recent(restored_mode);
+                    let text = friendly_error(command, &err);
+                    self.push_notice(NoticeKind::Danger, text);
+                }
             }
             return;
         }
@@ -500,6 +604,7 @@ impl NymLiteApp {
                         .take()
                         .expect("pending refresh exists while finishing");
                     self.refresh_busy = false;
+                    self.refresh_watchdog = None;
                     if let Some(error) = pending.error {
                         if let Some(config) = self.config.as_mut() {
                             config.exit_point = pending.previous_exit;
@@ -544,20 +649,23 @@ impl NymLiteApp {
             if loaded {
                 self.record_connected_exit();
             }
-            let exit_type = self
-                .config
-                .as_ref()
-                .map(|config| VpnMode::from_config(config).gateway_type(Hop::Exit));
-            if self.refresh_after_gateways && exit_type == Some(gw_type) {
-                self.refresh_after_gateways = false;
+            if self.refresh_wait == Some(gw_type) {
+                self.refresh_wait = None;
                 self.refresh_busy = false;
-                if loaded {
-                    self.refresh_exit();
-                } else {
-                    self.push_notice(
-                        NoticeKind::Danger,
-                        "Exit locations are not available yet. Try again in a moment.",
-                    );
+                self.refresh_watchdog = None;
+                let exit_type = self
+                    .config
+                    .as_ref()
+                    .map(|config| VpnMode::from_config(config).gateway_type(Hop::Exit));
+                if exit_type == Some(gw_type) {
+                    if loaded {
+                        self.refresh_exit();
+                    } else {
+                        self.push_notice(
+                            NoticeKind::Danger,
+                            "Exit locations are not available yet. Try again in a moment.",
+                        );
+                    }
                 }
             }
             return;
@@ -577,6 +685,9 @@ impl NymLiteApp {
             return;
         }
         if let Err(err) = result {
+            if matches!(command, "Load gateways" | "Load recent gateways") {
+                return;
+            }
             let text = friendly_error(command, &err);
             self.push_notice(NoticeKind::Danger, text);
         }
@@ -612,6 +723,7 @@ impl NymLiteApp {
             }
             None => {
                 self.tunnel_error = Some("The VPN service bridge is not running.".to_owned());
+                self.mark_bridge_down("The VPN service bridge is not running.");
             }
         }
     }
@@ -629,11 +741,20 @@ impl NymLiteApp {
                 self.busy_connect = true;
                 self.pending_disconnect = Some(id);
             }
-            None => self.push_notice(NoticeKind::Danger, "The VPN service bridge is not running."),
+            None => {
+                self.push_notice(NoticeKind::Danger, "The VPN service bridge is not running.");
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
         }
     }
 
     pub fn set_mode(&mut self, mode: VpnMode) {
+        // Only one SetMode may be in flight; later clicks are ignored until
+        // its result reconciles the optimistic value. This prevents stale
+        // overlapping rollbacks from overwriting a newer mode.
+        if self.pending_mode.is_some() {
+            return;
+        }
         let Some(config) = self.config.as_ref() else {
             return;
         };
@@ -650,21 +771,34 @@ impl NymLiteApp {
                 if let Some(config) = self.config.as_mut() {
                     config.enable_two_hop = mode == VpnMode::Wg;
                 }
-                self.pending_modes.insert(id, previous_two_hop);
+                self.pending_mode = Some(PendingMode {
+                    id,
+                    desired: mode,
+                    previous_two_hop,
+                });
                 self.ensure_gateways_for_mode(mode);
                 self.ensure_recent(mode);
             }
             None => {
                 let text = friendly_error("Change mode", "Bridge unavailable");
                 self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
             }
         }
     }
 
-    pub fn retry_bridge(&self) {
-        if let Some(bridge) = &self.bridge {
-            bridge.retry();
+    pub fn retry_bridge(&mut self, ctx: &egui::Context) {
+        if self.bridge.as_ref().is_some_and(Bridge::is_alive) {
+            if let Some(bridge) = &self.bridge {
+                bridge.retry();
+            }
+            return;
         }
+        // The bridge thread is gone: restart it so Retry actually reconnects.
+        self.reset_bridge_pending();
+        self.daemon = None;
+        self.bridge = Some(Bridge::spawn(ctx.clone(), self.trace));
+        self.refresh_status();
     }
 
     fn record_exit(&mut self, code: &str) {
@@ -712,12 +846,14 @@ impl NymLiteApp {
 
         if self.gateways_for(exit_type).is_empty() {
             self.refresh_busy = true;
-            self.refresh_after_gateways = true;
+            self.refresh_wait = Some(exit_type);
+            self.refresh_watchdog = Some(Instant::now());
             self.ensure_gateways_for_mode(mode);
             if self.gateways_error.contains_key(&exit_type)
                 && !self.gateways_loading.contains(&exit_type)
             {
-                self.refresh_after_gateways = false;
+                self.refresh_wait = None;
+                self.refresh_watchdog = None;
                 self.refresh_busy = false;
                 self.push_notice(
                     NoticeKind::Danger,
@@ -823,6 +959,7 @@ impl NymLiteApp {
                     error: None,
                 });
                 self.refresh_busy = true;
+                self.refresh_watchdog = Some(Instant::now());
             }
             _ => {
                 if let Some(config) = self.config.as_mut() {
@@ -832,6 +969,7 @@ impl NymLiteApp {
                 }
                 let text = friendly_error("Set exit", "Bridge unavailable");
                 self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
             }
         }
     }
@@ -924,10 +1062,7 @@ impl NymLiteApp {
     // ── top bar ─────────────────────────────────────────────────────────────
 
     pub fn top_bar(&mut self, ctx: &egui::Context, now: f64) {
-        let retry_available = matches!(
-            self.daemon,
-            Some(DaemonState::Down(_) | DaemonState::AuthDenied)
-        );
+        let retry_available = self.retry_available();
         let connected = matches!(self.tunnel, Some(TunnelState::Connected { .. }));
         let mut retry_clicked = false;
         let mut refresh_clicked = false;
@@ -1097,11 +1232,18 @@ impl NymLiteApp {
             self.screen = screen;
         }
         if retry_clicked {
-            self.retry_bridge();
+            self.retry_bridge(ctx);
         }
         if refresh_clicked {
             self.refresh_exit();
         }
+    }
+
+    pub fn retry_available(&self) -> bool {
+        matches!(
+            self.daemon,
+            Some(DaemonState::Down(_) | DaemonState::AuthDenied)
+        )
     }
 
     pub fn notice_toast(&mut self, ctx: &egui::Context) {
@@ -1378,6 +1520,7 @@ impl eframe::App for NymLiteApp {
         let (now, frame_dt) = ctx.input(|i| (i.time, i.unstable_dt));
 
         self.pump_bridge();
+        self.expire_stale_refresh();
         self.refresh_status();
 
         if self.bench.is_some() {
@@ -1415,7 +1558,10 @@ impl eframe::App for NymLiteApp {
 
         if self.anim.is_some() || self.animate_forever {
             ctx.request_repaint();
-        } else if self.status.pulse || self.busy_connect || self.refresh_busy {
+        } else if self.status.pulse
+            || self.busy_connect
+            || (self.refresh_busy && self.refresh_watchdog.is_some())
+        {
             // Pulsing status states and in-flight button spinners repaint
             // ~20 fps; settled states don't. The Connect timer schedules its
             // own 1 Hz tick only while connected and visible.
@@ -1555,4 +1701,252 @@ pub fn view_for_country(app: &NymLiteApp) -> Option<MapView> {
 /// Convenience wrapper for the diagnostics bench path.
 pub fn full_view() -> MapView {
     MapView::full()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::Sender;
+
+    use nym_vpn_lib_types::Location;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::bridge::{DaemonInfo, Outgoing, test_bridge_channels};
+
+    fn gateway(id: &str, code: &str) -> Gateway {
+        Gateway {
+            identity_key: id.to_owned(),
+            name: id.to_owned(),
+            description: None,
+            location: Some(Location {
+                two_letter_iso_country_code: code.to_owned(),
+                latitude: 0.0,
+                longitude: 0.0,
+                city: "City".to_owned(),
+                region: String::new(),
+                asn: None,
+            }),
+            last_probe: None,
+            mixnet_performance: None,
+            bridge_params: None,
+            performance: None,
+            exit_ipv4s: Vec::new(),
+            exit_ipv6s: Vec::new(),
+            build_version: None,
+            lewes_protocol_details: None,
+            node_family_name: None,
+        }
+    }
+
+    fn test_app(
+        config: VpnServiceConfig,
+    ) -> (NymLiteApp, UnboundedReceiver<Outgoing>, Sender<BridgeEvent>) {
+        let (bridge, commands, events) = test_bridge_channels();
+        let world = World::load();
+        let mesh = base_mesh(&world);
+        let app = NymLiteApp {
+            world,
+            mesh,
+            flags: None,
+            view: MapView::full(),
+            connect_view: None,
+            connect_route_key: None,
+            anim: None,
+            hovered: None,
+            selected: None,
+            frame_ms: 0.0,
+            updates: Arc::new(AtomicU64::new(0)),
+            created: Instant::now(),
+            trace_updates: false,
+            animate_forever: false,
+            bench: None,
+            diagnostics: false,
+            screen: Screen::Connect,
+            locations_hop: Hop::Exit,
+            bridge: Some(bridge),
+            trace: false,
+            daemon: Some(DaemonState::Ok(DaemonInfo {
+                version: "2026.18.1".to_owned(),
+                network: "mainnet".to_owned(),
+                git_commit: "test".to_owned(),
+            })),
+            tunnel: None,
+            config: Some(Box::new(config)),
+            account: None,
+            status: status::status_info(None, None, None),
+            last_status: None,
+            tunnel_error: None,
+            busy_connect: false,
+            pending_connect: None,
+            pending_disconnect: None,
+            pending_mode: None,
+            authoritative_two_hop: None,
+            refresh_busy: false,
+            pending_refresh: None,
+            refresh_wait: None,
+            refresh_watchdog: None,
+            exit_history: HashMap::new(),
+            exit_class_pref: ExitClass::Any,
+            gateways: HashMap::new(),
+            gateways_loading: HashSet::new(),
+            gateways_error: HashMap::new(),
+            pending_gateways: HashMap::new(),
+            recent: None,
+            pending_recent: None,
+            notice: None,
+        };
+        (app, commands, events)
+    }
+
+    #[test]
+    fn stale_gateway_result_clears_refresh_wait_after_mode_switch() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.refresh_exit();
+        assert!(app.refresh_busy);
+        assert_eq!(app.refresh_wait, Some(GatewayType::Wg));
+        assert!(app.refresh_watchdog.is_some());
+        let list = commands.try_recv().expect("ListGateways(Wg) queued");
+        assert!(matches!(
+            list.command,
+            Command::ListGateways(GatewayType::Wg)
+        ));
+
+        // Switch to Mixnet while Wg gateways are still loading; the optimistic
+        // config now points at MixnetExit.
+        app.set_mode(VpnMode::Mixnet);
+        assert!(!app.config.as_ref().unwrap().enable_two_hop);
+        while commands.try_recv().is_ok() {}
+
+        app.handle_command_result(
+            list.id,
+            "Load gateways",
+            Ok(CommandOutput::Gateways {
+                gw_type: GatewayType::Wg,
+                gateways: vec![gateway("wg1", "DE")],
+            }),
+        );
+
+        assert!(
+            !app.refresh_busy,
+            "stale gateway result must clear pending refresh"
+        );
+        assert!(app.refresh_wait.is_none());
+        assert!(app.refresh_watchdog.is_none());
+        assert_eq!(app.gateways_for(GatewayType::Wg).len(), 1);
+    }
+
+    #[test]
+    fn refresh_watchdog_clears_stuck_busy_state() {
+        let (mut app, _commands, _events) = test_app(VpnServiceConfig::default());
+        app.refresh_exit();
+        assert!(app.refresh_busy);
+        assert_eq!(app.refresh_wait, Some(GatewayType::Wg));
+
+        app.refresh_watchdog = Some(Instant::now() - REFRESH_WATCHDOG - Duration::from_millis(1));
+        app.expire_stale_refresh();
+
+        assert!(!app.refresh_busy, "watchdog must end refresh_busy");
+        assert!(app.refresh_wait.is_none());
+        assert!(app.refresh_watchdog.is_none());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn config_event_cancels_refresh_gateway_wait() {
+        let (mut app, _commands, events) = test_app(VpnServiceConfig::default());
+        app.refresh_exit();
+        assert!(app.refresh_busy);
+
+        let mut config = VpnServiceConfig::default();
+        config.enable_two_hop = false;
+        events.send(BridgeEvent::Config(Box::new(config))).unwrap();
+        app.pump_bridge();
+
+        assert!(!app.refresh_busy);
+        assert!(app.refresh_wait.is_none());
+        assert!(app.refresh_watchdog.is_none());
+    }
+
+    #[test]
+    fn closed_bridge_channel_surfaces_down_and_retry() {
+        let (mut app, commands, events) = test_app(VpnServiceConfig::default());
+        app.pump_bridge();
+        assert!(matches!(app.daemon, Some(DaemonState::Ok(_))));
+
+        app.busy_connect = true;
+        app.refresh_busy = true;
+        app.refresh_wait = Some(GatewayType::Wg);
+        app.refresh_watchdog = Some(Instant::now());
+
+        drop(commands);
+        drop(events);
+        app.pump_bridge();
+        app.refresh_status();
+
+        assert!(matches!(app.daemon, Some(DaemonState::Down(_))));
+        assert!(
+            app.retry_available(),
+            "Retry must be offered when bridge dies"
+        );
+        assert_eq!(app.status.label, "Service offline");
+        assert!(!app.status.pulse);
+        assert!(!app.busy_connect);
+        assert!(!app.refresh_busy);
+        assert!(app.refresh_wait.is_none());
+        assert!(app.refresh_watchdog.is_none());
+        assert!(!app.bridge.as_ref().unwrap().is_alive());
+    }
+
+    #[test]
+    fn overlapping_set_mode_is_ignored_and_failure_restores_mode() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.set_mode(VpnMode::Mixnet);
+        let request = commands.try_recv().expect("SetMode queued");
+        assert_eq!(request.id, 1);
+        assert!(matches!(
+            request.command,
+            Command::SetMode(TunnelType::Mixnet)
+        ));
+        assert!(!app.config.as_ref().unwrap().enable_two_hop);
+        assert!(app.pending_mode.is_some());
+
+        // Overlapping click must be ignored while the first SetMode is in flight.
+        app.set_mode(VpnMode::Wg);
+        let mut second_set_mode = false;
+        while let Ok(outgoing) = commands.try_recv() {
+            if matches!(outgoing.command, Command::SetMode(_)) {
+                second_set_mode = true;
+            }
+        }
+        assert!(!second_set_mode, "overlapping SetMode must not be queued");
+        assert!(!app.config.as_ref().unwrap().enable_two_hop);
+
+        app.handle_command_result(request.id, "Change mode", Err("boom".to_owned()));
+        assert!(
+            app.config.as_ref().unwrap().enable_two_hop,
+            "failed mode change restores WG"
+        );
+        assert!(app.pending_mode.is_none());
+    }
+
+    #[test]
+    fn mode_rollback_prefers_authoritative_config_event() {
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
+        app.set_mode(VpnMode::Mixnet);
+        let request = commands.try_recv().expect("SetMode queued");
+
+        // Daemon reports Mixnet authoritatively while the request is pending.
+        let mut server_config = VpnServiceConfig::default();
+        server_config.enable_two_hop = false;
+        events
+            .send(BridgeEvent::Config(Box::new(server_config)))
+            .unwrap();
+        app.pump_bridge();
+        assert!(!app.config.as_ref().unwrap().enable_two_hop);
+
+        // A stale failure must not roll back to the pre-flight WG value.
+        app.handle_command_result(request.id, "Change mode", Err("late failure".to_owned()));
+        assert!(!app.config.as_ref().unwrap().enable_two_hop);
+        assert!(app.pending_mode.is_none());
+    }
 }
