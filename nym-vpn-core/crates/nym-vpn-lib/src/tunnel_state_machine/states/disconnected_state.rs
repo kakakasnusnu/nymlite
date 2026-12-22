@@ -4,6 +4,10 @@
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::tunnel_state_machine::states::error_state::{
+    apply_blocked_policy, reset_firewall_policy,
+};
 use crate::tunnel_state_machine::{
     NextTunnelState, PrivateTunnelState, SharedState, TunnelCommand, TunnelStateHandler,
     states::{ConnectingState, OfflineState},
@@ -26,10 +30,22 @@ impl DisconnectedState {
         }
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        Self::reset_dns(shared_state).await;
+        {
+            Self::reset_dns(shared_state).await;
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        Self::reset_firewall_policy(shared_state);
+            if shared_state.tunnel_settings.lockdown_mode {
+                // NymLite fork: lockdown keeps everything blocked while the
+                // tunnel is down, allowing only the cached API endpoints.
+                apply_blocked_policy(shared_state).await;
+            } else {
+                reset_firewall_policy(shared_state);
+                shared_state.allow_networking().await;
+                shared_state
+                    .gateway_provider
+                    .set_active_geo_location(true)
+                    .await;
+            }
+        }
 
         // Drop tombstone to close tunnel devices.
         drop(tombstone);
@@ -40,15 +56,20 @@ impl DisconnectedState {
         shared_state.clear_android_blocking_tun();
 
         // Clear addresses from the pre-resolve table in the (shared) DNS resolver.
-        let dns_resolver: nym_http_api_client::HickoryDnsResolver =
-            nym_http_api_client::HickoryDnsResolver::shared();
-        dns_resolver.clear_preresolve();
+        // On desktop the firewall helpers above own this (the blocked policy
+        // re-installs the cached API mappings).
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let dns_resolver: nym_http_api_client::HickoryDnsResolver =
+                nym_http_api_client::HickoryDnsResolver::shared();
+            dns_resolver.clear_preresolve();
 
-        shared_state.allow_networking().await;
-        shared_state
-            .gateway_provider
-            .set_active_geo_location(true)
-            .await;
+            shared_state.allow_networking().await;
+            shared_state
+                .gateway_provider
+                .set_active_geo_location(true)
+                .await;
+        }
 
         // Notify the SOCKS5 proxy subprocess that the VPN tunnel is down
         #[cfg(not(target_os = "ios"))]
@@ -57,18 +78,6 @@ impl DisconnectedState {
         }
 
         (Box::new(Self), PrivateTunnelState::Disconnected)
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn reset_firewall_policy(shared_state: &mut SharedState) {
-        if let Err(e) = shared_state.firewall.reset_policy() {
-            trace_err_chain!(e, "Failed to reset firewall policy");
-        }
-
-        #[cfg(target_os = "linux")]
-        shared_state.restore_nm_connectivity_check();
-
-        nym_http_api_client::network_reconfigured();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -123,6 +132,27 @@ impl TunnelStateHandler for DisconnectedState {
                             shared_state.enable_ad_blocking(shared_state.tunnel_settings.enable_ad_blocking).await;
                         }
 
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        {
+                            let lockdown_mode = shared_state.tunnel_settings.lockdown_mode;
+                            let firewall_changed = diff.lockdown_mode_changed()
+                                || (lockdown_mode
+                                    && (diff.allow_lan_changed() || diff.enable_ipv6_changed()));
+
+                            if firewall_changed {
+                                if lockdown_mode {
+                                    apply_blocked_policy(shared_state).await;
+                                } else {
+                                    reset_firewall_policy(shared_state);
+                                    shared_state.allow_networking().await;
+                                    shared_state
+                                        .gateway_provider
+                                        .set_active_geo_location(true)
+                                        .await;
+                                }
+                            }
+                        }
+
                         NextTunnelState::SameState(self)
                     }
                     TunnelCommand::Block(_reason) => {
@@ -143,7 +173,13 @@ impl TunnelStateHandler for DisconnectedState {
             }
             _ = shutdown_token.cancelled() => {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                Self::reset_dns(shared_state).await;
+                {
+                    Self::reset_dns(shared_state).await;
+                    // Never leave the firewall blocked when the daemon stops: an
+                    // active blocked policy deinitializes into a persistent
+                    // boot-time WFP block, which would strand the machine.
+                    reset_firewall_policy(shared_state);
+                }
                 NextTunnelState::Finished
             }
         }

@@ -338,6 +338,8 @@ message VpnServiceConfig {
   optional BridgeTransport transport_preference = 35;
   bool auto_connect = 36;
   DefaultDnsSettings default_dns = 37;
+  // NymLite fork: keep the firewall blocking all traffic while the tunnel is down.
+  bool lockdown_mode = 39;
 }
 
 message NetworkStatsConfig {
@@ -1372,6 +1374,9 @@ service NymVpnService {
   rpc SetEnableConflictDetection(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   rpc SetNetstack(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   rpc SetAllowLan(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
+  // NymLite fork: keep the firewall blocking all traffic while the tunnel is
+  // down (including after an explicit disconnect). `false` lifts the block.
+  rpc SetLockdownMode(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   rpc SetResidentialExit(google.protobuf.BoolValue) returns (google.protobuf.Empty) {}
   // NymLite fork: restrict auto-selected exits to explicitly non-residential (datacenter) ASNs.
   // Setting this to true clears `residential_exit` and vice versa.

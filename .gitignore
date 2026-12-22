@@ -59,3 +59,4 @@ fastlane/metadata/android/*/images/*Screenshots/
 # Maestro test output
 maestro-report.xml
 maestro-debug/
+.worktrees/

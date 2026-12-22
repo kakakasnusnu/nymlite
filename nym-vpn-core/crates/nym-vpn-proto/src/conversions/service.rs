@@ -102,6 +102,7 @@ impl TryFrom<proto::VpnServiceConfig> for nym_vpn_lib_types::VpnServiceConfig {
             gateway_selection_algorithm_config,
             gateway_independence,
             auto_connect: value.auto_connect,
+            lockdown_mode: value.lockdown_mode,
         };
         Ok(config)
     }
@@ -149,6 +150,7 @@ impl From<nym_vpn_lib_types::VpnServiceConfig> for proto::VpnServiceConfig {
             gateway_selection_algorithm_config,
             gateway_independence,
             auto_connect: value.auto_connect,
+            lockdown_mode: value.lockdown_mode,
         }
     }
 }

@@ -129,6 +129,8 @@ pub enum VpnServiceCommand {
     SetEnableTwoHop(oneshot::Sender<()>, bool),
     SetNetstack(oneshot::Sender<()>, bool),
     SetAllowLan(oneshot::Sender<()>, bool),
+    /// NymLite fork: block all traffic while the tunnel is down.
+    SetLockdownMode(oneshot::Sender<()>, bool),
     SetBridgeMode(oneshot::Sender<()>, nym_vpn_lib_types::BridgeMode),
     SetEnableAdBlocking(oneshot::Sender<()>, bool),
     SetEnableConflictDetection(oneshot::Sender<()>, bool),
@@ -1278,6 +1280,10 @@ impl NymVpnService {
                 self.handle_set_allow_lan(allow_lan).await;
                 let _ = tx.send(());
             }
+            VpnServiceCommand::SetLockdownMode(tx, lockdown_mode) => {
+                self.handle_set_lockdown_mode(lockdown_mode).await;
+                let _ = tx.send(());
+            }
             VpnServiceCommand::SetBridgeMode(tx, bridge_mode) => {
                 self.handle_set_bridge_mode(bridge_mode).await;
                 let _ = tx.send(());
@@ -1669,6 +1675,18 @@ impl NymVpnService {
     async fn handle_set_allow_lan(&mut self, allow_lan: bool) {
         self.config_manager.set_allow_lan(allow_lan).await;
         self.update_tunnel_settings_with_throttle();
+    }
+
+    async fn handle_set_lockdown_mode(&mut self, lockdown_mode: bool) {
+        // NymLite fork: toggling lockdown re-applies (or lifts) the firewall
+        // policy in the disconnected/offline states and is picked up on the
+        // next disconnect; it never reconnects an active tunnel. Deliver it
+        // immediately rather than on the throttle timer so enabling lockdown
+        // and disconnecting straight away cannot leave a window without the
+        // kill switch.
+        if self.config_manager.set_lockdown_mode(lockdown_mode).await {
+            self.update_tunnel_settings();
+        }
     }
 
     async fn handle_set_bridge_mode(&mut self, bridge_mode: nym_vpn_lib_types::BridgeMode) {

@@ -278,6 +278,19 @@ impl NymVpnService for CommandInterface {
         Ok(tonic::Response::new(()))
     }
 
+    async fn set_lockdown_mode(
+        &self,
+        request: tonic::Request<bool>,
+    ) -> Result<tonic::Response<()>> {
+        let lockdown_mode = request.into_inner();
+
+        self.send_and_wait(VpnServiceCommand::SetLockdownMode, lockdown_mode)
+            .await
+            .map_err(|e| tonic::Status::internal(format!("Failed to set lockdown mode: {e}")))?;
+
+        Ok(tonic::Response::new(()))
+    }
+
     async fn set_residential_exit(
         &self,
         request: tonic::Request<bool>,

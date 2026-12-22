@@ -7,7 +7,10 @@ use tokio_util::sync::CancellationToken;
 #[cfg(target_os = "macos")]
 use crate::tunnel_state_machine::ErrorStateReason;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use crate::tunnel_state_machine::{Error, Result, states::error_state::BlockedPolicyParameters};
+use crate::tunnel_state_machine::{
+    Error, Result,
+    states::error_state::{BlockedPolicyParameters, apply_blocked_policy, reset_firewall_policy},
+};
 use crate::tunnel_state_machine::{
     NextTunnelState, PrivateTunnelState, SharedState, TunnelCommand, TunnelStateHandler,
     states::{ConnectingState, DisconnectedState, ErrorState},
@@ -37,7 +40,7 @@ impl OfflineState {
     ) -> (Box<dyn TunnelStateHandler>, PrivateTunnelState) {
         shared_state.bridge_failover.clear();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let firewall_policy_params = BlockedPolicyParameters {
+        let mut firewall_policy_params = BlockedPolicyParameters {
             enable_ipv6: shared_state.tunnel_settings.enable_ipv6,
             allow_lan: shared_state.tunnel_settings.allow_lan,
             api_endpoints: vec![],
@@ -58,10 +61,19 @@ impl OfflineState {
             }
         } else {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            {
-                Self::reset_dns(shared_state).await;
-                Self::reset_firewall_policy(shared_state);
+            Self::reset_dns(shared_state).await;
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if shared_state.tunnel_settings.lockdown_mode {
+                // NymLite fork: lockdown keeps the block up while offline too,
+                // allowing only the cached API endpoints.
+                firewall_policy_params = apply_blocked_policy(shared_state).await;
+            } else {
+                reset_firewall_policy(shared_state);
+                shared_state.allow_networking().await;
             }
+
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             shared_state.allow_networking().await;
         }
 
@@ -88,17 +100,6 @@ impl OfflineState {
             .firewall
             .apply_policy(policy)
             .map_err(Error::SetFirewallPolicy)
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn reset_firewall_policy(shared_state: &mut SharedState) {
-        #[cfg(target_os = "linux")]
-        shared_state.restore_nm_connectivity_check();
-
-        if let Err(e) = shared_state.firewall.reset_policy() {
-            trace_err_chain!(e, "Failed to reset firewall policy");
-        }
-        nym_http_api_client::network_reconfigured();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -162,12 +163,25 @@ impl TunnelStateHandler for OfflineState {
                         {
                             if self.reconnect {
                                 self.reconnect = false;
+
                                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                                 {
                                     Self::reset_dns(shared_state).await;
-                                    Self::reset_firewall_policy(shared_state);
+
+                                    if shared_state.tunnel_settings.lockdown_mode {
+                                        // Lockdown keeps the kill switch engaged even
+                                        // after an explicit disconnect while offline.
+                                        self.firewall_policy_params =
+                                            apply_blocked_policy(shared_state).await;
+                                    } else {
+                                        reset_firewall_policy(shared_state);
+                                        shared_state.allow_networking().await;
+                                    }
                                 }
+
+                                #[cfg(target_os = "ios")]
                                 shared_state.allow_networking().await;
+
                                 let new_state = PrivateTunnelState::Offline { reconnect: self.reconnect };
                                 NextTunnelState::NewState((self, new_state))
                             } else {
@@ -207,14 +221,39 @@ impl TunnelStateHandler for OfflineState {
 
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
-                            if diff.allow_lan_changed() {
-                                self.firewall_policy_params.allow_lan = shared_state.tunnel_settings.allow_lan;
+                            if self.reconnect {
+                                // The reconnect block stays in place regardless of
+                                // lockdown; only refresh it when its policy
+                                // parameters changed.
+                                if diff.allow_lan_changed() || diff.enable_ipv6_changed() {
+                                    self.firewall_policy_params.allow_lan =
+                                        shared_state.tunnel_settings.allow_lan;
+                                    self.firewall_policy_params.enable_ipv6 =
+                                        shared_state.tunnel_settings.enable_ipv6;
 
-                                if self.reconnect
-                                    && let Err(e) = Self::set_firewall_policy(shared_state, &self.firewall_policy_params)
-                                {
-                                    trace_err_chain!(e, "failed to set firewall policy");
+                                    if let Err(e) =
+                                        Self::set_firewall_policy(shared_state, &self.firewall_policy_params)
+                                    {
+                                        trace_err_chain!(e, "failed to set firewall policy");
+                                    }
                                 }
+                            } else if shared_state.tunnel_settings.lockdown_mode {
+                                if diff.lockdown_mode_changed()
+                                    || diff.allow_lan_changed()
+                                    || diff.enable_ipv6_changed()
+                                {
+                                    self.firewall_policy_params =
+                                        apply_blocked_policy(shared_state).await;
+                                }
+                            } else if diff.lockdown_mode_changed() {
+                                // Lockdown was just switched off while offline:
+                                // lift the block and resume networking.
+                                reset_firewall_policy(shared_state);
+                                shared_state.allow_networking().await;
+                                shared_state
+                                    .gateway_provider
+                                    .set_active_geo_location(true)
+                                    .await;
                             }
                         }
 
@@ -247,7 +286,7 @@ impl TunnelStateHandler for OfflineState {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 {
                     Self::reset_dns(shared_state).await;
-                    Self::reset_firewall_policy(shared_state);
+                    reset_firewall_policy(shared_state);
                 }
                 NextTunnelState::Finished
             }

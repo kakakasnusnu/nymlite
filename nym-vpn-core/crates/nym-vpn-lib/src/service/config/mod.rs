@@ -281,6 +281,7 @@ impl TryFrom<&nym_vpn_lib_types::VpnServiceConfig> for VpnServiceConfigExt {
             gateway_selection_algorithm_config,
             gateway_independence,
             auto_connect: value.auto_connect,
+            lockdown_mode: value.lockdown_mode,
         };
 
         Ok(VpnServiceConfigExt::V17(v17))

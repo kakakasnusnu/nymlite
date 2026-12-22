@@ -13,6 +13,7 @@ pub mod favorites;
 pub mod gateway;
 pub mod geo_exclusion;
 pub mod lan;
+pub mod lockdown;
 pub mod network;
 pub mod network_stats;
 pub mod profile;

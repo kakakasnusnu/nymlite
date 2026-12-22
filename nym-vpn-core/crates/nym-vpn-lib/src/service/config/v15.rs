@@ -99,6 +99,7 @@ impl TryFrom<VpnServiceConfig> for nym_vpn_lib_types::VpnServiceConfig {
             gateway_independence,
             default_dns: Default::default(),
             auto_connect: false,
+            lockdown_mode: false,
         })
     }
 }

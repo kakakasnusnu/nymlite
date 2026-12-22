@@ -199,6 +199,7 @@ pub fn default_tunnel_settings() -> TunnelSettings {
         enable_ipv6: false,
         tunnel_type: TunnelType::Wireguard,
         allow_lan: false,
+        lockdown_mode: false,
         enable_ad_blocking: false,
         enable_conflict_detection: false,
         residential_exit: false,

@@ -78,6 +78,9 @@ pub struct VpnServiceConfig {
     pub gateway_independence: GatewayIndependence,
     #[serde(default)]
     pub auto_connect: bool,
+    /// NymLite fork: block all traffic while the tunnel is not connected.
+    #[serde(default)]
+    pub lockdown_mode: bool,
 }
 
 impl From<VpnServiceConfig> for VpnServiceConfigExt {
@@ -139,6 +142,7 @@ impl TryFrom<VpnServiceConfig> for nym_vpn_lib_types::VpnServiceConfig {
             gateway_selection_algorithm_config,
             gateway_independence,
             auto_connect: value.auto_connect,
+            lockdown_mode: value.lockdown_mode,
         })
     }
 }

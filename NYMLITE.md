@@ -131,6 +131,24 @@ official Nym Technologies release.
 - Browser preview mode (`npm run dev:browser`) boots the UI against an
   in-memory mock of the IPC bridge and daemon (`?onboard=1`, `?mode=mixnet`).
 
+- A native Rust + egui rewrite lives in `nymlite-desktop/` (see
+  `nymlite-desktop/README.md`). Phase 0 (the interactive 174-country map spike
+  with pan/zoom/hover/select and a virtualised list), Phase 1 (live bridge
+  to the system `nym-vpnd` over the named-pipe gRPC interface, with the legacy
+  daemon/tunnel status pill, tooltip and Retry action on the top bar) and
+  Phase 1b (Track B: Mullvad-style lockdown mode patched into the `nym-vpnd`
+  core) are complete. Lockdown persists as `lockdown_mode` in the daemon
+  config, is exposed as `VpnServiceConfig.lockdown_mode` / `SetLockdownMode`
+  and can be driven from the CLI with `nym-vpnc lockdown get` and
+  `nym-vpnc lockdown set on|off` (`off` is the offline recovery escape hatch).
+  With it on, the firewall blocks clearnet whenever the tunnel is down
+  (disconnected, offline and error states), including after an explicit
+  disconnect and from daemon cold start; it still allows only cached Nym API
+  endpoints, and graceful service stop resets the firewall so no persistent
+  boot-time WFP block is left behind. Core tests (150) and 73/73 live gate
+  checks passed. The Tauri app above remains the runnable client until the
+  native shell reaches parity.
+
 ### Deferred for v1
 
 Split tunneling, SOCKS5 proxy, QR pairing, ticketbook purchase, light theme,

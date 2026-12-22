@@ -172,6 +172,10 @@ pub struct TunnelSettings {
     /// Allow LAN connections outside of tunnel.
     pub allow_lan: bool,
 
+    /// NymLite fork: keep blocking all traffic while the tunnel is down,
+    /// including after an explicit disconnect.
+    pub lockdown_mode: bool,
+
     /// Enable Ad blocking
     pub enable_ad_blocking: bool,
 
@@ -286,6 +290,9 @@ impl TunnelSettings {
         if self.allow_lan != other.allow_lan {
             diff.add(TunnelSettingsDiffFields::AllowLan);
         }
+        if self.lockdown_mode != other.lockdown_mode {
+            diff.add(TunnelSettingsDiffFields::LockdownMode);
+        }
         if self.enable_ad_blocking != other.enable_ad_blocking {
             diff.add(TunnelSettingsDiffFields::EnableAdBlocking);
         }
@@ -371,6 +378,7 @@ pub enum TunnelSettingsDiffFields {
     EnableIpv6 = 0,
     TunnelType,
     AllowLan,
+    LockdownMode,
     EnableAdBlocking,
     EnableConflictDetection,
     ResidentialExit,
@@ -414,6 +422,7 @@ impl TunnelSettingsDiffFields {
                 cfg!(any(target_os = "android", target_os = "ios"))
             }
             Self::AllowLan
+            | Self::LockdownMode
             | Self::EnableConflictDetection
             | Self::SplitTunnel
             | Self::GeoExclusion
@@ -448,6 +457,14 @@ impl TunnelSettingsDiff {
 
     pub fn allow_lan_changed(&self) -> bool {
         self.is_field_changed(&TunnelSettingsDiffFields::AllowLan)
+    }
+
+    pub fn enable_ipv6_changed(&self) -> bool {
+        self.is_field_changed(&TunnelSettingsDiffFields::EnableIpv6)
+    }
+
+    pub fn lockdown_mode_changed(&self) -> bool {
+        self.is_field_changed(&TunnelSettingsDiffFields::LockdownMode)
     }
 
     pub fn enable_ad_blocking_changed(&self) -> bool {
@@ -1399,9 +1416,20 @@ impl TunnelStateMachine {
         .map_err(Error::CreateDnsHandler)?;
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        // NymLite fork: with lockdown mode persisted on, start with the firewall
+        // already blocking so there is no unprotected window before the first
+        // state handler runs. The state handlers replace this with a blocked
+        // policy that allows the resolved API endpoints, or Connecting applies
+        // its own policy once it has resolved them.
+        let initial_firewall_state = if args.tunnel_settings.lockdown_mode {
+            InitialFirewallState::Blocked(Vec::new())
+        } else {
+            InitialFirewallState::None
+        };
+
         let firewall = Firewall::from_args(FirewallArguments {
             allow_lan: args.tunnel_settings.allow_lan,
-            initial_state: InitialFirewallState::None,
+            initial_state: initial_firewall_state,
             #[cfg(target_os = "linux")]
             fwmark: args.tunnel_constants.fwmark,
             #[cfg(target_os = "linux")]

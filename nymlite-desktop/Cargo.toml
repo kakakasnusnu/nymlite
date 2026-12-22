@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/nymlite-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.spike]
+inherits = "release"
+debug = false

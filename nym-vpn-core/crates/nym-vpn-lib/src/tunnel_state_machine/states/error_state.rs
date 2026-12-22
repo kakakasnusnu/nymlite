@@ -67,46 +67,7 @@ impl ErrorState {
         shared_state.allow_networking().await;
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let firewall_policy_params = {
-            let api_endpoints =
-                if let Some(resolved_config) = shared_state.resolved_api_endpoints.as_ref() {
-                    // Set the resolved addresses as static in the default (shared) DNS resolver. Any http
-                    // client based on `nym-http-api-client::Client` that not modified to be independent will
-                    // use these overrides automatically.
-                    let dns_resolver: nym_http_api_client::HickoryDnsResolver =
-                        nym_http_api_client::HickoryDnsResolver::shared();
-                    dns_resolver.set_static_preresolve(resolved_config.addr_map());
-
-                    resolved_config.all_socket_addrs()
-                } else {
-                    vec![]
-                };
-
-            let firewall_policy_params = BlockedPolicyParameters {
-                enable_ipv6: shared_state.tunnel_settings.enable_ipv6,
-                allow_lan: shared_state.tunnel_settings.allow_lan,
-                api_endpoints,
-            };
-
-            if let Err(err) = Self::set_firewall_policy(shared_state, &firewall_policy_params) {
-                trace_err_chain!(err, "failed to set firewall policy");
-            }
-
-            if firewall_policy_params.api_endpoints.is_empty() {
-                tracing::warn!(
-                    "No API endpoints were resolved. API communication will be blocked!"
-                );
-                shared_state.disallow_networking().await;
-            } else {
-                shared_state.allow_networking().await;
-                shared_state
-                    .gateway_provider
-                    .set_active_geo_location(true)
-                    .await;
-            }
-
-            firewall_policy_params
-        };
+        let firewall_policy_params = apply_blocked_policy(shared_state).await;
 
         let blocked_state = Self {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -120,31 +81,6 @@ impl ErrorState {
         }
 
         (Box::new(blocked_state), PrivateTunnelState::Error(reason))
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn set_firewall_policy(
-        shared_state: &mut SharedState,
-        params: &BlockedPolicyParameters,
-    ) -> Result<()> {
-        let policy = params.as_policy();
-
-        nym_http_api_client::network_reconfigured();
-        shared_state
-            .firewall
-            .apply_policy(policy)
-            .map_err(Error::SetFirewallPolicy)
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn reset_firewall_policy(shared_state: &mut SharedState) {
-        #[cfg(target_os = "linux")]
-        shared_state.restore_nm_connectivity_check();
-
-        if let Err(e) = shared_state.firewall.reset_policy() {
-            trace_err_chain!(e, "Failed to reset firewall policy");
-        }
-        nym_http_api_client::network_reconfigured();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -250,10 +186,11 @@ impl TunnelStateHandler for ErrorState {
                         }
 
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        if diff.allow_lan_changed() {
+                        if diff.allow_lan_changed() || diff.enable_ipv6_changed() {
                             self.firewall_policy_params.allow_lan = shared_state.tunnel_settings.allow_lan;
+                            self.firewall_policy_params.enable_ipv6 = shared_state.tunnel_settings.enable_ipv6;
 
-                            if let Err(e) = Self::set_firewall_policy(shared_state, &self.firewall_policy_params) {
+                            if let Err(e) = self.firewall_policy_params.apply(shared_state) {
                                 trace_err_chain!(e, "failed to set firewall policy");
                             }
                         }
@@ -273,7 +210,7 @@ impl TunnelStateHandler for ErrorState {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 {
                     Self::reset_dns(shared_state).await;
-                    Self::reset_firewall_policy(shared_state);
+                    reset_firewall_policy(shared_state);
                 }
                 NextTunnelState::Finished
             }
@@ -319,4 +256,84 @@ impl BlockedPolicyParameters {
             allowed_endpoints,
         }
     }
+
+    /// Build blocked-policy parameters from the current shared state, allowing
+    /// the cached resolved API endpoints (when known) so API traffic keeps
+    /// working while everything else is blocked.
+    pub fn from_shared_state(shared_state: &SharedState) -> Self {
+        let dns_resolver: nym_http_api_client::HickoryDnsResolver =
+            nym_http_api_client::HickoryDnsResolver::shared();
+        let api_endpoints =
+            if let Some(resolved_config) = shared_state.resolved_api_endpoints.as_ref() {
+                // Set the resolved addresses as static in the default (shared) DNS resolver. Any http
+                // client based on `nym-http-api-client::Client` that not modified to be independent will
+                // use these overrides automatically.
+                dns_resolver.set_static_preresolve(resolved_config.addr_map());
+                resolved_config.all_socket_addrs()
+            } else {
+                dns_resolver.clear_preresolve();
+                vec![]
+            };
+
+        Self {
+            enable_ipv6: shared_state.tunnel_settings.enable_ipv6,
+            allow_lan: shared_state.tunnel_settings.allow_lan,
+            api_endpoints,
+        }
+    }
+
+    /// Apply this blocked policy to the firewall.
+    pub fn apply(&self, shared_state: &mut SharedState) -> Result<()> {
+        let policy = self.as_policy();
+
+        nym_http_api_client::network_reconfigured();
+        shared_state
+            .firewall
+            .apply_policy(policy)
+            .map_err(Error::SetFirewallPolicy)
+    }
+}
+
+/// Apply the blocked firewall policy (allowing cached resolved API endpoints)
+/// and update the network bookkeeping so API traffic stays usable when possible.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) async fn apply_blocked_policy(
+    shared_state: &mut SharedState,
+) -> BlockedPolicyParameters {
+    let firewall_policy_params = BlockedPolicyParameters::from_shared_state(shared_state);
+
+    if let Err(err) = firewall_policy_params.apply(shared_state) {
+        trace_err_chain!(err, "failed to set firewall policy");
+    }
+
+    if firewall_policy_params.api_endpoints.is_empty() {
+        tracing::warn!("No API endpoints were resolved. API communication will be blocked!");
+        shared_state.disallow_networking().await;
+    } else {
+        shared_state.allow_networking().await;
+        shared_state
+            .gateway_provider
+            .set_active_geo_location(true)
+            .await;
+    }
+
+    firewall_policy_params
+}
+
+/// Remove the firewall policy and the static API endpoint resolver overrides.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn reset_firewall_policy(shared_state: &mut SharedState) {
+    // Drop any static API endpoint overrides installed for the blocked policy
+    // so DNS resolution goes back through the configured resolvers.
+    let dns_resolver: nym_http_api_client::HickoryDnsResolver =
+        nym_http_api_client::HickoryDnsResolver::shared();
+    dns_resolver.clear_preresolve();
+
+    #[cfg(target_os = "linux")]
+    shared_state.restore_nm_connectivity_check();
+
+    if let Err(e) = shared_state.firewall.reset_policy() {
+        trace_err_chain!(e, "Failed to reset firewall policy");
+    }
+    nym_http_api_client::network_reconfigured();
 }

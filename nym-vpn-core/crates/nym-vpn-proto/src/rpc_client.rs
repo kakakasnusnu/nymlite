@@ -185,6 +185,17 @@ impl RpcClient {
         Ok(())
     }
 
+    /// NymLite fork: keep blocking all traffic while the tunnel is down, or
+    /// lift the block (`false`).
+    pub async fn set_lockdown_mode(&mut self, lockdown_mode: bool) -> Result<()> {
+        self.0
+            .set_lockdown_mode(lockdown_mode)
+            .await
+            .map_err(Error::Rpc)?
+            .into_inner();
+        Ok(())
+    }
+
     pub async fn set_bridge_mode(&mut self, bridge_mode: BridgeMode) -> Result<()> {
         self.0
             .set_bridge_mode(proto::BridgeModeRequest {

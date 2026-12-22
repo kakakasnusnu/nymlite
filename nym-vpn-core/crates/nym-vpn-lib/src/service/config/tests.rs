@@ -200,7 +200,8 @@ location = "BE"
     "different_asn": true,
     "different_subnet": true
   },
-  "auto_connect": false
+  "auto_connect": false,
+  "lockdown_mode": false
 }"#;
 
     let entry_point = nym_vpn_lib_types::EntryPoint::Country {
@@ -288,7 +289,8 @@ identity = [ 99, 23, 98, 234, 66, 161, 195, 63, 155, 161, 250, 207, 17, 158, 136
     "different_asn": true,
     "different_subnet": true
   },
-  "auto_connect": false
+  "auto_connect": false,
+  "lockdown_mode": false
 }"#;
 
     let entry_point = nym_vpn_lib_types::EntryPoint::Gateway {
@@ -455,7 +457,8 @@ exit_point = "Random"
     "different_asn": true,
     "different_subnet": true
   },
-  "auto_connect": false
+  "auto_connect": false,
+  "lockdown_mode": false
 }"#;
 
     let entry_point = nym_vpn_lib_types::EntryPoint::Random;
@@ -483,6 +486,7 @@ async fn test_service_config_migrate_from_v1() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -581,6 +585,7 @@ async fn test_service_config_migrate_from_v2() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -690,6 +695,7 @@ async fn test_service_config_migrate_from_v3() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -822,6 +828,7 @@ async fn test_service_config_migrate_from_v4() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -959,6 +966,7 @@ async fn test_service_config_migrate_from_v5() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -1086,6 +1094,7 @@ async fn test_service_config_migrate_from_v6() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -1340,6 +1349,7 @@ async fn test_service_config_serialize_full() {
         fronting_mode: nym_vpn_lib_types::FrontingMode::OnRetry,
         transport_preference: Some(nym_vpn_lib_types::BridgeTransport::Tls),
         auto_connect: true,
+        lockdown_mode: true,
         custom_dns: nym_vpn_lib_types::CustomDnsSettings {
             enabled: true,
             dns_servers: vec![
@@ -1459,6 +1469,7 @@ async fn test_service_config_migrate_from_v7() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -1573,6 +1584,7 @@ async fn test_service_config_migrate_from_v8() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -1700,6 +1712,7 @@ async fn test_service_config_migrate_from_v9() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -1832,6 +1845,7 @@ async fn test_service_config_migrate_from_v13() {
     let json_latest_content = r#"{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": {
     "gateway": {
       "identity": "7CWjY3QFoA9dgE535u9bQiXCfzgMZvSpJu842GA1Wn42"
@@ -1964,6 +1978,7 @@ async fn test_service_config_migrate_from_v14() {
         r#"{{
   "version": "v17",
   "auto_connect": false,
+  "lockdown_mode": false,
   "entry_point": "random",
   "exit_point": "random",
   "custom_dns": {{
@@ -1993,4 +2008,33 @@ async fn test_service_config_migrate_from_v14() {
     );
 
     run_migrate_json_test(&json_v14_content, &json_latest_content).await;
+}
+
+#[tokio::test]
+async fn test_service_config_lockdown_mode_persists() {
+    let temp_dir = tempdir().unwrap();
+    let network_config_path = temp_dir.path().join("tulips");
+
+    let mut config_manager = VpnServiceConfigManager::new(&network_config_path, None)
+        .await
+        .unwrap();
+    assert!(!config_manager.config().lockdown_mode);
+    assert!(config_manager.set_lockdown_mode(true).await);
+    assert!(config_manager.config().lockdown_mode);
+    // Setting the same value again is a no-op.
+    assert!(!config_manager.set_lockdown_mode(true).await);
+
+    drop(config_manager);
+    let mut config_manager = VpnServiceConfigManager::new(&network_config_path, None)
+        .await
+        .unwrap();
+    assert!(config_manager.config().lockdown_mode);
+    assert!(config_manager.generate_tunnel_settings().lockdown_mode);
+
+    assert!(config_manager.set_lockdown_mode(false).await);
+    drop(config_manager);
+    let config_manager = VpnServiceConfigManager::new(&network_config_path, None)
+        .await
+        .unwrap();
+    assert!(!config_manager.config().lockdown_mode);
 }

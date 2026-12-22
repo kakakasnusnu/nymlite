@@ -239,6 +239,18 @@ impl VpnServiceConfigManager {
         }
     }
 
+    /// NymLite fork: persist whether the firewall should keep blocking all
+    /// traffic while the tunnel is down.
+    pub async fn set_lockdown_mode(&mut self, lockdown_mode: bool) -> bool {
+        if self.config.lockdown_mode == lockdown_mode {
+            false
+        } else {
+            self.config.lockdown_mode = lockdown_mode;
+            self.save_config_and_send_event().await;
+            true
+        }
+    }
+
     pub async fn set_enable_quad9(&mut self, enable_quad9: bool) -> bool {
         if self.config.default_dns.enable_quad9 == enable_quad9 {
             false
@@ -651,6 +663,7 @@ impl VpnServiceConfigManager {
                 .gateway_selection_algorithm_config
                 .clone(),
             gateway_independence: self.config.gateway_independence,
+            lockdown_mode: self.config.lockdown_mode,
         }
     }
 }

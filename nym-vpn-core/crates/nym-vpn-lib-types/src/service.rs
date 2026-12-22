@@ -63,6 +63,9 @@ pub struct VpnServiceConfig {
     pub gateway_selection_algorithm_config: GatewaySelectionAlgorithmConfig,
     pub gateway_independence: GatewayIndependence,
     pub auto_connect: bool,
+    /// NymLite fork: keep the firewall blocking all traffic whenever the tunnel
+    /// is not connected, including after an explicit disconnect.
+    pub lockdown_mode: bool,
 }
 
 impl fmt::Display for VpnServiceConfig {
@@ -111,6 +114,7 @@ impl fmt::Display for VpnServiceConfig {
         )?;
         writeln!(f, "gateway independence: {}", self.gateway_independence)?;
         writeln!(f, "auto_connect: {}", self.auto_connect)?;
+        writeln!(f, "lockdown_mode: {}", self.lockdown_mode)?;
 
         Ok(())
     }
@@ -147,6 +151,7 @@ impl Default for VpnServiceConfig {
             gateway_selection_algorithm_config: Default::default(),
             gateway_independence: Default::default(),
             auto_connect: false,
+            lockdown_mode: false,
         }
     }
 }
