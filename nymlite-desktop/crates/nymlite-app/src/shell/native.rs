@@ -62,16 +62,66 @@ pub fn is_window_visible(hwnd: isize) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
 }
 
-pub fn show_and_focus(hwnd: isize) {
+/// Applies a persisted physical-pixel rect to the hidden main window before
+/// it is shown. The saved size is the client/inner size, so the outer frame is
+/// accounted for with the window's current DPI.
+pub fn apply_window_geometry(hwnd: isize, state: crate::shell::window_state::WindowState) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     };
     if hwnd == 0 {
         return;
     }
     let raw = hwnd as windows_sys::Win32::Foundation::HWND;
     unsafe {
-        if IsIconic(raw) != 0 {
+        let style = GetWindowLongPtrW(raw, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(raw, GWL_EXSTYLE) as u32;
+        let mut dpi = GetDpiForWindow(raw);
+        if dpi == 0 {
+            dpi = 96;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: state.width.max(1),
+            bottom: state.height.max(1),
+        };
+        let adjusted = AdjustWindowRectExForDpi(&mut rect, style, 0, ex_style, dpi);
+        let (outer_width, outer_height) = if adjusted != 0 {
+            (
+                (rect.right - rect.left).max(1),
+                (rect.bottom - rect.top).max(1),
+            )
+        } else {
+            (state.width.max(1), state.height.max(1))
+        };
+        SetWindowPos(
+            raw,
+            std::ptr::null_mut(),
+            state.x,
+            state.y,
+            outer_width,
+            outer_height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn show_and_focus(hwnd: isize, maximized: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsIconic, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SetForegroundWindow,
+        ShowWindow,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let raw = hwnd as windows_sys::Win32::Foundation::HWND;
+    unsafe {
+        if maximized {
+            ShowWindow(raw, SW_SHOWMAXIMIZED);
+        } else if IsIconic(raw) != 0 {
             ShowWindow(raw, SW_RESTORE);
         } else {
             ShowWindow(raw, SW_SHOW);

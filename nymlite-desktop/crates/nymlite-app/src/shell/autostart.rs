@@ -4,6 +4,18 @@
 //! launch-command quoting can be unit-tested without touching the real
 //! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key. The concrete
 //! implementation uses only `advapi32` through `windows-sys`.
+//!
+//! Cutover / coexistence notes:
+//! - The value is named `NymLite` and holds `launch_command(current_exe)`.
+//!   Presence alone is not enough: a stored command that no longer matches
+//!   the running executable (moved install, or the release rename to
+//!   `NymLite.exe`) is treated as disabled. Toggling it on rewrites the value
+//!   with the current executable path.
+//! - The legacy Tauri app's `tauri_plugin_autostart` may have created its own
+//!   Run value (under a different name/app identifier). We deliberately do not
+//!   inspect or delete that value; it can coexist as a duplicate startup entry
+//!   until the legacy app is uninstalled or its own autostart setting is turned
+//!   off, and we never touch other Run values.
 
 use std::path::Path;
 
@@ -22,11 +34,17 @@ pub fn launch_command(exe: &Path) -> String {
     format!("\"{}\"", exe.display())
 }
 
-/// Reads whether a Run entry is present.
-pub fn is_enabled_with(store: &dyn RegistryStore) -> Result<bool, String> {
+/// Reads whether the Run entry points at `exe`. A missing value, an empty
+/// value, or a stale command for another path/rename is reported as disabled.
+pub fn is_enabled_with(store: &dyn RegistryStore, exe: &Path) -> Result<bool, String> {
+    let expected = launch_command(exe);
     Ok(store
         .read(RUN_KEY, RUN_VALUE)?
-        .is_some_and(|value| !value.trim().is_empty()))
+        .is_some_and(|value| commands_match(&value, &expected)))
+}
+
+fn commands_match(stored: &str, expected: &str) -> bool {
+    stored.trim() == expected
 }
 
 /// Enables the Run entry for `exe`, or removes it when disabled.
@@ -221,9 +239,10 @@ impl RegistryStore for WinRegistryStore {
     }
 }
 
-/// Reads the real Run entry.
+/// Reads the real Run entry and checks it against the current executable.
 pub fn is_launch_enabled() -> Result<bool, String> {
-    is_enabled_with(&WinRegistryStore)
+    let exe = std::env::current_exe().map_err(|e| format!("locate NymLite executable: {e}"))?;
+    is_enabled_with(&WinRegistryStore, &exe)
 }
 
 /// Writes or removes the real Run entry using the current executable path.
@@ -282,16 +301,66 @@ mod tests {
         );
 
         let registry = MockRegistry::default();
-        assert!(!is_enabled_with(&registry).unwrap());
+        assert!(!is_enabled_with(&registry, &exe).unwrap());
         set_enabled_with(&registry, &exe, true).unwrap();
-        assert!(is_enabled_with(&registry).unwrap());
+        assert!(is_enabled_with(&registry, &exe).unwrap());
         assert_eq!(
             registry.read(RUN_KEY, RUN_VALUE).unwrap().as_deref(),
             Some(r#""C:\Program Files\NymLite\NymLite.exe""#)
         );
 
         set_enabled_with(&registry, &exe, false).unwrap();
-        assert!(!is_enabled_with(&registry).unwrap());
+        assert!(!is_enabled_with(&registry, &exe).unwrap());
+        assert_eq!(registry.read(RUN_KEY, RUN_VALUE).unwrap(), None);
+    }
+
+    #[test]
+    fn stale_or_unrelated_run_command_reads_as_disabled() {
+        let old_exe = PathBuf::from(r"C:\Program Files\NymLite\NymLite.exe");
+        let new_exe = PathBuf::from(r"C:\Program Files\NymLite\NymLite-2026.exe");
+        let registry = MockRegistry::default();
+        set_enabled_with(&registry, &old_exe, true).unwrap();
+        assert!(is_enabled_with(&registry, &old_exe).unwrap());
+        // Renamed/moved executable: stale stored command is off until toggled.
+        assert!(!is_enabled_with(&registry, &new_exe).unwrap());
+
+        // Empty/garbage values are also off.
+        for value in ["", "   ", "not-a-quoted-command"] {
+            registry.write(RUN_KEY, RUN_VALUE, value).unwrap();
+            assert!(!is_enabled_with(&registry, &old_exe).unwrap());
+        }
+
+        // Turning it on rewrites the stale command in place.
+        set_enabled_with(&registry, &new_exe, true).unwrap();
+        assert!(is_enabled_with(&registry, &new_exe).unwrap());
+        assert_eq!(
+            registry.read(RUN_KEY, RUN_VALUE).unwrap().as_deref(),
+            Some(r#""C:\Program Files\NymLite\NymLite-2026.exe""#)
+        );
+    }
+
+    #[test]
+    fn legacy_tauri_autostart_value_is_not_touched() {
+        let exe = PathBuf::from(r"C:\Program Files\NymLite\NymLite.exe");
+        let registry = MockRegistry::default();
+        // A legacy Tauri plugin-owned Run value lives beside our `NymLite`
+        // value; enabling/disabling ours must not remove it.
+        registry
+            .write(
+                RUN_KEY,
+                "tauri_plugin_autostart",
+                r#""C:\Legacy\NymLite.exe""#,
+            )
+            .unwrap();
+        set_enabled_with(&registry, &exe, true).unwrap();
+        set_enabled_with(&registry, &exe, false).unwrap();
+        assert_eq!(
+            registry
+                .read(RUN_KEY, "tauri_plugin_autostart")
+                .unwrap()
+                .as_deref(),
+            Some(r#""C:\Legacy\NymLite.exe""#)
+        );
         assert_eq!(registry.read(RUN_KEY, RUN_VALUE).unwrap(), None);
     }
 

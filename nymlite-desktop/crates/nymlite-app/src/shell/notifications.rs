@@ -32,7 +32,7 @@ impl TunnelPhase {
     pub fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Connected | Self::Connecting | Self::Disconnecting | Self::Error
+            Self::Connected | Self::Connecting | Self::Disconnecting | Self::Offline | Self::Error
         )
     }
 }
@@ -82,13 +82,7 @@ fn compact_detail(detail: &str) -> String {
     if detail.is_empty() {
         return "Open NymLite for details.".to_owned();
     }
-    if detail.chars().count() > 180 {
-        let mut text: String = detail.chars().take(177).collect();
-        text.push_str("...");
-        text
-    } else {
-        detail.to_owned()
-    }
+    crate::shell::tray::truncate_utf16_with_suffix(detail, 180, "...")
 }
 
 /// Maps a phase transition to an optional notification.
@@ -233,6 +227,17 @@ mod tests {
         let empty =
             transition_balloon(Some(TunnelPhase::Connecting), TunnelPhase::Error, " ").unwrap();
         assert!(empty.body.contains("Open NymLite"));
+        // Long detail bodies truncate by UTF-16 units without splitting a
+        // surrogate pair (each emoji is two UTF-16 code units).
+        let long = transition_balloon(
+            Some(TunnelPhase::Connecting),
+            TunnelPhase::Error,
+            &"😀".repeat(200),
+        )
+        .unwrap();
+        assert!(long.body.encode_utf16().count() <= 180);
+        assert!(long.body.ends_with("..."));
+        assert!(String::from_utf16(&long.body.encode_utf16().collect::<Vec<_>>()).is_ok());
     }
 
     #[test]
@@ -245,6 +250,10 @@ mod tests {
             Some(TunnelPhase::Disconnecting)
         );
         assert!(TunnelPhase::Connected.is_active());
+        assert!(TunnelPhase::Offline.is_active());
+        assert!(TunnelPhase::Error.is_active());
+        assert!(TunnelPhase::Connecting.is_active());
+        assert!(TunnelPhase::Disconnecting.is_active());
         assert!(!TunnelPhase::Disconnected.is_active());
     }
 

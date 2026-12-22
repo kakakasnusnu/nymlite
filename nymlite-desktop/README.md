@@ -584,11 +584,112 @@ Phase 1 bridge checks (still open):
   left of the status pill; spike diagnostics (List, 2k rows, Animate, update
   and frame-time readouts) moved to the bottom status bar.
 
+## Phase 5 Windows shell (review fixes)
+
+`shell/` owns the Windows lifecycle: hidden tray/message window, state-aware
+tray menu, close-to-tray, single-instance mutex, physical-pixel window
+geometry persistence/clamping, `HKCU\...\Run` autostart, rotating log,
+balloon notifications, strict `https://` external links and the startup error
+screen. `app.rs` keeps only marked `Phase 5 hook` points.
+
+Review-fix notes:
+
+- The main window is created hidden (no white flash), restored geometry and
+  the dark DWM title bar are applied, and then the window is shown once
+  startup is `Ready` **or** whenever startup `Failed` so Retry/Quit are always
+  reachable. There is no default start-in-tray mode.
+- Tray menu models are cached in the shell and rebuilt/locked only when
+  tunnel state, busy flag, VPN mode or status label changes. Connect/Disconnect
+  dispatch recomputes `power_action` at dispatch time, so a menu opened before
+  a state change cannot send a stale action.
+- Window geometry is persisted in physical virtual-desktop pixels (outer
+  top-left + client size) and compared against physical monitor work areas;
+  size limits are converted with the target monitor's DPI. Mixed-DPI
+  multi-monitor layouts therefore share one coordinate space.
+- `TrackPopupMenuEx` runs a modal message loop on the UI thread while the tray
+  menu is open, so egui frames/animations pause until it is dismissed
+  (standard Win32 tray-menu behavior). The hidden owner is given foreground
+  rights before the menu and a `WM_NULL` is posted afterwards so clicking
+  elsewhere dismisses it reliably.
+- Quit (`Quit (disconnect)`) waits for an in-flight connect/disconnect command
+  to settle, treats `Offline`/missing tunnel state as potentially active and
+  sends Disconnect unless the daemon is gone and the tunnel is already
+  `Disconnected`; it finishes when disconnected or after the bounded grace
+  timeout.
+- `Launch with Windows` compares the stored Run command to
+  `launch_command(current_exe)`; a moved/renamed executable (including the
+  release rename to `NymLite.exe`) reads as disabled until toggled on again.
+  Legacy `tauri_plugin_autostart` Run values are never deleted.
+- Release builds fail if `windres` cannot produce the executable icon
+  resource; dev/test builds only warn. File logging serializes append/rotate
+  with a process-wide mutex and caps total log storage at `2 * MAX_LOG_BYTES`.
+
+Phase 5 manual checks (no screenshots; use the release binary):
+
+1. **First launch / no flash** — Launch normally (and via a Run-key sign-in
+   simulation): the window appears with the `NymLite` title, dark title bar and
+   no white startup flash; a tray icon is present. Launch with
+   `NYMLITE_SIMULATE_STARTUP_FAILURE=1`: the **startup error screen is visible**
+   with Retry/Quit. Choose Retry to finish startup normally; relaunch with the
+   env var and choose Quit to exit cleanly.
+2. **Second launch during startup failure** — Launch instance A with
+   `NYMLITE_SIMULATE_STARTUP_FAILURE=1` (error screen shown). Launch instance B
+   normally; B exits quickly, no second tray icon appears, and A's visible
+   error screen is raised/focused. Then Retry A and confirm normal operation.
+3. **Tray behavior and menu stall** — Verify icon/tooltip/menu; open the menu
+   and confirm animations pause while it is open and resume when dismissed
+   (Escape, clicking elsewhere, or choosing an item). Confirm `Connect` /
+   `Disconnect` switch with state, are disabled while busy/disconnecting, and
+   a menu opened while Disconnected then followed by an external state change
+   does not fire the stale action. Confirm navigation items open the right
+   screen and `Quit (disconnect)` exits. Restart `explorer.exe` in a test
+   session and confirm the icon returns via `TaskbarCreated`.
+4. **Close-to-tray and hint retry** — First close hides the window, keeps the
+   process/tray alive, and shows the `NymLite is still running` balloon; only
+   then does `shell-state.ini` record `tray_hint_shown=1`. If balloon delivery
+   fails (e.g. focus assist/notifications blocked), confirm the flag stays 0
+   and the hint is retried on the next close.
+5. **Reopen** — With hidden/minimized, click the tray icon, double-click,
+   choose `Show/Hide`, or launch a second instance; the window returns,
+   unminimizes if needed, and is raised/focused. Navigation actions land on the
+   chosen screen.
+6. **Quit semantics** — With an active tunnel, `Quit (disconnect)` sends
+   Disconnect, waits for `Disconnected` (or ~2.5 s timeout), then exits. While
+   Offline, Quit still attempts Disconnect rather than exiting blindly. Start a
+   Connect and immediately choose Quit from the tray; confirm the app waits
+   for the in-flight command to settle, disconnects if needed, then exits.
+7. **Autostart and stale Run command** — Toggle `Launch with Windows` on;
+   `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NymLite`
+   holds the quoted current-exe command; toggle off removes it. Simulate a
+   moved executable (or inspect a Run value pointing at the old path) and
+   confirm Settings shows the toggle off; toggling on rewrites it. Confirm any
+   legacy `tauri_plugin_autostart` Run value is left untouched.
+8. **Toasts** — Connect/disconnect produce `NymLite connected` / `NymLite
+   disconnected` once; Error shows friendly failure text; Offline shows the
+   warning; first observed state and transient Connecting/Disconnecting stay
+   silent. When the tunnel state disappears and later returns, the next state
+   is treated as a fresh silent first observation (not a stale transition).
+9. **Window restore incl. mixed-DPI multi-monitor** — Move/resize on a
+   100%-scaled monitor and on a 150%/200%-scaled secondary monitor, wait ~1 s
+   or quit, and inspect `shell-state.ini` (values are physical pixels).
+   Relaunch on each monitor layout and confirm the window restores at the same
+   physical position/size, maximizes/unmaximizes with the last normal bounds,
+   and clamps onto a visible work area after unplugging a monitor or moving to
+   a smaller display. On a mixed-DPI dual-monitor desktop, drag the window
+   across both monitors, close-to-tray, reopen, quit, and relaunch; confirm
+   clamping never treats the window as off-screen and sizes stay within the
+   per-monitor minimum/maximum.
+10. **Links / logs / icon** — Onboarding links open only strict `https://`
+    URLs in the default browser; malformed numeric hosts like
+    `https://127.1/` are rejected with safe text. Confirm
+    `%APPDATA%\NymLite\logs\nymlite.log` rotates within the
+    `2 * MAX_LOG_BYTES` total cap and contains no secrets/search queries, and
+    Explorer/taskbar/Alt-Tab show the multi-size icon. Release builds must fail
+    if `windres` is unavailable.
+
 ## Next phase
 
-Phase 2, Phase 3 (Locations) and Phase 4 (Settings + Onboarding) are complete
-and merged in this worktree (see "Phase 3 gate results", "Phase 4 gate
-results" and the merged Wave 2 gate results above). Phase 5 (Windows
-integration and polish) remains. Locations disk persistence (view mode,
-exit-class preference, client region marks) is intentionally deferred beyond
-this phase.
+Phase 2, Phase 3 (Locations), Phase 4 (Settings + Onboarding) and Phase 5
+(Windows shell integration and review fixes) are complete in this worktree.
+Locations disk persistence (view mode, exit-class preference, client region
+marks) remains intentionally deferred beyond Phase 5.

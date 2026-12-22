@@ -4,6 +4,10 @@
 //! - `nymlite.log` is capped at [`MAX_LOG_BYTES`];
 //! - crossing the cap rotates the current file to `nymlite.old.log` (old
 //!   rotated file is replaced, so at most one backup is kept);
+//! - the total on-disk footprint is therefore bounded by
+//!   `2 * MAX_LOG_BYTES` (`nymlite.log` + one `nymlite.old.log`);
+//! - all appends/rotations take a process-wide mutex so the UI thread and the
+//!   panic hook cannot race each other;
 //! - messages have line breaks/control characters stripped and are capped in
 //!   length;
 //! - call sites log lifecycle/tunnel state only. Recovery phrases, daemon
@@ -15,7 +19,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LOG_FILE: &str = "nymlite.log";
@@ -108,8 +112,15 @@ fn truncate_to_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+static APPEND_LOCK: Mutex<()> = Mutex::new(());
+
 /// Appends one line, rotating before the write when it would exceed `max_bytes`.
 pub fn append_line_limited(dir: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    // Serialize append/rotate across all threads (UI thread, panic hook,
+    // tests). Recover from poisoning so a panic elsewhere cannot kill logging.
+    let _guard = APPEND_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     fs::create_dir_all(dir)?;
     let path = dir.join(LOG_FILE);
     let old_path = dir.join(OLD_LOG_FILE);
@@ -230,10 +241,47 @@ mod tests {
         }
         let current = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
         let old = fs::read_to_string(dir.join(OLD_LOG_FILE)).unwrap();
-        assert!(fs::metadata(dir.join(LOG_FILE)).unwrap().len() <= 180);
-        assert!(fs::metadata(dir.join(OLD_LOG_FILE)).unwrap().len() <= 180);
+        let current_len = fs::metadata(dir.join(LOG_FILE)).unwrap().len();
+        let old_len = fs::metadata(dir.join(OLD_LOG_FILE)).unwrap().len();
+        assert!(current_len <= 180);
+        assert!(old_len <= 180);
+        assert!(current_len + old_len <= 360, "2*MAX_LOG_BYTES total cap");
         assert!(current.contains("entry number 19"));
         assert!(!old.contains("entry number 19"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_appends_are_serialized_and_total_is_capped() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = temp_dir("concurrent");
+        let logger = Arc::new(FileLogger::new(dir.clone(), 512));
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let logger = Arc::clone(&logger);
+            handles.push(thread::spawn(move || {
+                for index in 0..20 {
+                    logger.log("INFO", &format!("worker {worker} entry {index}"));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let current = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        let current_len = fs::metadata(dir.join(LOG_FILE)).unwrap().len();
+        let old_len = fs::metadata(dir.join(OLD_LOG_FILE))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(current_len <= 512);
+        assert!(old_len <= 512);
+        assert!(current_len + old_len <= 1024, "2*MAX_LOG_BYTES total cap");
+        for line in current.lines() {
+            assert!(line.starts_with('['), "torn log line: {line:?}");
+            assert!(line.contains("] INFO "), "missing level: {line:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

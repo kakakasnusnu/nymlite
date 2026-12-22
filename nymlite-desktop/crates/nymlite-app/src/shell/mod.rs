@@ -22,13 +22,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use nym_vpn_lib_types::TunnelState;
 
 use crate::app::{NymLiteApp, Screen};
+use crate::bridge::DaemonState;
 use crate::nodes;
-use crate::shell::notifications::{TunnelPhase, transition_balloon};
+use crate::shell::notifications::{Balloon, TunnelPhase, transition_balloon};
 use crate::shell::single_instance::{Claim, SingleInstanceGuard};
 use crate::shell::startup::{StartupErrorAction, StartupMachine, StartupState};
-use crate::shell::tray::{TrayAction, TrayHandle};
+use crate::shell::tray::{TrayAction, TrayHandle, TrayMenuModel};
 use crate::shell::window_state::{
     MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, PersistedState, WindowState, clamp_window_state,
     close_window_decision, default_window_state, load_persisted, save_persisted,
@@ -42,12 +44,191 @@ const QUIT_POLL: Duration = Duration::from_millis(100);
 static LAUNCH_ON_STARTUP: AtomicBool = AtomicBool::new(false);
 static SHELL_STATE: Mutex<Option<ShellState>> = Mutex::new(None);
 
+/// Inputs that can change the tray menu model. Kept small and `Copy` so the
+/// shell can skip both model allocation and the tray snapshot lock on frames
+/// where nothing relevant changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayMenuInputs {
+    kind: nodes::TunnelKind,
+    busy: bool,
+    mode: nodes::VpnMode,
+    status_label: &'static str,
+}
+
+struct TrayMenuCache {
+    inputs: Option<TrayMenuInputs>,
+    model: Option<TrayMenuModel>,
+}
+
+impl TrayMenuCache {
+    fn new() -> Self {
+        Self {
+            inputs: None,
+            model: None,
+        }
+    }
+
+    /// Returns true (and records the new inputs) only when the menu-affecting
+    /// state differs from the last built model.
+    fn needs_rebuild(&mut self, inputs: TrayMenuInputs) -> bool {
+        if self.inputs == Some(inputs) {
+            return false;
+        }
+        self.inputs = Some(inputs);
+        true
+    }
+
+    fn store(&mut self, model: TrayMenuModel) {
+        self.model = Some(model);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialWindowAction {
+    Wait,
+    Show,
+}
+
+/// BLOCKER 1: the window is created hidden for a flash-free first frame, then
+/// shown once startup is `Ready` or whenever startup `Failed` so the Retry /
+/// Quit error screen is always reachable. There is no implicit start-in-tray
+/// mode.
+fn initial_window_action(startup: &StartupState, shown: bool) -> InitialWindowAction {
+    if shown {
+        return InitialWindowAction::Wait;
+    }
+    match startup {
+        StartupState::Starting { .. } => InitialWindowAction::Wait,
+        StartupState::Ready | StartupState::Failed { .. } => InitialWindowAction::Show,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitDecision {
+    Wait,
+    SendDisconnect,
+    Finish,
+}
+
+/// Treats any daemon that is not reporting healthy (`Ok`) as gone for quit
+/// purposes; if it is gone and the tunnel is already `Disconnected` there is
+/// nothing to ask it to disconnect.
+fn daemon_is_gone(daemon: Option<&DaemonState>) -> bool {
+    !matches!(daemon, Some(DaemonState::Ok(_)))
+}
+
+/// Pure quit handshake:
+/// - if a connect/disconnect command is still in flight (`busy_connect`), wait
+///   for it to settle before deciding or exiting;
+/// - otherwise disconnect unless the daemon is gone and the tunnel is already
+///   `Disconnected` (including `Offline`/missing state as potentially active);
+/// - once disconnect was sent, finish when the tunnel reports `Disconnected`
+///   or the bounded grace deadline expires.
+fn quit_decision(
+    tunnel: Option<&TunnelState>,
+    daemon_gone: bool,
+    busy_connect: bool,
+    disconnect_sent: bool,
+    deadline_expired: bool,
+) -> QuitDecision {
+    if !disconnect_sent {
+        if busy_connect {
+            return QuitDecision::Wait;
+        }
+        if daemon_gone && matches!(tunnel, Some(TunnelState::Disconnected)) {
+            return QuitDecision::Finish;
+        }
+        return QuitDecision::SendDisconnect;
+    }
+    if busy_connect && !deadline_expired {
+        return QuitDecision::Wait;
+    }
+    if matches!(tunnel, Some(TunnelState::Disconnected)) || deadline_expired {
+        QuitDecision::Finish
+    } else {
+        QuitDecision::Wait
+    }
+}
+
+/// Maps a tray Connect/Disconnect request onto the power action recomputed at
+/// dispatch time, returning `None` if the menu was stale (tunnel state changed
+/// while the popup was open) or the action is disabled while busy.
+fn gated_tray_power_action(
+    action: TrayAction,
+    kind: nodes::TunnelKind,
+    busy: bool,
+) -> Option<nodes::PowerAction> {
+    match (action, nodes::power_action(kind, busy)) {
+        (TrayAction::Connect, nodes::PowerAction::Connect) => Some(nodes::PowerAction::Connect),
+        (TrayAction::Disconnect, nodes::PowerAction::Disconnect) => {
+            Some(nodes::PowerAction::Disconnect)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PhaseObservation {
+    previous: Option<TunnelPhase>,
+    next: TunnelPhase,
+    balloon: Option<Balloon>,
+}
+
+/// Advances the last-observed tunnel phase. Resets to `None` when the tunnel
+/// state disappears (daemon/bridge dropped) so the next state after recovery
+/// is treated as a fresh first observation, and returns an observation only
+/// when the phase was first seen or changed.
+fn observe_tunnel_phase(
+    last_phase: &mut Option<TunnelPhase>,
+    tunnel: Option<&TunnelState>,
+    detail: &str,
+) -> Option<PhaseObservation> {
+    let Some(next) = TunnelPhase::from_tunnel(tunnel) else {
+        *last_phase = None;
+        return None;
+    };
+    match *last_phase {
+        None => {
+            *last_phase = Some(next);
+            Some(PhaseObservation {
+                previous: None,
+                next,
+                balloon: None,
+            })
+        }
+        Some(previous) if previous != next => {
+            let balloon = transition_balloon(Some(previous), next, detail);
+            *last_phase = Some(next);
+            Some(PhaseObservation {
+                previous: Some(previous),
+                next,
+                balloon,
+            })
+        }
+        Some(_) => None,
+    }
+}
+
+/// m2: only mark the one-time close-to-tray hint as shown after a successful
+/// balloon delivery; otherwise the next close can try again.
+fn record_tray_hint_delivery(persisted: &mut PersistedState, delivered: bool) -> bool {
+    if delivered {
+        persisted.tray_hint_shown = true;
+    }
+    persisted.tray_hint_shown
+}
+
 struct ShellState {
     persisted: PersistedState,
     startup: StartupMachine,
     main_hwnd: Option<isize>,
     tray: Option<TrayHandle>,
     allow_close: bool,
+    window_shown: bool,
+    initial_maximized: bool,
+    restore_geometry: Option<WindowState>,
+    restore_geometry_applied: bool,
+    tray_menu_cache: TrayMenuCache,
     quitting: bool,
     quit_disconnect_sent: bool,
     quit_deadline: Option<Instant>,
@@ -59,12 +240,18 @@ struct ShellState {
 
 impl ShellState {
     fn new(persisted: PersistedState) -> Self {
+        let initial_maximized = persisted.window.is_some_and(|window| window.maximized);
         Self {
+            restore_geometry: persisted.window,
             persisted,
             startup: StartupMachine::new(),
             main_hwnd: None,
             tray: None,
             allow_close: false,
+            window_shown: false,
+            initial_maximized,
+            restore_geometry_applied: false,
+            tray_menu_cache: TrayMenuCache::new(),
             quitting: false,
             quit_disconnect_sent: false,
             quit_deadline: None,
@@ -87,6 +274,10 @@ impl ShellState {
         ctx: &egui::Context,
         hwnd: isize,
     ) -> Result<(), String> {
+        // Apply the dark frame before anything can show the window (including
+        // the simulated failure error screen).
+        native::apply_dark_titlebar(hwnd);
+
         if std::env::var_os("NYMLITE_SIMULATE_STARTUP_FAILURE").is_some()
             && !self.simulated_failure_once
         {
@@ -97,7 +288,6 @@ impl ShellState {
             );
         }
 
-        native::apply_dark_titlebar(hwnd);
         let tray_handle = TrayHandle::create(ctx)?;
         self.tray = Some(tray_handle);
 
@@ -115,16 +305,45 @@ impl ShellState {
         Ok(())
     }
 
-    fn show_window(&self, ctx: &egui::Context) {
-        if let Some(hwnd) = self.main_hwnd {
-            native::show_and_focus(hwnd);
+    fn request_initial_window_visible(&mut self, ctx: &egui::Context) {
+        let maximized = self.initial_maximized;
+        self.initial_maximized = false;
+        if maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
+        // Do not call native ShowWindow here: eframe keeps the window hidden
+        // until its first frame has painted (clear_color matches the theme),
+        // so the explicit Visible(true) request takes effect flash-free.
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.window_shown = true;
         logger::info("main window shown");
     }
 
-    fn hide_window(&self, ctx: &egui::Context) {
+    fn ensure_initial_window_visible(&mut self, ctx: &egui::Context) {
+        if initial_window_action(self.startup.state(), self.window_shown)
+            == InitialWindowAction::Show
+        {
+            self.request_initial_window_visible(ctx);
+        }
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        let maximized = self.initial_maximized;
+        self.initial_maximized = false;
+        if maximized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        if let Some(hwnd) = self.main_hwnd {
+            native::show_and_focus(hwnd, maximized);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.window_shown = true;
+        logger::info("main window shown");
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         logger::info("main window hidden to tray");
     }
@@ -158,60 +377,76 @@ impl ShellState {
                     self.show_window(ctx);
                 }
                 TrayAction::Connect => {
-                    logger::info("tray action: connect");
-                    app.connect();
+                    let kind = nodes::tunnel_kind(app.tunnel.as_ref());
+                    match gated_tray_power_action(TrayAction::Connect, kind, app.busy_connect) {
+                        Some(nodes::PowerAction::Connect) => {
+                            logger::info("tray action: connect");
+                            app.connect();
+                        }
+                        _ => logger::info("tray connect ignored (stale or busy state)"),
+                    }
                 }
                 TrayAction::Disconnect => {
-                    logger::info("tray action: disconnect");
-                    app.disconnect();
+                    let kind = nodes::tunnel_kind(app.tunnel.as_ref());
+                    match gated_tray_power_action(TrayAction::Disconnect, kind, app.busy_connect) {
+                        Some(nodes::PowerAction::Disconnect) => {
+                            logger::info("tray action: disconnect");
+                            app.disconnect();
+                        }
+                        _ => logger::info("tray disconnect ignored (stale or busy state)"),
+                    }
                 }
-                TrayAction::Quit => self.begin_quit(app, ctx),
+                TrayAction::Quit => self.begin_quit(ctx),
             }
         }
     }
 
-    fn begin_quit(&mut self, app: &mut NymLiteApp, ctx: &egui::Context) {
+    fn begin_quit(&mut self, ctx: &egui::Context) {
         if self.quitting || self.allow_close {
             return;
         }
         self.save_window(ctx);
-        let active =
-            TunnelPhase::from_tunnel(app.tunnel.as_ref()).is_some_and(TunnelPhase::is_active);
-        if active {
-            if !app.busy_connect {
-                app.disconnect();
-                self.quit_disconnect_sent = true;
-            }
-            self.quitting = true;
-            self.quit_deadline = Some(Instant::now() + QUIT_DISCONNECT_TIMEOUT);
-            logger::info("quit requested from tray; disconnecting tunnel");
-            ctx.request_repaint_after(QUIT_POLL);
-        } else {
-            self.finish_quit(ctx, "quit requested from tray");
-        }
+        self.quitting = true;
+        self.quit_disconnect_sent = false;
+        self.quit_deadline = None;
+        logger::info("quit requested");
+        ctx.request_repaint_after(QUIT_POLL);
     }
 
     fn poll_quit(&mut self, app: &mut NymLiteApp, ctx: &egui::Context) -> bool {
         if !self.quitting {
             return false;
         }
-        let active =
-            TunnelPhase::from_tunnel(app.tunnel.as_ref()).is_some_and(TunnelPhase::is_active);
-        if active && !self.quit_disconnect_sent && !app.busy_connect {
-            // A connect was in flight when Quit was chosen; disconnect as soon
-            // as that command settles instead of exiting and leaving it up.
-            self.quit_disconnect_sent = true;
-            app.disconnect();
-        }
         let expired = self
             .quit_deadline
             .is_some_and(|deadline| Instant::now() >= deadline);
-        if !active || expired {
-            self.finish_quit(ctx, "quit complete");
-            return true;
+        let decision = quit_decision(
+            app.tunnel.as_ref(),
+            daemon_is_gone(app.daemon.as_ref()),
+            app.busy_connect,
+            self.quit_disconnect_sent,
+            expired,
+        );
+        match decision {
+            QuitDecision::Wait => {
+                ctx.request_repaint_after(QUIT_POLL);
+                false
+            }
+            QuitDecision::SendDisconnect => {
+                logger::info("quit requested from tray; disconnecting tunnel");
+                self.quit_disconnect_sent = true;
+                self.quit_deadline = Some(Instant::now() + QUIT_DISCONNECT_TIMEOUT);
+                if !app.busy_connect {
+                    app.disconnect();
+                }
+                ctx.request_repaint_after(QUIT_POLL);
+                false
+            }
+            QuitDecision::Finish => {
+                self.finish_quit(ctx, "quit complete");
+                true
+            }
         }
-        ctx.request_repaint_after(QUIT_POLL);
-        false
     }
 
     fn finish_quit(&mut self, ctx: &egui::Context, reason: &str) {
@@ -269,8 +504,17 @@ impl ShellState {
 
     fn sync_tray(&mut self, app: &NymLiteApp, _ctx: &egui::Context) {
         let kind = nodes::tunnel_kind(app.tunnel.as_ref());
-        let model = tray::menu_model(kind, app.busy_connect, app.mode(), &app.status);
-        tray::set_menu_model(model);
+        let inputs = TrayMenuInputs {
+            kind,
+            busy: app.busy_connect,
+            mode: app.mode(),
+            status_label: app.status.label,
+        };
+        if self.tray_menu_cache.needs_rebuild(inputs) {
+            let model = tray::menu_model(inputs.kind, inputs.busy, inputs.mode, &app.status);
+            tray::set_menu_model(model.clone());
+            self.tray_menu_cache.store(model);
+        }
 
         let status_label_changed = self.last_status_label.as_deref() != Some(app.status.label);
         if status_label_changed {
@@ -297,52 +541,57 @@ impl ShellState {
     }
 
     fn update_notifications(&mut self, app: &NymLiteApp) {
-        let Some(next) = TunnelPhase::from_tunnel(app.tunnel.as_ref()) else {
+        let Some(observation) = observe_tunnel_phase(
+            &mut self.last_phase,
+            app.tunnel.as_ref(),
+            &app.status.detail,
+        ) else {
             return;
         };
-        match self.last_phase {
+        match observation.previous {
             None => {
-                self.last_phase = Some(next);
-                logger::info(&format!("tunnel state: {next:?}"));
+                logger::info(&format!("tunnel state: {:?}", observation.next));
             }
             Some(previous) => {
-                if previous != next {
-                    logger::info(&format!("tunnel state: {previous:?} -> {next:?}"));
-                    if let Some(balloon) =
-                        transition_balloon(Some(previous), next, &app.status.detail)
-                    {
-                        let delivered = self
-                            .tray
-                            .as_ref()
-                            .is_some_and(|tray_handle| tray_handle.notify(&balloon));
-                        if delivered {
-                            logger::info(&format!("notification: {}", balloon.title));
-                        } else {
-                            logger::warn(&format!("notification not shown: {}", balloon.title));
-                        }
+                logger::info(&format!(
+                    "tunnel state: {previous:?} -> {:?}",
+                    observation.next
+                ));
+                if let Some(balloon) = observation.balloon {
+                    let delivered = self
+                        .tray
+                        .as_ref()
+                        .is_some_and(|tray_handle| tray_handle.notify(&balloon));
+                    if delivered {
+                        logger::info(&format!("notification: {}", balloon.title));
+                    } else {
+                        logger::warn(&format!("notification not shown: {}", balloon.title));
                     }
-                    self.last_phase = Some(next);
                 }
             }
         }
     }
 }
 
-/// Reads the current window rect/size from egui's viewport info.
+/// Reads the current window rect/size from egui's viewport info and converts
+/// it from the window's logical points to physical pixels, matching the
+/// coordinate space used for monitor work areas and persisted geometry.
 fn current_window_state(ctx: &egui::Context) -> Option<WindowState> {
-    let viewport = ctx.input(|input| input.viewport().clone());
+    let (viewport, pixels_per_point) =
+        ctx.input(|input| (input.viewport().clone(), input.pixels_per_point));
     if viewport.minimized == Some(true) {
         return None;
     }
     let outer = viewport.outer_rect?;
     let inner = viewport.inner_rect?;
-    let candidate = WindowState {
-        x: outer.min.x.round() as i32,
-        y: outer.min.y.round() as i32,
-        width: inner.width().round() as i32,
-        height: inner.height().round() as i32,
-        maximized: viewport.maximized.unwrap_or(false),
-    };
+    let candidate = window_state::physical_window_state(
+        outer.min.x,
+        outer.min.y,
+        inner.width(),
+        inner.height(),
+        pixels_per_point,
+        viewport.maximized.unwrap_or(false),
+    )?;
     validate_window_state(candidate).then_some(candidate)
 }
 
@@ -372,13 +621,23 @@ pub fn run() -> eframe::Result {
         }
     };
 
-    let persisted = load_persisted();
+    let mut persisted = load_persisted();
     window_state::ensure_dpi_awareness();
-    let monitors = window_state::enumerate_monitors_logical();
+    let monitors = window_state::enumerate_monitors_physical();
     let restored = persisted
         .window
         .map(|state| clamp_window_state(state, &monitors));
-    let geometry = restored.unwrap_or_else(|| default_window_state(&monitors));
+    if let Some(geometry) = restored {
+        persisted.window = Some(geometry);
+    }
+
+    let default_geometry = default_window_state(&monitors);
+    let initial_scale = monitors
+        .iter()
+        .find(|monitor| monitor.primary)
+        .map(|monitor| monitor.scale())
+        .unwrap_or(1.0)
+        .max(0.01);
 
     {
         let mut slot = match SHELL_STATE.lock() {
@@ -388,18 +647,16 @@ pub fn run() -> eframe::Result {
         *slot = Some(ShellState::new(persisted));
     }
 
-    let mut viewport = egui::ViewportBuilder::default()
+    let viewport = egui::ViewportBuilder::default()
         .with_title(single_instance::APP_TITLE)
-        .with_inner_size([geometry.width as f32, geometry.height as f32])
+        .with_inner_size([
+            (default_geometry.width as f32 / initial_scale).max(1.0),
+            (default_geometry.height as f32 / initial_scale).max(1.0),
+        ])
         .with_min_inner_size([MIN_WIDTH as f32, MIN_HEIGHT as f32])
         .with_max_inner_size([MAX_WIDTH as f32, MAX_HEIGHT as f32])
         .with_visible(false)
         .with_icon(native::window_icon_data());
-    if restored.is_some() {
-        viewport = viewport
-            .with_position([geometry.x as f32, geometry.y as f32])
-            .with_maximized(geometry.maximized);
-    }
 
     let options = eframe::NativeOptions {
         viewport,
@@ -434,6 +691,12 @@ pub fn before_update(app: &mut NymLiteApp, ctx: &egui::Context, frame: &eframe::
         let result = match hwnd {
             Some(hwnd) => {
                 state.main_hwnd = Some(hwnd);
+                if !state.restore_geometry_applied {
+                    if let Some(geometry) = state.restore_geometry.take() {
+                        native::apply_window_geometry(hwnd, geometry);
+                    }
+                    state.restore_geometry_applied = true;
+                }
                 state.initialize(app, ctx, hwnd)
             }
             None => Err("Could not obtain the native window handle.".to_owned()),
@@ -447,24 +710,28 @@ pub fn before_update(app: &mut NymLiteApp, ctx: &egui::Context, frame: &eframe::
         }
     }
 
-    if let Some((message, attempt)) = state.startup.error() {
+    if state.startup.error().is_some() {
+        // Always show the window on the Failed path so Retry/Quit are visible.
+        state.ensure_initial_window_visible(ctx);
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         if close_requested || state.allow_close {
             state.allow_close = true;
             return true;
         }
-        match startup::show_startup_error(ctx, message, attempt) {
-            StartupErrorAction::Retry => {
-                if state.startup.retry() {
-                    logger::info("retrying shell startup");
-                    ctx.request_repaint();
+        if let Some((message, attempt)) = state.startup.error() {
+            match startup::show_startup_error(ctx, message, attempt) {
+                StartupErrorAction::Retry => {
+                    if state.startup.retry() {
+                        logger::info("retrying shell startup");
+                        ctx.request_repaint();
+                    }
                 }
+                StartupErrorAction::Quit => {
+                    state.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                StartupErrorAction::None => {}
             }
-            StartupErrorAction::Quit => {
-                state.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            StartupErrorAction::None => {}
         }
         return true;
     }
@@ -473,6 +740,7 @@ pub fn before_update(app: &mut NymLiteApp, ctx: &egui::Context, frame: &eframe::
         return true;
     }
 
+    state.ensure_initial_window_visible(ctx);
     state.process_tray_actions(app, ctx);
 
     if state.poll_quit(app, ctx) {
@@ -489,9 +757,6 @@ pub fn before_update(app: &mut NymLiteApp, ctx: &egui::Context, frame: &eframe::
         if let Some(policy) = policy {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if policy.hide {
-                if policy.show_hint {
-                    state.persisted.tray_hint_shown = true;
-                }
                 state.save_window(ctx);
                 state.hide_window(ctx);
                 if policy.show_hint {
@@ -500,12 +765,16 @@ pub fn before_update(app: &mut NymLiteApp, ctx: &egui::Context, frame: &eframe::
                         .tray
                         .as_ref()
                         .is_some_and(|tray_handle| tray_handle.notify(&hint));
+                    record_tray_hint_delivery(&mut state.persisted, delivered);
+                    if delivered {
+                        state.persist();
+                    }
                     logger::info(&format!(
                         "first close-to-tray hint {}",
                         if delivered {
                             "shown"
                         } else {
-                            "could not be shown"
+                            "could not be shown; will retry next close"
                         }
                     ));
                 }
@@ -580,6 +849,7 @@ pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::DaemonInfo;
     use crate::shell::window_state::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MonitorArea};
 
     #[test]
@@ -596,6 +866,7 @@ mod tests {
             y: 0,
             width: 1920,
             height: 1040,
+            dpi: 96,
             primary: true,
         }];
         let clamped = clamp_window_state(
@@ -622,7 +893,235 @@ mod tests {
     }
 
     #[test]
+    fn initial_window_show_lifecycle_covers_ready_and_failed() {
+        let mut machine = StartupMachine::new();
+        assert_eq!(
+            initial_window_action(machine.state(), false),
+            InitialWindowAction::Wait
+        );
+        machine.start_attempt();
+        assert_eq!(
+            initial_window_action(machine.state(), false),
+            InitialWindowAction::Wait
+        );
+        machine.succeed();
+        assert_eq!(
+            initial_window_action(machine.state(), false),
+            InitialWindowAction::Show
+        );
+        // Once shown it is not re-shown on subsequent frames.
+        assert_eq!(
+            initial_window_action(machine.state(), true),
+            InitialWindowAction::Wait
+        );
+
+        let mut failed = StartupMachine::new();
+        failed.start_attempt();
+        assert!(failed.fail("tray unavailable"));
+        assert_eq!(
+            initial_window_action(failed.state(), false),
+            InitialWindowAction::Show
+        );
+        assert_eq!(
+            initial_window_action(failed.state(), true),
+            InitialWindowAction::Wait
+        );
+    }
+
+    #[test]
+    fn tray_menu_cache_only_rebuilds_on_change() {
+        let mut cache = TrayMenuCache::new();
+        let base = TrayMenuInputs {
+            kind: nodes::TunnelKind::Connected,
+            busy: false,
+            mode: nodes::VpnMode::Wg,
+            status_label: "Connected",
+        };
+        assert!(cache.needs_rebuild(base));
+        assert!(cache.model.is_none());
+        // Repeated identical frames do not rebuild or re-lock the snapshot.
+        assert!(!cache.needs_rebuild(base));
+        assert!(!cache.needs_rebuild(base));
+
+        for changed in [
+            TrayMenuInputs { busy: true, ..base },
+            TrayMenuInputs {
+                kind: nodes::TunnelKind::Disconnected,
+                ..base
+            },
+            TrayMenuInputs {
+                mode: nodes::VpnMode::Mixnet,
+                ..base
+            },
+            TrayMenuInputs {
+                status_label: "Connecting",
+                ..base
+            },
+        ] {
+            assert!(cache.needs_rebuild(changed));
+            assert!(!cache.needs_rebuild(changed));
+        }
+    }
+
+    #[test]
+    fn stale_tray_power_actions_are_ignored() {
+        use crate::nodes::{PowerAction, TunnelKind};
+
+        // Stale Connect while already connected is ignored.
+        assert_eq!(
+            gated_tray_power_action(TrayAction::Connect, TunnelKind::Connected, false),
+            None
+        );
+        assert_eq!(
+            gated_tray_power_action(TrayAction::Disconnect, TunnelKind::Disconnected, false),
+            None
+        );
+        // Busy and disconnecting states reject both stale actions.
+        assert_eq!(
+            gated_tray_power_action(TrayAction::Connect, TunnelKind::Disconnected, true),
+            None
+        );
+        assert_eq!(
+            gated_tray_power_action(TrayAction::Disconnect, TunnelKind::Disconnecting, false),
+            None
+        );
+
+        // Current actions pass through.
+        assert_eq!(
+            gated_tray_power_action(TrayAction::Connect, TunnelKind::Disconnected, false),
+            Some(PowerAction::Connect)
+        );
+        assert_eq!(
+            gated_tray_power_action(TrayAction::Connect, TunnelKind::Offline, false),
+            Some(PowerAction::Connect)
+        );
+        assert_eq!(
+            gated_tray_power_action(TrayAction::Disconnect, TunnelKind::Connected, false),
+            Some(PowerAction::Disconnect)
+        );
+        assert_eq!(
+            gated_tray_power_action(TrayAction::Disconnect, TunnelKind::Connecting, false),
+            Some(PowerAction::Disconnect)
+        );
+    }
+
+    #[test]
+    fn quit_handshake_offline_and_inflight_connect_are_safe() {
+        let offline = TunnelState::Offline { reconnect: true };
+        let disconnected = TunnelState::Disconnected;
+
+        // Offline is treated as active: Disconnect is sent rather than exiting.
+        assert_eq!(
+            quit_decision(Some(&offline), false, false, false, false),
+            QuitDecision::SendDisconnect
+        );
+        // After sending, wait for Disconnected (bounded by the deadline).
+        assert_eq!(
+            quit_decision(Some(&offline), false, false, true, false),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(Some(&offline), false, false, true, true),
+            QuitDecision::Finish
+        );
+        assert_eq!(
+            quit_decision(Some(&disconnected), false, false, true, false),
+            QuitDecision::Finish
+        );
+
+        // Only daemon-gone + already-Disconnected can skip Disconnect.
+        assert_eq!(
+            quit_decision(Some(&disconnected), true, false, false, false),
+            QuitDecision::Finish
+        );
+        assert_eq!(
+            quit_decision(None, true, false, false, false),
+            QuitDecision::SendDisconnect
+        );
+
+        // An in-flight connect is waited for (even with tunnel None and an
+        // expired disconnect deadline) until it settles.
+        assert_eq!(
+            quit_decision(None, false, true, false, true),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(Some(&disconnected), false, true, false, true),
+            QuitDecision::Wait
+        );
+        // Once the command settles, decide/send disconnect.
+        assert_eq!(
+            quit_decision(Some(&offline), false, false, false, false),
+            QuitDecision::SendDisconnect
+        );
+
+        assert!(daemon_is_gone(None));
+        assert!(daemon_is_gone(Some(&DaemonState::Down(
+            "offline".to_owned()
+        ))));
+        assert!(daemon_is_gone(Some(&DaemonState::AuthDenied)));
+        assert!(!daemon_is_gone(Some(&DaemonState::Ok(DaemonInfo {
+            version: "2026.18.1".to_owned(),
+            network: "mainnet".to_owned(),
+            git_commit: "test".to_owned(),
+        }))));
+    }
+
+    #[test]
+    fn phase_tracking_resets_when_tunnel_state_is_absent() {
+        let mut last_phase = None;
+        let disconnected = TunnelState::Disconnected;
+        let offline = TunnelState::Offline { reconnect: true };
+        let first = observe_tunnel_phase(&mut last_phase, Some(&disconnected), "").unwrap();
+        assert_eq!(first.previous, None);
+        assert_eq!(last_phase, Some(TunnelPhase::Disconnected));
+
+        // Losing the tunnel state resets tracking, so the next state is a
+        // silent fresh observation instead of a bogus transition balloon.
+        assert_eq!(observe_tunnel_phase(&mut last_phase, None, ""), None);
+        assert_eq!(last_phase, None);
+        let after_reset = observe_tunnel_phase(&mut last_phase, Some(&offline), "").unwrap();
+        assert_eq!(after_reset.previous, None);
+        assert_eq!(after_reset.balloon, None);
+        assert_eq!(last_phase, Some(TunnelPhase::Offline));
+
+        // Normal transitions still produce balloons.
+        let back = observe_tunnel_phase(&mut last_phase, Some(&disconnected), "").unwrap();
+        assert_eq!(back.previous, Some(TunnelPhase::Offline));
+        assert_eq!(
+            back.balloon.map(|balloon| balloon.title),
+            Some("NymLite disconnected".to_owned())
+        );
+    }
+
+    #[test]
+    fn tray_hint_delivery_only_persists_on_success() {
+        let mut persisted = PersistedState::default();
+        assert!(!record_tray_hint_delivery(&mut persisted, false));
+        assert!(!persisted.tray_hint_shown);
+        // Failed delivery leaves the hint eligible for the next close.
+        assert!(
+            close_window_decision(false, true, persisted.tray_hint_shown)
+                .unwrap()
+                .show_hint
+        );
+
+        assert!(record_tray_hint_delivery(&mut persisted, true));
+        assert!(persisted.tray_hint_shown);
+        assert!(
+            !close_window_decision(false, true, persisted.tray_hint_shown)
+                .unwrap()
+                .show_hint
+        );
+    }
+
+    #[test]
     fn launch_setting_state_is_visible_to_settings_screen() {
-        let _ = launch_on_startup();
+        let previous = LAUNCH_ON_STARTUP.swap(true, Ordering::SeqCst);
+        assert!(launch_on_startup());
+        LAUNCH_ON_STARTUP.store(false, Ordering::SeqCst);
+        assert!(!launch_on_startup());
+        LAUNCH_ON_STARTUP.store(previous, Ordering::SeqCst);
+        assert_eq!(launch_on_startup(), previous);
     }
 }

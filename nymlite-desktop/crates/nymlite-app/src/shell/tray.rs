@@ -131,7 +131,8 @@ pub fn action_for_menu_id(id: u32) -> Option<TrayAction> {
     }
 }
 
-/// State-aware tray menu labels. Rebuilt every frame into a global snapshot;
+/// State-aware tray menu labels. The shell keeps the last snapshot gated on
+/// changes so it is only rebuilt and locked when tunnel/status/mode changes;
 /// right-click builds a fresh native popup from that snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuModel {
@@ -198,22 +199,40 @@ pub fn menu_model(
     }
 }
 
-/// State-aware tooltip, capped to the 127 UTF-16 unit `szTip` field.
+/// State-aware tooltip, capped to the 127 UTF-16 unit `szTip` field. Also
+/// leaves room for the NUL terminator via [`truncate_utf16_with_suffix`].
 pub fn tray_tooltip(status: &StatusInfo) -> String {
-    truncate_chars(
-        &format!("{} - {}: {}", APP_TITLE, status.label, status.detail),
-        118,
-    )
+    let full = format!("{} - {}: {}", APP_TITLE, status.label, status.detail);
+    truncate_utf16_with_suffix(&full, 118, "~")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_owned()
-    } else {
-        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('~');
-        out
+/// Returns `text` if it fits in `max_units` UTF-16 code units, otherwise the
+/// longest prefix that fits without splitting a surrogate pair.
+pub fn truncate_utf16(text: &str, max_units: usize) -> &str {
+    let mut used = 0usize;
+    for (index, ch) in text.char_indices() {
+        let units = ch.len_utf16();
+        if used + units > max_units {
+            return &text[..index];
+        }
+        used += units;
     }
+    text
+}
+
+/// Truncates by UTF-16 code units and appends `suffix` when shortened, never
+/// splitting a surrogate pair. Used by tooltips, balloon bodies/titles and
+/// fixed-size `NOTIFYICONDATAW` arrays so all truncation counts the same way.
+pub fn truncate_utf16_with_suffix(text: &str, max_units: usize, suffix: &str) -> String {
+    if text.encode_utf16().count() <= max_units {
+        return text.to_owned();
+    }
+    let suffix_units = suffix.encode_utf16().count();
+    if suffix_units >= max_units {
+        return truncate_utf16(suffix, max_units).to_owned();
+    }
+    let prefix = truncate_utf16(text, max_units - suffix_units);
+    format!("{prefix}{suffix}")
 }
 
 // ---------------------------------------------------------------------------
@@ -370,6 +389,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         (0, 0)
     };
     unsafe {
+        // TrackPopupMenuEx runs a modal message loop on the UI thread while
+        // the tray menu is open, so egui frames/animations pause until it is
+        // dismissed (standard Win32 tray-menu behavior). Giving our hidden
+        // owner foreground rights first and posting WM_NULL afterwards is the
+        // standard handoff so clicking elsewhere dismisses the menu reliably.
         SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
             menu,
@@ -379,7 +403,6 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             hwnd,
             std::ptr::null(),
         );
-        // Standard tray-menu handoff so a click elsewhere dismisses it.
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
         if cmd > 0
@@ -493,10 +516,19 @@ impl Drop for TrayIcons {
 }
 
 fn fill_wide(buffer: &mut [u16], text: &str) {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let copy_len = units.len().min(buffer.len().saturating_sub(1));
-    buffer[..copy_len].copy_from_slice(&units[..copy_len]);
-    for slot in &mut buffer[copy_len..] {
+    // Truncate in UTF-16 units through the shared helper so a surrogate pair
+    // is never split across the field boundary, then NUL-terminate the rest.
+    let max_units = buffer.len().saturating_sub(1);
+    let units = truncate_utf16(text, max_units).encode_utf16();
+    let mut written = 0usize;
+    for unit in units {
+        if written >= max_units {
+            break;
+        }
+        buffer[written] = unit;
+        written += 1;
+    }
+    for slot in &mut buffer[written..] {
         *slot = 0;
     }
 }
@@ -798,8 +830,51 @@ mod tests {
             &"some very long detail ".repeat(30),
         ));
         assert!(long.chars().count() <= 118);
+        assert!(long.encode_utf16().count() <= 118);
         assert!(long.starts_with("NymLite - Connection failed:"));
         assert_eq!(status_info(None, None, None).label, "Starting…");
+    }
+
+    #[test]
+    fn utf16_truncation_never_splits_surrogate_pairs() {
+        // Each emoji is two UTF-16 code units; with a 3-unit cap only the
+        // first emoji fits and nothing is cut mid-pair.
+        let fitted = truncate_utf16("😀😀x", 3);
+        assert_eq!(fitted, "😀");
+        assert_eq!(truncate_utf16("abc", 3), "abc");
+
+        let with_suffix = truncate_utf16_with_suffix("a😀b", 3, "~");
+        assert!(with_suffix.encode_utf16().count() <= 3);
+        assert!(String::from_utf16(&with_suffix.encode_utf16().collect::<Vec<_>>()).is_ok());
+        assert!(with_suffix.starts_with('a'));
+        assert!(with_suffix.ends_with('~'));
+
+        let long_emoji = tray_tooltip(&status("Connected", &"😀".repeat(80)));
+        assert!(long_emoji.encode_utf16().count() <= 118);
+        assert!(long_emoji.ends_with('~'));
+        assert!(
+            String::from_utf16(&long_emoji.encode_utf16().collect::<Vec<_>>()).is_ok(),
+            "tooltip must remain valid UTF-16"
+        );
+    }
+
+    #[test]
+    fn fill_wide_terminates_and_preserves_surrogate_pairs() {
+        // Buffer of 4 units => 3 usable UTF-16 units plus NUL.
+        let mut buffer = [0xFFFFu16; 4];
+        fill_wide(&mut buffer, "😀😀");
+        assert_eq!(&buffer[..3], &[0xD83D, 0xDE00, 0]);
+        assert!(String::from_utf16(&buffer[..2]).is_ok());
+
+        // Only one usable unit: a surrogate pair doesn't fit and is skipped
+        // entirely rather than leaving a lone high surrogate.
+        let mut narrow = [0xFFFFu16; 2];
+        fill_wide(&mut narrow, "😀");
+        assert_eq!(narrow, [0, 0]);
+
+        let mut exact = [0xFFFFu16; 4];
+        fill_wide(&mut exact, "abc");
+        assert_eq!(exact, [b'a' as u16, b'b' as u16, b'c' as u16, 0]);
     }
 
     #[test]

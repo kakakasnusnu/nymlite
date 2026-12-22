@@ -3,8 +3,10 @@
 //!
 //! Phase 5 also embeds the multi-size Windows application icon (the legacy
 //! `icon.ico`) into the executable via a small `windres` resource pass. A
-//! missing resource compiler is only a warning so unit tests still build on
-//! machines without MinGW binutils; this machine has Strawberry Perl's copy.
+//! missing resource compiler is only a warning for dev/test profiles so unit
+//! tests still build on machines without MinGW binutils; release builds fail
+//! hard if the icon resource cannot be produced (this machine has Strawberry
+//! Perl's copy).
 
 use std::env;
 use std::fs;
@@ -46,18 +48,29 @@ fn main() {
 
 /// Compiles `src/assets/shell/icon.ico` into a COFF resource and links it into
 /// the binary, so Explorer, the taskbar and Alt-Tab all see the multi-size
-/// NymLite icon. Falls back to a warning if `windres` is not installed.
+/// NymLite icon. Falls back to a warning for dev/test if `windres` is not
+/// installed, but fails the release build when the resource is missing.
 fn embed_icon(manifest_dir: &Path) {
     let icon = manifest_dir.join("src/assets/shell/icon.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=WINDRES");
+    println!("cargo:rerun-if-env-changed=PROFILE");
+
+    let release = env::var("PROFILE").as_deref() == Ok("release");
+    let icon_missing = |message: String| -> ! {
+        if release {
+            panic!("{message}");
+        }
+        println!("cargo:warning={message}");
+        std::process::exit(0);
+    };
 
     if !icon.is_file() {
-        println!(
-            "cargo:warning=app icon `{}` is missing; executable icon not embedded",
+        icon_missing(format!(
+            "app icon `{}` is missing; executable icon not embedded",
             icon.display()
-        );
-        return;
+        ));
     }
 
     let target = match env::var("CARGO_CFG_TARGET_ARCH")
@@ -67,10 +80,9 @@ fn embed_icon(manifest_dir: &Path) {
         "x86_64" => "pe-x86-64",
         "x86" => "pe-i386",
         other => {
-            println!(
-                "cargo:warning=no windres target mapping for `{other}`; executable icon not embedded"
-            );
-            return;
+            icon_missing(format!(
+                "no windres target mapping for `{other}`; executable icon not embedded"
+            ));
         }
     };
 
@@ -87,8 +99,7 @@ fn embed_icon(manifest_dir: &Path) {
     let res_path = out_dir.join("nymlite-icon.res");
     let icon_for_rc = icon.to_string_lossy().replace('\\', "/");
     if let Err(err) = fs::write(&rc_path, format!("1 ICON \"{icon_for_rc}\"\n")) {
-        println!("cargo:warning=failed to write icon resource script: {err}");
-        return;
+        icon_missing(format!("failed to write icon resource script: {err}"));
     }
 
     match Command::new(&windres)
@@ -105,17 +116,17 @@ fn embed_icon(manifest_dir: &Path) {
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            println!(
-                "cargo:warning=failed to compile app icon with {}: {}",
+            icon_missing(format!(
+                "failed to compile app icon with {}: {}",
                 windres.display(),
                 stderr.trim()
-            );
+            ));
         }
         Err(err) => {
-            println!(
-                "cargo:warning=windres ({}) unavailable for app icon: {err}",
+            icon_missing(format!(
+                "windres ({}) unavailable for app icon: {err}",
                 windres.display()
-            );
+            ));
         }
     }
 }

@@ -109,6 +109,15 @@ fn validate_host(host: &str) -> Result<(), UrlError> {
     if host.parse::<Ipv4Addr>().is_ok() {
         return Ok(());
     }
+    if host
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        // Numeric dotted hosts like `127.1` or `1.2.3.999` are shorthand /
+        // out-of-range IPv4 forms that browsers may reinterpret; only a
+        // strict dotted-quad accepted by Ipv4Addr above is allowed.
+        return Err(UrlError::InvalidHost);
+    }
     if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return Err(UrlError::InvalidHost);
     }
@@ -239,9 +248,25 @@ mod tests {
             ("https://example.com:abc/", UrlError::InvalidPort),
             ("https://example.com:/", UrlError::InvalidPort),
             ("https://[not-ipv6]/", UrlError::InvalidHost),
+            ("https://127.1/", UrlError::InvalidHost),
+            ("https://1.2.3.999/", UrlError::InvalidHost),
+            ("https://127.0.0.256/", UrlError::InvalidHost),
+            ("https://0177.0.0.1/", UrlError::InvalidHost),
+            ("https://2130706433/", UrlError::InvalidHost),
         ] {
             assert_eq!(validate_https_url(url), Err(expected), "{url}");
         }
+
+        // A valid strict dotted-quad IPv4 host (including a port) still works.
+        assert_eq!(
+            validate_https_url("https://127.0.0.1:443/path"),
+            Ok("https://127.0.0.1:443/path")
+        );
+        // Numeric labels in an ordinary hostname remain valid.
+        assert_eq!(
+            validate_https_url("https://example.123/"),
+            Ok("https://example.123/")
+        );
 
         let too_long = format!("https://example.com/{}", "a".repeat(2048));
         assert_eq!(validate_https_url(&too_long), Err(UrlError::TooLong));

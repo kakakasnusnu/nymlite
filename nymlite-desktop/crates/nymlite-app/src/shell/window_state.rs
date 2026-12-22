@@ -1,7 +1,10 @@
 //! Window geometry persistence and monitor clamping.
 //!
 //! Pure validation/clamping helpers live in this module so they can be unit
-//! tested without a display. The file format is deliberately tiny and
+//! tested without a display. Geometry is stored in physical pixels in the
+//! Windows virtual-desktop coordinate space (the same space as per-monitor
+//! DPI-aware `GetMonitorInfo` work areas), so mixed-DPI monitor layouts share
+//! one coordinate space. The file format is deliberately tiny and
 //! dependency-free (`key=value` lines under `%APPDATA%/NymLite`):
 //!
 //! ```text
@@ -17,7 +20,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-/// Legacy NymLite defaults (`nym-vpn-app/src-tauri/src/window.rs`).
+/// Legacy NymLite defaults (`nym-vpn-app/src-tauri/src/window.rs`), in
+/// logical points at 96 DPI.
 pub const DEFAULT_WIDTH: i32 = 1120;
 pub const DEFAULT_HEIGHT: i32 = 740;
 pub const MIN_WIDTH: i32 = 940;
@@ -25,15 +29,19 @@ pub const MIN_HEIGHT: i32 = 620;
 pub const MAX_WIDTH: i32 = 1680;
 pub const MAX_HEIGHT: i32 = 1150;
 
-/// Anything farther out than a million logical pixels is corrupt data.
-const MAX_ABS_COORD: i32 = 1_000_000;
+/// Anything farther out than a million pixels is corrupt data.
+const MAX_ABS_COORD: u32 = 1_000_000;
 const MAX_DIMENSION: i32 = 50_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowState {
+    /// Outer top-left in physical virtual-desktop pixels.
     pub x: i32,
+    /// Outer top-left in physical virtual-desktop pixels.
     pub y: i32,
+    /// Inner/client width in physical pixels.
     pub width: i32,
+    /// Inner/client height in physical pixels.
     pub height: i32,
     pub maximized: bool,
 }
@@ -50,14 +58,16 @@ impl WindowState {
     }
 }
 
-/// One monitor's usable work area in the same (logical) coordinate space as
-/// the persisted window rect. `x`/`y` are the top-left corner.
+/// One monitor's usable work area in physical virtual-desktop pixels, plus
+/// its effective DPI. `x`/`y` are the top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorArea {
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    /// Effective DPI (`96` = 100%, `144` = 150%, ...).
+    pub dpi: u32,
     pub primary: bool,
 }
 
@@ -68,6 +78,15 @@ impl MonitorArea {
 
     fn bottom(self) -> i32 {
         self.y.saturating_add(self.height)
+    }
+
+    /// Logical-point scale factor for this monitor's effective DPI.
+    pub fn scale(self) -> f32 {
+        if self.dpi == 0 {
+            1.0
+        } else {
+            self.dpi as f32 / 96.0
+        }
     }
 
     fn intersection_area(self, state: WindowState) -> i64 {
@@ -83,65 +102,87 @@ impl MonitorArea {
     }
 }
 
+/// Physical size bounds for a monitor at `scale` (logical legacy min/max
+/// converted to physical pixels).
+fn size_bounds(scale: f32) -> (i32, i32, i32, i32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let min_w = ((MIN_WIDTH as f32) * scale).round() as i32;
+    let min_h = ((MIN_HEIGHT as f32) * scale).round() as i32;
+    let max_w = ((MAX_WIDTH as f32) * scale).round() as i32;
+    let max_h = ((MAX_HEIGHT as f32) * scale).round() as i32;
+    (min_w, min_h, max_w.max(min_w), max_h.max(min_h))
+}
+
+fn clamp_size(width: i32, height: i32, scale: f32) -> (i32, i32) {
+    let (min_w, min_h, max_w, max_h) = size_bounds(scale);
+    (width.clamp(min_w, max_w), height.clamp(min_h, max_h))
+}
+
 /// Basic integrity check for values read from disk. Plausible-but-offscreen
 /// rects are accepted and moved on-screen by [`clamp_window_state`]; negative
-/// dimensions and absurd coordinates are rejected as corrupt.
+/// dimensions and absurd coordinates are rejected as corrupt. Uses
+/// `unsigned_abs` so even `i32::MIN` from a corrupt file is safe.
 pub fn validate_window_state(state: WindowState) -> bool {
     state.width > 0
         && state.height > 0
         && state.width <= MAX_DIMENSION
         && state.height <= MAX_DIMENSION
-        && state.x.abs() <= MAX_ABS_COORD
-        && state.y.abs() <= MAX_ABS_COORD
+        && state.x.unsigned_abs() <= MAX_ABS_COORD
+        && state.y.unsigned_abs() <= MAX_ABS_COORD
 }
 
-/// Clamps a rect to the minimum/maximum legacy sizes and onto a visible
-/// monitor work area. If `monitors` is empty the size is still clamped and
-/// the position left untouched (there is nothing to clamp against).
+/// Clamps a rect to the minimum/maximum legacy sizes (scaled by the target
+/// monitor's DPI) and onto a visible monitor work area. All geometry is in
+/// physical pixels. If `monitors` is empty the size is still clamped at 96 DPI
+/// and the position left untouched (there is nothing to clamp against).
 pub fn clamp_window_state(state: WindowState, monitors: &[MonitorArea]) -> WindowState {
-    let mut width = state.width.clamp(MIN_WIDTH, MAX_WIDTH);
-    let mut height = state.height.clamp(MIN_HEIGHT, MAX_HEIGHT);
-    let mut maximized = state.maximized;
-
     if monitors.is_empty() {
-        return WindowState {
-            x: state.x.clamp(-MAX_ABS_COORD, MAX_ABS_COORD),
-            y: state.y.clamp(-MAX_ABS_COORD, MAX_ABS_COORD),
+        let (width, height) = clamp_size(state.width, state.height, 1.0);
+        let candidate = WindowState {
+            x: state.x.clamp(-(MAX_ABS_COORD as i32), MAX_ABS_COORD as i32),
+            y: state.y.clamp(-(MAX_ABS_COORD as i32), MAX_ABS_COORD as i32),
             width,
             height,
+            maximized: state.maximized,
+        };
+        let maximized = candidate.maximized && validate_window_state(candidate);
+        return WindowState {
             maximized,
+            ..candidate
         };
     }
 
-    let best = monitors.iter().copied().max_by_key(|monitor| {
-        monitor.intersection_area(WindowState {
-            width,
-            height,
-            ..state
-        })
-    });
+    let raw = WindowState {
+        width: state.width.max(1),
+        height: state.height.max(1),
+        maximized: state.maximized,
+        ..state
+    };
+    let best = monitors
+        .iter()
+        .copied()
+        .max_by_key(|monitor| monitor.intersection_area(raw));
     let primary = monitors
         .iter()
         .copied()
         .find(|monitor| monitor.primary)
         .unwrap_or(monitors[0]);
-    let had_overlap = best.is_some_and(|monitor| {
-        monitor.intersection_area(WindowState {
-            width,
-            height,
-            ..state
-        }) > 0
-    });
+    let had_overlap = best.is_some_and(|monitor| monitor.intersection_area(raw) > 0);
     let monitor = if had_overlap { best.unwrap() } else { primary };
+    let scale = monitor.scale();
+    let (min_w, min_h, max_w, max_h) = size_bounds(scale);
 
+    let (mut width, mut height) = clamp_size(state.width, state.height, scale);
     // Keep the legacy minimum size even on small remote/virtual displays,
     // but never grow past the monitor when the user asked for a larger size.
-    width = width.min(monitor.width.max(MIN_WIDTH));
-    height = height.min(monitor.height.max(MIN_HEIGHT));
-    width = width.max(MIN_WIDTH);
-    height = height.max(MIN_HEIGHT);
-    width = width.min(MAX_WIDTH);
-    height = height.min(MAX_HEIGHT);
+    width = width.min(monitor.width.max(min_w));
+    height = height.min(monitor.height.max(min_h));
+    width = width.max(min_w).min(max_w);
+    height = height.max(min_h).min(max_h);
 
     let (x, y) = if !had_overlap {
         let x = monitor.x + (monitor.width - width).max(0) / 2;
@@ -156,27 +197,30 @@ pub fn clamp_window_state(state: WindowState, monitors: &[MonitorArea]) -> Windo
         )
     };
 
-    // Preserve `maximized` only when the restored state is sane.
-    if !validate_window_state(WindowState {
+    let mut maximized = state.maximized;
+    let candidate = WindowState {
         x,
         y,
         width,
         height,
         maximized,
-    }) {
+    };
+    // Preserve `maximized` only when the restored state is sane.
+    if maximized && !validate_window_state(candidate) {
         maximized = false;
     }
 
     WindowState {
-        x,
-        y,
-        width,
-        height,
+        x: candidate.x,
+        y: candidate.y,
+        width: candidate.width,
+        height: candidate.height,
         maximized,
     }
 }
 
-/// Centers the default window on the primary monitor.
+/// Centers the default logical size on the primary monitor, converted to
+/// physical pixels at that monitor's DPI.
 pub fn default_window_state(monitors: &[MonitorArea]) -> WindowState {
     let mut state = WindowState::default_centered();
     if let Some(monitor) = monitors
@@ -185,10 +229,45 @@ pub fn default_window_state(monitors: &[MonitorArea]) -> WindowState {
         .find(|m| m.primary)
         .or_else(|| monitors.first().copied())
     {
+        let scale = monitor.scale();
+        let (min_w, min_h, max_w, max_h) = size_bounds(scale);
+        state.width = (((DEFAULT_WIDTH as f32) * scale).round() as i32).clamp(min_w, max_w);
+        state.height = (((DEFAULT_HEIGHT as f32) * scale).round() as i32).clamp(min_h, max_h);
         state.x = monitor.x + (monitor.width - state.width).max(0) / 2;
         state.y = monitor.y + (monitor.height - state.height).max(0) / 2;
     }
     state
+}
+
+/// Converts egui/winit logical-point viewport rects (relative to the window's
+/// own current monitor scale) into physical pixels.
+pub fn physical_window_state(
+    outer_min_x: f32,
+    outer_min_y: f32,
+    inner_width: f32,
+    inner_height: f32,
+    pixels_per_point: f32,
+    maximized: bool,
+) -> Option<WindowState> {
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+        return None;
+    }
+    let values = [
+        outer_min_x * pixels_per_point,
+        outer_min_y * pixels_per_point,
+        inner_width * pixels_per_point,
+        inner_height * pixels_per_point,
+    ];
+    if values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    Some(WindowState {
+        x: values[0].round() as i32,
+        y: values[1].round() as i32,
+        width: values[2].round() as i32,
+        height: values[3].round() as i32,
+        maximized,
+    })
 }
 
 /// Everything persisted under `%APPDATA%/NymLite/shell-state.ini`.
@@ -333,10 +412,17 @@ pub fn ensure_dpi_awareness() {
     }
 }
 
-/// Enumerates monitor work areas in logical points using each monitor's DPI
-/// scale. Monitor work areas exclude the taskbar, matching Windows' own
-/// placement constraints. Falls back to an empty list if enumeration fails.
-pub fn enumerate_monitors_logical() -> Vec<MonitorArea> {
+fn system_dpi() -> u32 {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0 { 96 } else { dpi }
+}
+
+/// Enumerates monitor work areas in physical virtual-desktop pixels. Every
+/// monitor is reported in the same coordinate space (no per-monitor division),
+/// matching per-monitor DPI-aware `GetMonitorInfo` rectangles. Falls back to
+/// an empty list if enumeration fails.
+pub fn enumerate_monitors_physical() -> Vec<MonitorArea> {
     use windows_sys::Win32::Foundation::{LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
@@ -356,22 +442,21 @@ pub fn enumerate_monitors_logical() -> Vec<MonitorArea> {
         if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
             let mut dpi_x = 0u32;
             let mut dpi_y = 0u32;
-            let scale =
+            let dpi =
                 if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
                     == 0
                     && dpi_x > 0
                 {
-                    dpi_x as f32 / 96.0
+                    dpi_x
                 } else {
-                    system_dpi_scale()
+                    system_dpi()
                 };
             monitors.push(MonitorArea {
-                x: (info.rcWork.left as f32 / scale).round() as i32,
-                y: (info.rcWork.top as f32 / scale).round() as i32,
-                width: ((info.rcWork.right.saturating_sub(info.rcWork.left)) as f32 / scale).round()
-                    as i32,
-                height: ((info.rcWork.bottom.saturating_sub(info.rcWork.top)) as f32 / scale)
-                    .round() as i32,
+                x: info.rcWork.left,
+                y: info.rcWork.top,
+                width: info.rcWork.right.saturating_sub(info.rcWork.left),
+                height: info.rcWork.bottom.saturating_sub(info.rcWork.top),
+                dpi,
                 primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
             });
         }
@@ -393,12 +478,6 @@ pub fn enumerate_monitors_logical() -> Vec<MonitorArea> {
     monitors
 }
 
-pub fn system_dpi_scale() -> f32 {
-    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-    let dpi = unsafe { GetDpiForSystem() };
-    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +488,25 @@ mod tests {
             y,
             width,
             height,
+            dpi: 96,
+            primary,
+        }
+    }
+
+    fn monitor_dpi(
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        dpi: u32,
+        primary: bool,
+    ) -> MonitorArea {
+        MonitorArea {
+            x,
+            y,
+            width,
+            height,
+            dpi,
             primary,
         }
     }
@@ -459,6 +557,24 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_i32_min_geometry_is_rejected_without_panicking() {
+        let parsed =
+            parse_persisted("version=1\nx=-2147483648\ny=-2147483648\nwidth=1120\nheight=740\n");
+        assert_eq!(parsed.window, None);
+        assert!(!validate_window_state(state(i32::MIN, 0, 1120, 740)));
+        assert!(!validate_window_state(state(0, i32::MIN, 1120, 740)));
+        assert!(!validate_window_state(state(i32::MIN, i32::MIN, 1120, 740)));
+
+        // Clamping also stays safe on minimum-value coordinates.
+        let clamped = clamp_window_state(
+            state(i32::MIN, i32::MIN, 1120, 740),
+            &[monitor(0, 0, 1920, 1040, true)],
+        );
+        assert!(validate_window_state(clamped));
+        assert!(clamped.x >= 0 && clamped.y >= 0);
+    }
+
+    #[test]
     fn validates_and_clamps_size_bounds_and_position() {
         // Size below minimum grows; size above max shrinks.
         let monitors = [monitor(0, 0, 2560, 1400, true)];
@@ -485,6 +601,76 @@ mod tests {
         assert!(!validate_window_state(state(0, 0, 0, 740)));
         assert!(!validate_window_state(state(0, 0, 1120, -1)));
         assert!(!validate_window_state(state(2_000_000, 0, 1120, 740)));
+    }
+
+    #[test]
+    fn mixed_dpi_monitors_share_physical_coordinate_space() {
+        // 100% primary at 0..1920 and 200% secondary starting at physical
+        // x=1920. Dividing each monitor by its own scale would overlap them;
+        // physical coordinates keep them side by side.
+        let monitors = [
+            monitor_dpi(0, 0, 1920, 1040, 96, true),
+            monitor_dpi(1920, 0, 3840, 2160, 192, false),
+        ];
+        // A 1120x740 logical window at 200% is 2240x1480 physical pixels.
+        let restored = state(5500, 100, 2240, 1480);
+        let clamped = clamp_window_state(restored, &monitors);
+        assert_eq!(clamped.width, 2240);
+        assert_eq!(clamped.height, 1480);
+        // Clamped into the secondary monitor's physical work area.
+        assert_eq!(clamped.x, 1920 + 3840 - 2240);
+        assert!(clamped.x >= 1920);
+        assert!(clamped.x + clamped.width <= 1920 + 3840);
+        assert!(clamped.y >= 0);
+        assert!(clamped.y + clamped.height <= 2160);
+
+        // The primary monitor still uses 96-DPI physical bounds.
+        let small = clamp_window_state(state(100, 100, 300, 200), &monitors);
+        assert_eq!((small.width, small.height), (MIN_WIDTH, MIN_HEIGHT));
+        let high_dpi = clamp_window_state(state(3000, 100, 300, 200), &monitors);
+        assert_eq!(
+            (high_dpi.width, high_dpi.height),
+            (MIN_WIDTH * 2, MIN_HEIGHT * 2)
+        );
+
+        let default = default_window_state(&monitors);
+        assert_eq!(
+            (default.width, default.height),
+            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        );
+        assert_eq!(default.x, (1920 - DEFAULT_WIDTH) / 2);
+        assert_eq!(default.y, (1040 - DEFAULT_HEIGHT) / 2);
+
+        let only_high_dpi = [monitor_dpi(0, 0, 3840, 2160, 192, true)];
+        let default = default_window_state(&only_high_dpi);
+        assert_eq!(
+            (default.width, default.height),
+            (DEFAULT_WIDTH * 2, DEFAULT_HEIGHT * 2)
+        );
+        assert_eq!(default.x, (3840 - DEFAULT_WIDTH * 2) / 2);
+    }
+
+    #[test]
+    fn logical_window_rect_converts_to_physical_with_window_scale() {
+        let physical = physical_window_state(120.0, 80.0, 1120.0, 740.0, 1.5, true).unwrap();
+        assert_eq!(
+            physical,
+            WindowState {
+                x: 180,
+                y: 120,
+                width: 1680,
+                height: 1110,
+                maximized: true,
+            }
+        );
+        assert_eq!(
+            physical_window_state(0.0, 0.0, 1120.0, 740.0, 0.0, false),
+            None
+        );
+        assert_eq!(
+            physical_window_state(f32::NAN, 0.0, 1120.0, 740.0, 1.0, false),
+            None
+        );
     }
 
     #[test]
