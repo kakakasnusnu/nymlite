@@ -57,7 +57,10 @@ fn embed_icon(manifest_dir: &Path) {
     println!("cargo:rerun-if-env-changed=WINDRES");
     println!("cargo:rerun-if-env-changed=PROFILE");
 
-    let release = env::var("PROFILE").as_deref() == Ok("release");
+    // Only the dev/test profile (`PROFILE == "debug"`) is warning-only.
+    // Release and custom profiles (including custom profiles inheriting
+    // release, whose names are not known here) must fail on a missing icon.
+    let release = env::var("PROFILE").as_deref() != Ok("debug");
     let icon_missing = |message: String| -> ! {
         if release {
             panic!("{message}");

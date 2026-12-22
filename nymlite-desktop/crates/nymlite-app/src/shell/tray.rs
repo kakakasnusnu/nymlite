@@ -244,11 +244,23 @@ static WAKE_CONTEXT: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_RECREATED: AtomicBool = AtomicBool::new(false);
 
+/// Locks the menu snapshot, recovering from a poisoned mutex by replacing the
+/// stored state and clearing the poison flag (mirroring the action queue's
+/// poison recovery).
+fn lock_menu_snapshot() -> std::sync::MutexGuard<'static, Option<TrayMenuModel>> {
+    match MENU_SNAPSHOT.lock() {
+        Ok(slot) => slot,
+        Err(poisoned) => {
+            let slot = poisoned.into_inner();
+            MENU_SNAPSHOT.clear_poison();
+            slot
+        }
+    }
+}
+
 /// Stores the current menu model for the next right-click popup.
 pub fn set_menu_model(model: TrayMenuModel) {
-    if let Ok(mut slot) = MENU_SNAPSHOT.lock() {
-        *slot = Some(model);
-    }
+    *lock_menu_snapshot() = Some(model);
 }
 
 /// Drains queued events; called on the UI thread each frame.
@@ -294,10 +306,7 @@ pub fn take_taskbar_recreated() -> bool {
 }
 
 fn menu_model_snapshot() -> TrayMenuModel {
-    match MENU_SNAPSHOT.lock() {
-        Ok(slot) => slot.clone().unwrap_or_default(),
-        Err(poisoned) => poisoned.into_inner().clone().unwrap_or_default(),
-    }
+    lock_menu_snapshot().clone().unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +884,27 @@ mod tests {
         let mut exact = [0xFFFFu16; 4];
         fill_wide(&mut exact, "abc");
         assert_eq!(exact, [b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+    }
+
+    #[test]
+    fn poisoned_menu_snapshot_recovers_and_rebuilds_once() {
+        // Poison the global snapshot lock via a caught panic, then verify the
+        // next model store replaces the poisoned state and clears poison.
+        let poisoned = std::panic::catch_unwind(|| {
+            let _guard = MENU_SNAPSHOT.lock().unwrap();
+            panic!("simulated tray snapshot panic");
+        });
+        assert!(poisoned.is_err());
+        assert!(MENU_SNAPSHOT.is_poisoned());
+        let model = menu_model(
+            TunnelKind::Connected,
+            false,
+            VpnMode::Mixnet,
+            &status("Connected", "Tunnel active"),
+        );
+        set_menu_model(model.clone());
+        assert!(!MENU_SNAPSHOT.is_poisoned());
+        assert_eq!(menu_model_snapshot(), model);
     }
 
     #[test]

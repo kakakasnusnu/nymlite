@@ -51,6 +51,22 @@ impl FileLogger {
             eprintln!("[nymlite] file log write failed: {err}");
         }
     }
+
+    /// Non-blocking variant for the panic hook: if another thread (or this
+    /// thread during a panic inside logging) already holds `APPEND_LOCK`, the
+    /// line is dropped rather than deadlocking the panic path. Returns true
+    /// when the line was written.
+    pub fn log_nonblocking(&self, level: &str, message: &str) -> bool {
+        let line = format_log_line(level, message);
+        match append_line_limited_inner(&self.dir, &line, self.max_bytes, false) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(err) => {
+                eprintln!("[nymlite] file log write failed: {err}");
+                false
+            }
+        }
+    }
 }
 
 /// Strips CR/LF and other control characters, folds runs of whitespace and
@@ -116,11 +132,35 @@ static APPEND_LOCK: Mutex<()> = Mutex::new(());
 
 /// Appends one line, rotating before the write when it would exceed `max_bytes`.
 pub fn append_line_limited(dir: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    append_line_limited_inner(dir, line, max_bytes, true)
+}
+
+fn append_line_limited_inner(
+    dir: &Path,
+    line: &str,
+    max_bytes: u64,
+    wait_for_lock: bool,
+) -> std::io::Result<()> {
     // Serialize append/rotate across all threads (UI thread, panic hook,
     // tests). Recover from poisoning so a panic elsewhere cannot kill logging.
-    let _guard = APPEND_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The panic path uses try_lock so a panic while this thread already holds
+    // the lock drops the line instead of deadlocking.
+    let _guard = if wait_for_lock {
+        APPEND_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    } else {
+        match APPEND_LOCK.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "log append lock is held",
+                ));
+            }
+        }
+    };
     fs::create_dir_all(dir)?;
     let path = dir.join(LOG_FILE);
     let old_path = dir.join(OLD_LOG_FILE);
@@ -201,6 +241,15 @@ pub fn error(message: &str) {
     log("ERROR", message);
 }
 
+/// Writes a panic-location line without blocking on `APPEND_LOCK`. Returns
+/// true when the line was written; a held lock drops the line.
+fn log_panic_location_with(logger: Option<&FileLogger>, location: &str) -> bool {
+    let Some(logger) = logger else {
+        return false;
+    };
+    logger.log_nonblocking("ERROR", &format!("panic at {location}"))
+}
+
 /// Logs panics with location only (not the payload, which could contain
 /// user/secret material), then forwards to the previous hook.
 pub fn install_panic_hook() {
@@ -210,7 +259,7 @@ pub fn install_panic_hook() {
             .location()
             .map(|location| format!("{}:{}", location.file(), location.line()))
             .unwrap_or_else(|| "<unknown>".to_owned());
-        error(&format!("panic at {location}"));
+        let _ = log_panic_location_with(LOGGER.get(), &location);
         previous(panic_info);
     }));
 }
@@ -297,6 +346,31 @@ mod tests {
             format_log_line("", "hello").split_whitespace().nth(2),
             Some("hello")
         );
+    }
+
+    #[test]
+    fn panic_hook_drops_line_instead_of_deadlocking_when_append_lock_held() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let dir = temp_dir("panic-reentrant");
+        let logger = FileLogger::new(dir.clone(), 4096);
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            // Simulate a panic while the same thread holds APPEND_LOCK.
+            let _guard = APPEND_LOCK.lock().unwrap();
+            let logged = log_panic_location_with(Some(&logger), "logger.rs:999");
+            tx.send(logged).unwrap();
+        });
+        let logged = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("panic-path logging must not block on a held APPEND_LOCK");
+        assert!(!logged);
+        handle.join().unwrap();
+        // The dropped line wrote nothing while the lock was held.
+        assert!(!dir.join(LOG_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

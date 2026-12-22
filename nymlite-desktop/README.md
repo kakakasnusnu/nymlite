@@ -615,14 +615,62 @@ Review-fix notes:
   to settle, treats `Offline`/missing tunnel state as potentially active and
   sends Disconnect unless the daemon is gone and the tunnel is already
   `Disconnected`; it finishes when disconnected or after the bounded grace
-  timeout.
+  timeout. The busy-connect wait is bounded too: `begin_quit` arms a 12 s
+  deadline (bridge 10 s per-RPC timeout + 2 s UI handoff margin), after which
+  a still-busy connect forces Finish; sending Disconnect switches to the
+  existing 2.5 s disconnect-hang deadline.
 - `Launch with Windows` compares the stored Run command to
-  `launch_command(current_exe)`; a moved/renamed executable (including the
-  release rename to `NymLite.exe`) reads as disabled until toggled on again.
-  Legacy `tauri_plugin_autostart` Run values are never deleted.
+  `launch_command(current_exe)` case-insensitively (and slash-normalized);
+  the cutover pair `nymlite-desktop.exe` / `NymLite.exe` are accepted as
+  same-directory aliases and reported which matched, while a moved/stale
+  path reads as disabled until toggled on again. The cutover rename step
+  should still clean/update a stored `nymlite-desktop.exe` Run value to the
+  final `NymLite.exe` path. Legacy `tauri_plugin_autostart` Run values are
+  never deleted.
 - Release builds fail if `windres` cannot produce the executable icon
-  resource; dev/test builds only warn. File logging serializes append/rotate
-  with a process-wide mutex and caps total log storage at `2 * MAX_LOG_BYTES`.
+  resource; dev/test (`PROFILE == "debug"`) builds only warn, while release and
+  custom profiles fail hard (`PROFILE != "debug"`). File logging serializes
+  append/rotate with a process-wide mutex, caps total log storage at
+  `2 * MAX_LOG_BYTES`, and the panic hook uses `try_lock` so a panic inside
+  logging drops the line instead of deadlocking on the append lock.
+
+### Pre-cutover polish (Wave 4 step 1)
+
+- **Mixed-DPI restore (`WM_DPICHANGED`)**: persisted geometry is physical
+  pixels, while winit's `WM_DPICHANGED` handler preserves the logical size and
+  therefore rescales the physical client rect on a cross-DPI restore. The shell
+  now defers a one-shot rescale check to the frame after the initial
+  `SetWindowPos`; if the window DPI or physical client size changed, it
+  re-applies the intended physical client size at the new monitor's DPI using
+  `outer_size_for_client` / `rescale_window_state_for_dpi` (physical client
+  size preserved across the transition; only frame insets change). After that
+  settle frame it stops: no per-frame DPI work and no polling. Residual risk:
+  this is a deferred one-shot correction rather than a custom window-proc
+  subclass; if Windows delivers `WM_DPICHANGED` asynchronously after that
+  settle frame (e.g. a late display-topology/DPI change), winit can still
+  rescale once and the user may need to resize/reopen. A subclass override of
+  the suggested rect is the follow-up if field testing shows that case.
+- **Tray menu snapshot**: removed the unused `TrayMenuCache.model` field;
+  `MENU_SNAPSHOT` locking now recovers from poisoning by replacing the stored
+  model and clearing the poison flag (same recovery style as the action queue).
+- **External URLs**: dotted host labels starting `0x`/`0X` or a leading-zero
+  numeric label (octal/IPv4 shorthand forms such as `0x7f.0.0.1` or `0177.1`)
+  are rejected while ordinary numeric/alphanumeric labels stay valid.
+- **First-frame show race**: native `ShowWindow` for tray/second-instance show
+  actions is gated behind a first-paint flag (`FirstPaintGate`), so a request
+  arriving in the first Ready frame cannot show the window before paint; the
+  viewport `Visible(true)` command path is kept and the deferred native show
+  runs once on the next frame.
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | 162/162 passed (154 baseline + 8 regression tests: dpi rescale, busy-connect deadline, in-flight finish path, disconnect deadline phase, first-paint gate, logger panic try_lock, tray poison recovery, autostart casing/alias) |
+| `cargo fmt --check` | clean |
+| `cargo build --release` | clean; `C:\ta-nymlite-w5\release\nymlite-desktop.exe` |
+| New regression tests | `shell::window_state::tests::physical_client_size_is_preserved_across_dpi_transition`, `shell::tests::quit_busy_connect_is_bounded_and_forces_finish`, `shell::tests::quit_in_flight_connect_finishing_before_deadline_disconnects_cleanly`, `shell::tests::quit_disconnect_deadline_is_not_preempted_by_busy_phase`, `shell::tests::native_show_is_deferred_until_first_paint`, `shell::logger::tests::panic_hook_drops_line_instead_of_deadlocking_when_append_lock_held`, `shell::tray::tests::poisoned_menu_snapshot_recovers_and_rebuilds_once`, `shell::autostart::tests::casing_variants_read_enabled_and_stale_path_reads_disabled`; hex/octal URL cases added to `shell::external::tests::rejects_whitespace_controls_userinfo_bad_hosts_and_ports` |
+
+Build/test in this worktree used `CARGO_HOME='C:\ch'` and
+`CARGO_TARGET_DIR='C:\ta-nymlite-w5'` from `nymlite-desktop/`.
 
 Phase 5 manual checks (no screenshots; use the release binary):
 

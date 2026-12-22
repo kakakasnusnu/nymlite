@@ -134,6 +134,17 @@ fn validate_host(host: &str) -> Result<(), UrlError> {
         {
             return Err(UrlError::InvalidHost);
         }
+        // WHATWG URL parsers reinterpret hex (`0x7f`) and leading-zero
+        // octal (`0177`) numeric labels as IPv4 octets. Only a strict dotted
+        // quad already accepted by `Ipv4Addr` above may use numeric-only
+        // labels; reject these alternate radix forms everywhere else.
+        let bytes = label.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0] == b'0'
+            && (bytes[1] == b'x' || bytes[1] == b'X' || bytes[1].is_ascii_digit())
+        {
+            return Err(UrlError::InvalidHost);
+        }
     }
     Ok(())
 }
@@ -252,6 +263,12 @@ mod tests {
             ("https://1.2.3.999/", UrlError::InvalidHost),
             ("https://127.0.0.256/", UrlError::InvalidHost),
             ("https://0177.0.0.1/", UrlError::InvalidHost),
+            ("https://0177.1/", UrlError::InvalidHost),
+            ("https://0x7f.0.0.1/", UrlError::InvalidHost),
+            ("https://0X7F.0.0.1/", UrlError::InvalidHost),
+            ("https://0x7f.1/", UrlError::InvalidHost),
+            ("https://example.0x7f/", UrlError::InvalidHost),
+            ("https://example.001/", UrlError::InvalidHost),
             ("https://2130706433/", UrlError::InvalidHost),
         ] {
             assert_eq!(validate_https_url(url), Err(expected), "{url}");
@@ -262,11 +279,17 @@ mod tests {
             validate_https_url("https://127.0.0.1:443/path"),
             Ok("https://127.0.0.1:443/path")
         );
-        // Numeric labels in an ordinary hostname remain valid.
-        assert_eq!(
-            validate_https_url("https://example.123/"),
-            Ok("https://example.123/")
-        );
+        // Numeric labels in an ordinary hostname remain valid, as do labels
+        // that merely contain digits/alphanumerics.
+        for url in [
+            "https://example.123/",
+            "https://a0x1.example/",
+            "https://version0.example/",
+            "https://0.example/",
+            "https://dev-01.example/",
+        ] {
+            assert_eq!(validate_https_url(url), Ok(url), "should accept {url}");
+        }
 
         let too_long = format!("https://example.com/{}", "a".repeat(2048));
         assert_eq!(validate_https_url(&too_long), Err(UrlError::TooLong));

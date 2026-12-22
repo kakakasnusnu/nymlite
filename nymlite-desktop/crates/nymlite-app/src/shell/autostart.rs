@@ -8,19 +8,27 @@
 //! Cutover / coexistence notes:
 //! - The value is named `NymLite` and holds `launch_command(current_exe)`.
 //!   Presence alone is not enough: a stored command that no longer matches
-//!   the running executable (moved install, or the release rename to
-//!   `NymLite.exe`) is treated as disabled. Toggling it on rewrites the value
-//!   with the current executable path.
+//!   the running executable (moved install) is treated as disabled. Toggling
+//!   it on rewrites the value with the current executable path.
+//! - Command comparison is case-insensitive and slash-normalized (Windows
+//!   paths are case-insensitive). During the cutover rename from
+//!   `nymlite-desktop.exe` to `NymLite.exe`, the presence check accepts either
+//!   cutover filename in the same directory and reports which matched
+//!   ([`LaunchEntryMatch`]). The rename step should still clean/update a stale
+//!   `nymlite-desktop.exe` Run value by toggling autostart or rewriting the
+//!   entry so it points at the final `NymLite.exe` path.
 //! - The legacy Tauri app's `tauri_plugin_autostart` may have created its own
 //!   Run value (under a different name/app identifier). We deliberately do not
 //!   inspect or delete that value; it can coexist as a duplicate startup entry
 //!   until the legacy app is uninstalled or its own autostart setting is turned
 //!   off, and we never touch other Run values.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "NymLite";
+pub const CURRENT_EXE_NAME: &str = "nymlite-desktop.exe";
+pub const FUTURE_EXE_NAME: &str = "NymLite.exe";
 
 /// Minimal registry seam used by the autostart helpers.
 pub trait RegistryStore {
@@ -34,17 +42,90 @@ pub fn launch_command(exe: &Path) -> String {
     format!("\"{}\"", exe.display())
 }
 
+/// Which executable name/path the stored Run value matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchEntryMatch {
+    /// No value, an empty/garbage value, or a stale path unrelated to the
+    /// running executable.
+    Disabled,
+    /// Stored command matches the running executable path exactly (ignoring
+    /// case and slash direction).
+    CurrentExe,
+    /// Running `nymlite-desktop.exe` and the stored entry already points at
+    /// the future cutover name `NymLite.exe` in the same directory.
+    FutureNymLiteExe,
+    /// Running the renamed `NymLite.exe` and the stored entry still points at
+    /// the legacy `nymlite-desktop.exe` in the same directory.
+    LegacyNymLiteDesktopExe,
+}
+
+impl LaunchEntryMatch {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::CurrentExe => "enabled (current exe)",
+            Self::FutureNymLiteExe => "enabled (future NymLite.exe entry)",
+            Self::LegacyNymLiteDesktopExe => {
+                "enabled (legacy nymlite-desktop.exe entry; update at cutover)"
+            }
+        }
+    }
+}
+
+/// Reports whether and how the Run entry matches `exe`. Apart from the exact
+/// current path, the two cutover filenames (`nymlite-desktop.exe` and
+/// `NymLite.exe`) are accepted as aliases in the same directory and reported
+/// distinctly via [`LaunchEntryMatch`].
+pub fn match_launch_entry_with(
+    store: &dyn RegistryStore,
+    exe: &Path,
+) -> Result<LaunchEntryMatch, String> {
+    let Some(stored) = store.read(RUN_KEY, RUN_VALUE)? else {
+        return Ok(LaunchEntryMatch::Disabled);
+    };
+    if commands_match(&stored, &launch_command(exe)) {
+        return Ok(LaunchEntryMatch::CurrentExe);
+    }
+    if let Some((alias, is_future)) = cutover_alias_path(exe) {
+        if commands_match(&stored, &launch_command(&alias)) {
+            return Ok(if is_future {
+                LaunchEntryMatch::FutureNymLiteExe
+            } else {
+                LaunchEntryMatch::LegacyNymLiteDesktopExe
+            });
+        }
+    }
+    Ok(LaunchEntryMatch::Disabled)
+}
+
 /// Reads whether the Run entry points at `exe`. A missing value, an empty
-/// value, or a stale command for another path/rename is reported as disabled.
+/// value, or a stale command for another path is reported as disabled.
 pub fn is_enabled_with(store: &dyn RegistryStore, exe: &Path) -> Result<bool, String> {
-    let expected = launch_command(exe);
-    Ok(store
-        .read(RUN_KEY, RUN_VALUE)?
-        .is_some_and(|value| commands_match(&value, &expected)))
+    Ok(match_launch_entry_with(store, exe)?.is_enabled())
+}
+
+fn cutover_alias_path(exe: &Path) -> Option<(PathBuf, bool)> {
+    let file_name = exe.file_name()?.to_str()?;
+    let parent = exe.parent()?;
+    if file_name.eq_ignore_ascii_case(CURRENT_EXE_NAME) {
+        Some((parent.join(FUTURE_EXE_NAME), true))
+    } else if file_name.eq_ignore_ascii_case(FUTURE_EXE_NAME) {
+        Some((parent.join(CURRENT_EXE_NAME), false))
+    } else {
+        None
+    }
+}
+
+fn normalize_command(command: &str) -> String {
+    command.trim().replace('/', "\\").to_lowercase()
 }
 
 fn commands_match(stored: &str, expected: &str) -> bool {
-    stored.trim() == expected
+    normalize_command(stored) == normalize_command(expected)
 }
 
 /// Enables the Run entry for `exe`, or removes it when disabled.
@@ -239,10 +320,10 @@ impl RegistryStore for WinRegistryStore {
     }
 }
 
-/// Reads the real Run entry and checks it against the current executable.
-pub fn is_launch_enabled() -> Result<bool, String> {
+/// Reads the real Run entry and reports how it matches the current executable.
+pub fn is_launch_enabled() -> Result<LaunchEntryMatch, String> {
     let exe = std::env::current_exe().map_err(|e| format!("locate NymLite executable: {e}"))?;
-    is_enabled_with(&WinRegistryStore, &exe)
+    match_launch_entry_with(&WinRegistryStore, &exe)
 }
 
 /// Writes or removes the real Run entry using the current executable path.
@@ -336,6 +417,83 @@ mod tests {
         assert_eq!(
             registry.read(RUN_KEY, RUN_VALUE).unwrap().as_deref(),
             Some(r#""C:\Program Files\NymLite\NymLite-2026.exe""#)
+        );
+    }
+
+    #[test]
+    fn casing_variants_read_enabled_and_stale_path_reads_disabled() {
+        let exe = PathBuf::from(r"C:\Program Files\NymLite\nymlite-desktop.exe");
+        let renamed = PathBuf::from(r"C:\Program Files\NymLite\NymLite.exe");
+        let registry = MockRegistry::default();
+
+        // Casing and slash-direction variants of the current exe still match.
+        for stored in [
+            r#""c:\program files\nymlite\NYMLITE-DESKTOP.EXE""#,
+            r#""C:/Program Files/NymLite/nymlite-desktop.exe""#,
+            "  \"C:\\Program Files\\NymLite\\NymLite-Desktop.exe\"  ",
+        ] {
+            registry.write(RUN_KEY, RUN_VALUE, stored).unwrap();
+            assert!(
+                is_enabled_with(&registry, &exe).unwrap(),
+                "should match {stored:?}"
+            );
+            assert_eq!(
+                match_launch_entry_with(&registry, &exe).unwrap(),
+                LaunchEntryMatch::CurrentExe
+            );
+        }
+
+        // The future cutover name in the same directory is accepted and
+        // distinguished from the exact current-exe match.
+        registry
+            .write(
+                RUN_KEY,
+                RUN_VALUE,
+                r#""C:\Program Files\NymLite\NymLite.exe""#,
+            )
+            .unwrap();
+        assert_eq!(
+            match_launch_entry_with(&registry, &exe).unwrap(),
+            LaunchEntryMatch::FutureNymLiteExe
+        );
+        assert_eq!(
+            match_launch_entry_with(&registry, &renamed).unwrap(),
+            LaunchEntryMatch::CurrentExe
+        );
+
+        // After the rename, a stale legacy-name entry in the same directory is
+        // still accepted but reported as the legacy entry to update.
+        registry
+            .write(
+                RUN_KEY,
+                RUN_VALUE,
+                r#""C:\Program Files\NymLite\nymlite-desktop.exe""#,
+            )
+            .unwrap();
+        assert_eq!(
+            match_launch_entry_with(&registry, &renamed).unwrap(),
+            LaunchEntryMatch::LegacyNymLiteDesktopExe
+        );
+
+        // A moved/stale directory is disabled.
+        registry
+            .write(
+                RUN_KEY,
+                RUN_VALUE,
+                r#""C:\Old\NymLite\nymlite-desktop.exe""#,
+            )
+            .unwrap();
+        assert_eq!(
+            match_launch_entry_with(&registry, &exe).unwrap(),
+            LaunchEntryMatch::Disabled
+        );
+        assert!(!is_enabled_with(&registry, &exe).unwrap());
+        assert!(!LaunchEntryMatch::Disabled.is_enabled());
+        assert!(LaunchEntryMatch::FutureNymLiteExe.is_enabled());
+        assert!(
+            LaunchEntryMatch::FutureNymLiteExe
+                .label()
+                .contains("NymLite.exe")
         );
     }
 

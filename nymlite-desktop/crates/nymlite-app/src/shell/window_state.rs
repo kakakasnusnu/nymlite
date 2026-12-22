@@ -102,6 +102,51 @@ impl MonitorArea {
     }
 }
 
+/// Non-client window frame insets in physical pixels at a given DPI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Converts a physical client size to the physical outer window size using
+/// frame insets measured at the target window DPI. The client size itself is
+/// never scaled here: persisted geometry is in physical pixels.
+pub fn outer_size_for_client(
+    client_width: i32,
+    client_height: i32,
+    insets: FrameInsets,
+) -> (i32, i32) {
+    let client_width = client_width.max(1);
+    let client_height = client_height.max(1);
+    let width = client_width
+        .saturating_add(insets.left.max(0))
+        .saturating_add(insets.right.max(0));
+    let height = client_height
+        .saturating_add(insets.top.max(0))
+        .saturating_add(insets.bottom.max(0));
+    (width.max(1), height.max(1))
+}
+
+/// Geometry to apply after a window crosses a DPI boundary while restoring
+/// saved physical-pixel geometry.
+///
+/// `WM_DPICHANGED` handlers (including winit's) normally preserve the
+/// *logical* size, which rescales the physical client rect by the DPI ratio.
+/// NymLite persists physical pixels, so the intended physical client size and
+/// position must win instead; only the non-client frame metrics change with
+/// the new monitor DPI.
+pub fn rescale_window_state_for_dpi(
+    persisted: WindowState,
+    from_dpi: u32,
+    to_dpi: u32,
+) -> WindowState {
+    let _ = (from_dpi, to_dpi);
+    persisted
+}
+
 /// Physical size bounds for a monitor at `scale` (logical legacy min/max
 /// converted to physical pixels).
 fn size_bounds(scale: f32) -> (i32, i32, i32, i32) {
@@ -648,6 +693,47 @@ mod tests {
             (DEFAULT_WIDTH * 2, DEFAULT_HEIGHT * 2)
         );
         assert_eq!(default.x, (3840 - DEFAULT_WIDTH * 2) / 2);
+    }
+
+    #[test]
+    fn physical_client_size_is_preserved_across_dpi_transition() {
+        let persisted = WindowState {
+            x: 2200,
+            y: 100,
+            width: 2240,
+            height: 1480,
+            maximized: false,
+        };
+        let restored = rescale_window_state_for_dpi(persisted, 96, 192);
+        assert_eq!(restored, persisted);
+        assert_eq!((restored.width, restored.height), (2240, 1480));
+        // A generic logical-size-preserving WM_DPICHANGED rescale would have
+        // doubled the physical size; NymLite's physical restore does not.
+        let logical_preserved = (persisted.width as f64 * 192.0 / 96.0).round() as i32;
+        assert_ne!(restored.width, logical_preserved);
+
+        // The new DPI only grows the outer frame; the client stays intact.
+        let insets_100 = FrameInsets {
+            left: 8,
+            top: 31,
+            right: 8,
+            bottom: 8,
+        };
+        let insets_200 = FrameInsets {
+            left: 16,
+            top: 62,
+            right: 16,
+            bottom: 16,
+        };
+        assert_eq!(
+            outer_size_for_client(restored.width, restored.height, insets_100),
+            (2240 + 16, 1480 + 39)
+        );
+        assert_eq!(
+            outer_size_for_client(restored.width, restored.height, insets_200),
+            (2240 + 32, 1480 + 78)
+        );
+        assert_eq!(outer_size_for_client(0, 0, FrameInsets::default()), (1, 1));
     }
 
     #[test]

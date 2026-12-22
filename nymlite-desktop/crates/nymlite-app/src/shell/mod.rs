@@ -30,15 +30,19 @@ use crate::nodes;
 use crate::shell::notifications::{Balloon, TunnelPhase, transition_balloon};
 use crate::shell::single_instance::{Claim, SingleInstanceGuard};
 use crate::shell::startup::{StartupErrorAction, StartupMachine, StartupState};
-use crate::shell::tray::{TrayAction, TrayHandle, TrayMenuModel};
+use crate::shell::tray::{TrayAction, TrayHandle};
 use crate::shell::window_state::{
     MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, PersistedState, WindowState, clamp_window_state,
-    close_window_decision, default_window_state, load_persisted, save_persisted,
-    validate_window_state,
+    close_window_decision, default_window_state, load_persisted, rescale_window_state_for_dpi,
+    save_persisted, validate_window_state,
 };
 
 const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
 const QUIT_DISCONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Upper bound for waiting on an in-flight connect/disconnect command before
+/// forcing quit. The bridge's per-RPC timeout is 10 s; the extra 2 s margin
+/// lets the command result reach the UI thread before the app exits.
+const QUIT_BUSY_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const QUIT_POLL: Duration = Duration::from_millis(100);
 
 static LAUNCH_ON_STARTUP: AtomicBool = AtomicBool::new(false);
@@ -57,15 +61,11 @@ struct TrayMenuInputs {
 
 struct TrayMenuCache {
     inputs: Option<TrayMenuInputs>,
-    model: Option<TrayMenuModel>,
 }
 
 impl TrayMenuCache {
     fn new() -> Self {
-        Self {
-            inputs: None,
-            model: None,
-        }
+        Self { inputs: None }
     }
 
     /// Returns true (and records the new inputs) only when the menu-affecting
@@ -76,10 +76,6 @@ impl TrayMenuCache {
         }
         self.inputs = Some(inputs);
         true
-    }
-
-    fn store(&mut self, model: TrayMenuModel) {
-        self.model = Some(model);
     }
 }
 
@@ -100,6 +96,42 @@ fn initial_window_action(startup: &StartupState, shown: bool) -> InitialWindowAc
     match startup {
         StartupState::Starting { .. } => InitialWindowAction::Wait,
         StartupState::Ready | StartupState::Failed { .. } => InitialWindowAction::Show,
+    }
+}
+
+/// Gates the native `ShowWindow` call for tray/second-instance show requests
+/// until at least one frame has painted. The egui viewport `Visible(true)`
+/// command path is still sent immediately and is processed after paint.
+#[derive(Debug, Default)]
+struct FirstPaintGate {
+    painted: bool,
+    pending_native_show: Option<bool>,
+}
+
+impl FirstPaintGate {
+    /// Marks a painted-frame boundary (`cumulative_frame_nr > 0` means a
+    /// previous update/paint cycle completed) and returns a deferred native
+    /// show request once the first paint has happened.
+    fn mark_frame(&mut self, cumulative_frame_nr: u64) -> Option<bool> {
+        if cumulative_frame_nr > 0 {
+            self.painted = true;
+        }
+        if self.painted {
+            self.pending_native_show.take()
+        } else {
+            None
+        }
+    }
+
+    /// Returns `Some(maximized)` when native `ShowWindow` may run now, or
+    /// defers the request until first paint and returns `None`.
+    fn request_native_show(&mut self, maximized: bool) -> Option<bool> {
+        if self.painted {
+            Some(maximized)
+        } else {
+            self.pending_native_show = Some(maximized);
+            None
+        }
     }
 }
 
@@ -133,7 +165,13 @@ fn quit_decision(
 ) -> QuitDecision {
     if !disconnect_sent {
         if busy_connect {
-            return QuitDecision::Wait;
+            // The busy-connect wait is bounded: if the command ever wedges,
+            // the quit deadline forces exit instead of repainting forever.
+            return if deadline_expired {
+                QuitDecision::Finish
+            } else {
+                QuitDecision::Wait
+            };
         }
         if daemon_gone && matches!(tunnel, Some(TunnelState::Disconnected)) {
             return QuitDecision::Finish;
@@ -147,6 +185,16 @@ fn quit_decision(
         QuitDecision::Finish
     } else {
         QuitDecision::Wait
+    }
+}
+
+/// Deadline for the current quit phase: the bounded busy-connect wait before
+/// Disconnect is sent, or the existing 2.5 s disconnect-hang grace afterwards.
+fn quit_deadline_for(disconnect_sent: bool) -> Duration {
+    if disconnect_sent {
+        QUIT_DISCONNECT_TIMEOUT
+    } else {
+        QUIT_BUSY_CONNECT_TIMEOUT
     }
 }
 
@@ -218,6 +266,12 @@ fn record_tray_hint_delivery(persisted: &mut PersistedState, delivered: bool) ->
     persisted.tray_hint_shown
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingRestoreRescale {
+    geometry: WindowState,
+    applied_dpi: u32,
+}
+
 struct ShellState {
     persisted: PersistedState,
     startup: StartupMachine,
@@ -228,6 +282,8 @@ struct ShellState {
     initial_maximized: bool,
     restore_geometry: Option<WindowState>,
     restore_geometry_applied: bool,
+    restore_rescale: Option<PendingRestoreRescale>,
+    first_paint: FirstPaintGate,
     tray_menu_cache: TrayMenuCache,
     quitting: bool,
     quit_disconnect_sent: bool,
@@ -251,6 +307,8 @@ impl ShellState {
             window_shown: false,
             initial_maximized,
             restore_geometry_applied: false,
+            restore_rescale: None,
+            first_paint: FirstPaintGate::default(),
             tray_menu_cache: TrayMenuCache::new(),
             quitting: false,
             quit_disconnect_sent: false,
@@ -293,7 +351,10 @@ impl ShellState {
 
         // Non-fatal: log and leave the toggle off if the Run key cannot be read.
         match autostart::is_launch_enabled() {
-            Ok(enabled) => LAUNCH_ON_STARTUP.store(enabled, Ordering::SeqCst),
+            Ok(matched) => {
+                LAUNCH_ON_STARTUP.store(matched.is_enabled(), Ordering::SeqCst);
+                logger::info(&format!("launch with Windows: {}", matched.label()));
+            }
             Err(err) => {
                 LAUNCH_ON_STARTUP.store(false, Ordering::SeqCst);
                 logger::warn(&format!("could not read launch-with-windows value: {err}"));
@@ -303,6 +364,26 @@ impl ShellState {
         self.sync_tray(app, ctx);
         logger::info("Windows shell initialized (tray, single-instance window, logging)");
         Ok(())
+    }
+
+    /// Re-applies the persisted physical client geometry on the frame after
+    /// the initial move if Windows/winit rescaled it on `WM_DPICHANGED`.
+    /// Runs once per restore and then stays idle.
+    fn settle_restore_rescale(&mut self) {
+        let Some(pending) = self.restore_rescale.take() else {
+            return;
+        };
+        let Some(hwnd) = self.main_hwnd else {
+            return;
+        };
+        let current_dpi = native::window_dpi(hwnd);
+        let intended =
+            rescale_window_state_for_dpi(pending.geometry, pending.applied_dpi, current_dpi);
+        let size_matches = native::client_size(hwnd) == Some((intended.width, intended.height));
+        if current_dpi != pending.applied_dpi || !size_matches {
+            native::apply_window_geometry(hwnd, intended);
+            logger::info("re-applied restored window geometry after DPI transition");
+        }
     }
 
     fn request_initial_window_visible(&mut self, ctx: &egui::Context) {
@@ -334,8 +415,18 @@ impl ShellState {
         if maximized {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
-        if let Some(hwnd) = self.main_hwnd {
-            native::show_and_focus(hwnd, maximized);
+        match self.first_paint.request_native_show(maximized) {
+            Some(maximized) => {
+                if let Some(hwnd) = self.main_hwnd {
+                    native::show_and_focus(hwnd, maximized);
+                }
+            }
+            None => {
+                // Native ShowWindow is deferred until the first frame has
+                // painted; the viewport Visible command path below still
+                // runs and is handled by eframe after paint.
+                ctx.request_repaint();
+            }
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -408,7 +499,8 @@ impl ShellState {
         self.save_window(ctx);
         self.quitting = true;
         self.quit_disconnect_sent = false;
-        self.quit_deadline = None;
+        // Bound the whole quit handshake, including a wedged busy_connect.
+        self.quit_deadline = Some(Instant::now() + quit_deadline_for(false));
         logger::info("quit requested");
         ctx.request_repaint_after(QUIT_POLL);
     }
@@ -435,7 +527,7 @@ impl ShellState {
             QuitDecision::SendDisconnect => {
                 logger::info("quit requested from tray; disconnecting tunnel");
                 self.quit_disconnect_sent = true;
-                self.quit_deadline = Some(Instant::now() + QUIT_DISCONNECT_TIMEOUT);
+                self.quit_deadline = Some(Instant::now() + quit_deadline_for(true));
                 if !app.busy_connect {
                     app.disconnect();
                 }
@@ -512,8 +604,7 @@ impl ShellState {
         };
         if self.tray_menu_cache.needs_rebuild(inputs) {
             let model = tray::menu_model(inputs.kind, inputs.busy, inputs.mode, &app.status);
-            tray::set_menu_model(model.clone());
-            self.tray_menu_cache.store(model);
+            tray::set_menu_model(model);
         }
 
         let status_label_changed = self.last_status_label.as_deref() != Some(app.status.label);
@@ -685,6 +776,13 @@ pub fn before_update(app: &mut NymLiteApp, ctx: &egui::Context, frame: &eframe::
         return false;
     };
 
+    state.settle_restore_rescale();
+    if let Some(maximized) = state.first_paint.mark_frame(ctx.cumulative_frame_nr())
+        && let Some(hwnd) = state.main_hwnd
+    {
+        native::show_and_focus(hwnd, maximized);
+    }
+
     if state.startup.should_attempt() {
         let hwnd = native::hwnd_from_frame(frame);
         state.startup.start_attempt();
@@ -693,7 +791,11 @@ pub fn before_update(app: &mut NymLiteApp, ctx: &egui::Context, frame: &eframe::
                 state.main_hwnd = Some(hwnd);
                 if !state.restore_geometry_applied {
                     if let Some(geometry) = state.restore_geometry.take() {
-                        native::apply_window_geometry(hwnd, geometry);
+                        let applied_dpi = native::apply_window_geometry(hwnd, geometry);
+                        state.restore_rescale = Some(PendingRestoreRescale {
+                            geometry,
+                            applied_dpi,
+                        });
                     }
                     state.restore_geometry_applied = true;
                 }
@@ -708,6 +810,11 @@ pub fn before_update(app: &mut NymLiteApp, ctx: &egui::Context, frame: &eframe::
                 state.startup.fail(message);
             }
         }
+    }
+    if state.restore_rescale.is_some() {
+        // Ensure the frame after the initial move runs so the deferred
+        // rescale check can correct a WM_DPICHANGED size change.
+        ctx.request_repaint();
     }
 
     if state.startup.error().is_some() {
@@ -938,7 +1045,6 @@ mod tests {
             status_label: "Connected",
         };
         assert!(cache.needs_rebuild(base));
-        assert!(cache.model.is_none());
         // Repeated identical frames do not rebuild or re-lock the snapshot.
         assert!(!cache.needs_rebuild(base));
         assert!(!cache.needs_rebuild(base));
@@ -1039,17 +1145,25 @@ mod tests {
             QuitDecision::SendDisconnect
         );
 
-        // An in-flight connect is waited for (even with tunnel None and an
-        // expired disconnect deadline) until it settles.
+        // An in-flight connect is waited for until the busy-connect deadline;
+        // if it never settles the bounded deadline forces finish.
+        assert_eq!(
+            quit_decision(None, false, true, false, false),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(Some(&disconnected), false, true, false, false),
+            QuitDecision::Wait
+        );
         assert_eq!(
             quit_decision(None, false, true, false, true),
-            QuitDecision::Wait
+            QuitDecision::Finish
         );
         assert_eq!(
-            quit_decision(Some(&disconnected), false, true, false, true),
-            QuitDecision::Wait
+            quit_decision(Some(&offline), false, true, false, true),
+            QuitDecision::Finish
         );
-        // Once the command settles, decide/send disconnect.
+        // Once the command settles before the deadline, decide/send disconnect.
         assert_eq!(
             quit_decision(Some(&offline), false, false, false, false),
             QuitDecision::SendDisconnect
@@ -1065,6 +1179,108 @@ mod tests {
             network: "mainnet".to_owned(),
             git_commit: "test".to_owned(),
         }))));
+    }
+
+    #[test]
+    fn quit_busy_connect_is_bounded_and_forces_finish() {
+        // The busy-connect deadline covers the full 10 s RPC timeout plus
+        // margin; the disconnect-hang grace remains 2.5 s.
+        assert!(quit_deadline_for(false) >= Duration::from_secs(10));
+        assert!(quit_deadline_for(false) <= Duration::from_secs(15));
+        assert_eq!(quit_deadline_for(true), Duration::from_millis(2500));
+
+        // Wedged busy_connect: waits before the deadline, forced Finish after.
+        assert_eq!(
+            quit_decision(None, true, true, false, false),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(Some(&TunnelState::Disconnected), true, true, false, false),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(None, true, true, false, true),
+            QuitDecision::Finish
+        );
+        assert_eq!(
+            quit_decision(Some(&TunnelState::Disconnected), false, true, false, true),
+            QuitDecision::Finish
+        );
+    }
+
+    #[test]
+    fn quit_in_flight_connect_finishing_before_deadline_disconnects_cleanly() {
+        let offline = TunnelState::Offline { reconnect: true };
+        let disconnected = TunnelState::Disconnected;
+
+        // Busy connect observed before the deadline: wait.
+        assert_eq!(
+            quit_decision(Some(&offline), false, true, false, false),
+            QuitDecision::Wait
+        );
+        // Connect settles in time: enter the disconnect phase.
+        assert_eq!(
+            quit_decision(Some(&offline), false, false, false, false),
+            QuitDecision::SendDisconnect
+        );
+        // Wait for the daemon to report Disconnected during the grace period.
+        assert_eq!(
+            quit_decision(Some(&offline), false, false, true, false),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(Some(&disconnected), false, false, true, false),
+            QuitDecision::Finish
+        );
+    }
+
+    #[test]
+    fn quit_disconnect_deadline_is_not_preempted_by_busy_phase() {
+        let offline = TunnelState::Offline { reconnect: true };
+        let disconnected = TunnelState::Disconnected;
+
+        // Once Disconnect was sent, the disconnect grace deadline (2.5 s) is
+        // used; an unexpired deadline keeps waiting even if busy remains set.
+        assert_eq!(quit_deadline_for(true), QUIT_DISCONNECT_TIMEOUT);
+        assert_eq!(
+            quit_decision(Some(&offline), false, true, true, false),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(Some(&offline), false, false, true, false),
+            QuitDecision::Wait
+        );
+        // A failed/hung disconnect handles its own timeout by finishing.
+        assert_eq!(
+            quit_decision(Some(&offline), false, true, true, true),
+            QuitDecision::Finish
+        );
+        // Disconnected wins immediately without waiting for the deadline once
+        // the in-flight flag clears; while busy the grace wait still applies.
+        assert_eq!(
+            quit_decision(Some(&disconnected), false, true, true, false),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(Some(&disconnected), false, false, true, false),
+            QuitDecision::Finish
+        );
+    }
+
+    #[test]
+    fn native_show_is_deferred_until_first_paint() {
+        let mut gate = FirstPaintGate::default();
+        // A tray/second-instance show action before first paint is deferred.
+        assert_eq!(gate.request_native_show(false), None);
+        assert_eq!(gate.mark_frame(0), None);
+        assert_eq!(gate.request_native_show(true), None);
+        // Second update (frame_nr > 0) means the first frame painted; the
+        // deferred native show runs once and then clears.
+        assert_eq!(gate.mark_frame(1), Some(true));
+        assert_eq!(gate.mark_frame(2), None);
+        // Requests after first paint run natively immediately.
+        assert_eq!(gate.request_native_show(false), Some(false));
+        assert_eq!(gate.mark_frame(3), None);
     }
 
     #[test]
