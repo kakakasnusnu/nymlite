@@ -326,38 +326,51 @@ Secret handling guarantee:
   `SecretMnemonic` (redacted `Debug`, zeroize-on-drop) inside
   `Command::AddAccount`; app state retains only the busy/pending request id,
   never the phrase string.
-- The bridge forwards the phrase only to the daemon's `store_account` RPC
-  (`StoreAccountRequest::Vpn`). The isolated `nym-vpn-core` changes add
-  zeroize-on-drop to `StoreAccountRequest` and to the generated
-  `proto::StoreAccountRequest`; conversions hand ownership over with
-  `take()`/`std::mem::take` so the proto drop path covers completion, failure,
-  timeout/cancellation and panic. Residual caveat: tonic/transport internal
-  serialized buffers created after the proto handoff are outside NymLite/core
-  control and are not claimed zeroized. Bridge traces log only the command
-  label (`Add account`), command results carry no payload
+- The bridge forwards the phrase only to the daemon's `store_account` RPC.
+  The isolated `nym-vpn-core` changes keep `StoreAccountRequest` a plain
+  uniffi-derived enum with move semantics (no custom `Drop`, so
+  `uniffi-bindings` builds compile without E0509) and add a non-uniffi
+  `ZeroizingStoreAccountRequest` wrapper used on the RPC path; its `Drop`
+  zeroizes the mnemonic on queued/cancelled paths. The generated
+  `proto::StoreAccountRequest` also zeroizes its mnemonic in `Drop`, and
+  conversions hand ownership over with `std::mem::take` so the proto drop path
+  covers completion, failure, timeout/cancellation and panic. The daemon's
+  inbound tonic path and client command sender also wrap the request so queue
+  cancellation zeroizes. Tests verify drop zeroization from the allocator
+  deallocation path (not only a direct helper call), and the timeout test
+  records that cancelling the hung `store_account` future drops it while no
+  phrase appears in events or traces. Residual caveat: tonic/transport
+  internal serialized buffers created after the proto handoff are outside
+  NymLite/core control and are not claimed zeroized. Bridge traces log only
+  the command label (`Add account`), command results carry no payload
   (`CommandOutput::Unit`), and nothing is written to disk or logs by the UI.
-- Every `store_account` failure is sanitized at the bridge to the fixed code
-  `account-rpc-failed`; raw RPC error text never reaches bridge traces,
-  events, notices or onboard errors. Daemon account errors are mapped to
-  fixed codes (`account_error_code`) and fixed friendly text
-  (`friendly_account_error`), and every `Add account` result routes through
-  that onboarding error path even if a `Daemon(Down)` event cleared pending
-  state first. Internal settings errors map to fixed
-  `"Something went wrong."` text without daemon details.
+- Store-account errors use a closed set: known daemon account codes from
+  `account_error_code` (invalid mnemonic/secret, existing account, offline,
+  etc.), `account-rpc-failed`, and the timeout code pass through; every unknown
+  raw string is remapped to `account-rpc-failed`. Raw RPC error text never
+  reaches bridge traces, events, notices or onboarding errors, and the UI
+  sanitizes Add account results before its `--trace` print as well. Daemon
+  account errors map to fixed friendly text (`friendly_account_error`), and
+  every `Add account` result routes through that onboarding error path even if
+  a `Daemon(Down)` event cleared pending state first. Internal settings errors
+  map to fixed `"Something went wrong."` text without daemon details.
 - Intentional deviation from legacy: the editor is cleared after a failed Add
   account (legacy kept the typed phrase); the error banner guides re-entry.
-  Tests assert the editor buffer and backing allocation are zeroized,
-  `Debug` is redacted, bridge events/traces never contain the test phrase,
-  and raw daemon/add-account error details are never echoed.
+  Follow-up (pre-existing legacy behavior, not changed in Phase 4): the generic
+  `friendly_error` fallback for non-account commands can echo arbitrary error
+  strings. Tests assert the editor buffer and backing allocation are zeroized,
+  `Debug` is redacted, bridge events/traces never contain the test phrase, and
+  raw daemon/add-account error details are never echoed.
 
 | Check | Result |
 | --- | --- |
-| `cargo test` | 72/72 passed (bridge 17, app 16, map 5, nodes 12, status 8, flags 1, onboarding 6, settings 7) |
+| `cargo test` | 75/75 passed (bridge 19, app 17, map 5, nodes 12, status 8, flags 1, onboarding 6, settings 7) |
 | `cargo fmt --check` | clean |
-| `cargo build --release` | clean; `C:\ta-nymlite-w3\release\nymlite-desktop.exe` 8,431,104 bytes |
+| Core checks/tests | `cargo check -p nym-vpn-lib-types --features uniffi-bindings`, `cargo check -p nym-vpn-lib-uniffi` and `cargo check -p nym-vpnd` clean; `nym-vpn-lib-types` 37 passed; `nym-vpn-proto` 3 passed |
+| `cargo build --release` | clean; `C:\ta-nymlite-w3\release\nymlite-desktop.exe` 8,434,688 bytes |
 | Idle (`--idle 6 --trace`, daemon attached, disconnected) | 47 updates total: startup + one-time config/gateway snapshot, then no steady repaints until close |
 | Live lockdown + auto-connect bridge trace (running `nym-vpnd` v2026.18.1, Disconnected) | `Command::SetLockdownMode(true)` -> ok and `nym-vpnc lockdown get` = on; `SetAutoConnect(true)` -> ok and `nym-vpnc auto-connect get` = on; then both `false` -> ok and CLI = off/off; daemon left Disconnected, lockdown off, auto-connect off (no service stop/start/install) |
-| Unit coverage | account/settings RPC mapping, add-account phrase containment, redacted secret/command debug, store_account error sanitization before traces/events, add-account timeout teardown without phrase leakage, Add account error routing after `Daemon(Down)`, account-details request tracking/failure retry/offline guard, config-event exit-class preference preservation, bridge-reset transient-state clearing, onboarding busy-only repaint, backing-allocation zeroization, core zeroize-on-drop/types, fixed internal error text, live-toggle semantics + rollback for lockdown/auto-connect/LAN/IPv6/ad-block/conflict/bridge/exit-class, onboarding normalization/zeroization, settings labels/traffic/subscription/daemon formatting |
+| Unit coverage | account/settings RPC mapping, add-account phrase containment, redacted secret/command debug, known fixed account error codes pass through / unknown errors sanitized before traces/events/UI trace, add-account timeout cancellation drops request without phrase leakage, Add account error routing after `Daemon(Down)`, closed-set/UI known-code mapping, account-details request tracking/failure retry/offline guard, config-event exit-class preference preservation, bridge-reset transient-state clearing, onboarding busy-only repaint, backing-allocation zeroization on express zeroize and Drop (allocator watch), uniffi move-semantics compile test, proto Drop zeroization, fixed internal error text, live-toggle semantics + rollback for lockdown/auto-connect/LAN/IPv6/ad-block/conflict/bridge/exit-class, onboarding normalization/zeroization, settings labels/traffic/subscription/daemon formatting |
 
 Build/test in this worktree used `CARGO_HOME='C:\ch'` and
 `CARGO_TARGET_DIR='C:\ta-nymlite-w3'` from `nymlite-desktop/`.

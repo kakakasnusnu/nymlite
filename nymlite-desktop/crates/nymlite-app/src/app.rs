@@ -16,6 +16,7 @@ use nym_vpn_lib_types::{
 
 use crate::bridge::{
     Bridge, BridgeEvent, Command, CommandOutput, DaemonState, ExitClass, RequestId, SecretMnemonic,
+    sanitize_account_error_code,
 };
 use crate::flags::FlagAtlas;
 use crate::icons::Icon;
@@ -482,6 +483,14 @@ impl NymLiteApp {
                     command,
                     result,
                 } => {
+                    // Sanitize Add account errors before the trace print and
+                    // before any handler sees them: raw daemon/transport error
+                    // text must never be printed or echoed by the UI.
+                    let result = if command == "Add account" {
+                        result.map_err(|err| sanitize_account_error_code(&err).to_owned())
+                    } else {
+                        result
+                    };
                     if self.trace {
                         match &result {
                             Ok(_) => println!("[ui] command #{id} {command} ok"),
@@ -2767,7 +2776,9 @@ mod tests {
             "Add account errors must not become generic toasts"
         );
 
-        // Even a synthetic raw error carrying a phrase is mapped to fixed text.
+        // Even a synthetic raw error carrying a phrase is sanitized to the
+        // fixed fallback code before tracing/handling, so only friendly text
+        // reaches the UI.
         let raw = "raw store_account error with dummy recovery phrase".to_owned();
         events
             .send(BridgeEvent::CommandResult {
@@ -2779,7 +2790,7 @@ mod tests {
         app.pump_bridge();
         assert_eq!(
             app.account_ui.onboarding.error.as_deref(),
-            Some("Something went wrong.")
+            Some("The VPN service is not reachable.")
         );
         assert!(
             !app.account_ui
@@ -2788,6 +2799,38 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("dummy")
+        );
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn pump_bridge_keeps_known_account_error_codes_for_onboarding() {
+        let (mut app, _commands, events) = test_app(VpnServiceConfig::default());
+
+        events
+            .send(BridgeEvent::CommandResult {
+                id: 77,
+                command: "Add account",
+                result: Err("account-invalid-mnemonic".to_owned()),
+            })
+            .unwrap();
+        app.pump_bridge();
+        assert_eq!(
+            app.account_ui.onboarding.error.as_deref(),
+            Some("That recovery phrase is not valid. Check the words and try again.")
+        );
+
+        events
+            .send(BridgeEvent::CommandResult {
+                id: 78,
+                command: "Add account",
+                result: Err("existing-account".to_owned()),
+            })
+            .unwrap();
+        app.pump_bridge();
+        assert_eq!(
+            app.account_ui.onboarding.error.as_deref(),
+            Some("An account is already stored on this device.")
         );
         assert!(app.notice.is_none());
     }

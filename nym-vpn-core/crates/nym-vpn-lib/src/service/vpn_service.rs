@@ -57,9 +57,9 @@ use nym_vpn_lib_types::{
     Gateway, GetDeeplinkParams, ListGatewaysOptions, LogPath, LookupGatewayFilters,
     MixnetTrafficConfig, NetworkStatisticsIdentity, NymNetworkDetails, NymVpnDevice, NymVpnNetwork,
     NymVpnUsage, ParsedAccountLinks, Profile, QrPairingConfirmation, QrUrl, RecentGateways,
-    RegistrationReport, StorableAccount, StoreAccountRequest, StoredAccountMode, SystemMessage,
-    TargetState, TentativeGateways, TunnelEvent, TunnelState, TunnelType, VpnAccountSummary,
-    VpnServiceConfig, VpnServiceInfo,
+    RegistrationReport, StorableAccount, StoredAccountMode, SystemMessage, TargetState,
+    TentativeGateways, TunnelEvent, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig,
+    VpnServiceInfo, ZeroizingStoreAccountRequest,
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use nym_vpn_lib_types::{RegisterAccountRequest, RegisterAccountResponse};
@@ -191,7 +191,7 @@ pub enum VpnServiceCommand {
     ),
     StoreAccount(
         oneshot::Sender<Result<(), AccountCommandError>>,
-        ClientRequest<StoreAccountRequest>,
+        ClientRequest<ZeroizingStoreAccountRequest>,
     ),
     GetStoredMnemonic(
         oneshot::Sender<Result<String, AccountCommandError>>,
@@ -2349,7 +2349,7 @@ impl NymVpnService {
 
     async fn handle_store_account(
         &mut self,
-        store_request: StoreAccountRequest,
+        store_request: ZeroizingStoreAccountRequest,
         client: Option<Client>,
     ) -> Result<(), AccountCommandError> {
         self.ensure_authorized(client)?;

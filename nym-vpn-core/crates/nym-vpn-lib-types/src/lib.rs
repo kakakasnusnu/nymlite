@@ -102,6 +102,7 @@ pub use profile::{Profile, ProfileOptions};
 pub use qr_pairing::{QrPairingConfirmation, QrUrl};
 pub use rpc_requests::{
     AccountBalanceResponse, AccountCommandResponse, Coin, ListGatewaysOptions, StoreAccountRequest,
+    ZeroizingStoreAccountRequest,
 };
 #[cfg(feature = "uniffi-bindings")]
 pub use service::default_vpn_service_config;

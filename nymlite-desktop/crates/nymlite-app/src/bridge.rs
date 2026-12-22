@@ -31,8 +31,8 @@ use std::time::Duration;
 use nym_vpn_lib_types::{
     AccountCommandError, AccountControllerState, BridgeMode, EntryPoint, ExitPoint, Gateway,
     GatewayType, GetRecentGatewaysParams, ListGatewaysOptions, ParsedAccountLinks, RecentGateways,
-    StoreAccountRequest, TunnelEvent, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig,
-    VpnServiceInfo,
+    TunnelEvent, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig, VpnServiceInfo,
+    ZeroizingStoreAccountRequest,
 };
 use nym_vpn_proto::rpc_client::{Error as RpcError, RpcClient};
 use tokio::sync::Notify;
@@ -84,6 +84,39 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Raw RPC/transport errors are never forwarded because they may echo request
 /// contents into traces, events or notices.
 pub const ACCOUNT_RPC_FAILED_CODE: &str = "account-rpc-failed";
+
+/// Fixed error code emitted when an RPC exceeds the per-request timeout.
+pub const REQUEST_TIMEOUT_CODE: &str = "Request timed out";
+
+/// Closed set of account-import error codes that may cross the bridge.
+///
+/// `SessionClient::store_account` only emits `account_error_code` values or
+/// `ACCOUNT_RPC_FAILED_CODE`; timeouts are emitted separately. Everything else
+/// is remapped to `ACCOUNT_RPC_FAILED_CODE` so raw daemon/transport strings
+/// (which may echo phrase material) never reach traces, events or the UI.
+const ACCOUNT_PASSTHROUGH_ERROR_CODES: &[&str] = &[
+    "account-invalid-mnemonic",
+    "account-invalid-secret",
+    "existing-account",
+    "no-account-stored",
+    "no-device-stored",
+    "insufficient-funds",
+    "offline",
+    "rate-limited",
+    "account-error",
+    ACCOUNT_RPC_FAILED_CODE,
+    REQUEST_TIMEOUT_CODE,
+];
+
+/// Passes through known fixed account error codes and remaps everything else
+/// to the fixed non-secret `ACCOUNT_RPC_FAILED_CODE`.
+pub fn sanitize_account_error_code(err: &str) -> &'static str {
+    ACCOUNT_PASSTHROUGH_ERROR_CODES
+        .iter()
+        .copied()
+        .find(|code| *code == err)
+        .unwrap_or(ACCOUNT_RPC_FAILED_CODE)
+}
 
 /// SemVer requirement baked in from `vpnd_compat.toml` by `build.rs`.
 const VPND_COMPAT_REQ: Option<&str> = option_env!("VPND_COMPAT_REQ");
@@ -536,7 +569,7 @@ trait SessionClient {
         params: GetRecentGatewaysParams,
     ) -> Result<RecentGateways, String>;
     async fn refresh_account_state(&mut self, force: bool) -> Result<(), String>;
-    async fn store_account(&mut self, request: StoreAccountRequest) -> Result<(), String>;
+    async fn store_account(&mut self, request: ZeroizingStoreAccountRequest) -> Result<(), String>;
     async fn forget_account(&mut self) -> Result<(), String>;
     async fn get_account_identity(&mut self) -> Result<Option<String>, String>;
     async fn get_account_summary(&mut self) -> Result<Option<VpnAccountSummary>, String>;
@@ -682,7 +715,7 @@ impl SessionClient for RpcClient {
             .map_err(rpc_error)
     }
 
-    async fn store_account(&mut self, request: StoreAccountRequest) -> Result<(), String> {
+    async fn store_account(&mut self, request: ZeroizingStoreAccountRequest) -> Result<(), String> {
         // Never forward raw daemon or transport error details from account
         // commands: a recovery phrase must not be able to leak into logs,
         // events or UI state. Every failure maps to a fixed non-secret code.
@@ -916,7 +949,7 @@ async fn run_command<C: SessionClient>(
                         if !emit.send(BridgeEvent::CommandResult {
                             id,
                             command,
-                            result: Err("Request timed out".to_owned()),
+                            result: Err(REQUEST_TIMEOUT_CODE.to_owned()),
                         }) {
                             return CommandFlow::Shutdown;
                         }
@@ -1184,17 +1217,17 @@ async fn execute_command<C: SessionClient>(
         .await
         .map(|()| CommandOutput::Unit),
         Command::AddAccount(secret) => {
-            let request = StoreAccountRequest::Vpn {
-                mnemonic: secret.into_inner(),
-            };
+            let request = ZeroizingStoreAccountRequest::vpn(secret.into_inner());
             match rpc_timeout(timeout, "add account", client.store_account(request)).await {
                 Ok(()) => Ok(CommandOutput::Unit),
                 Err(CommandFailure::Timeout(what)) => Err(CommandFailure::Timeout(what)),
-                // Sanitize even if a client implementation returns a raw
-                // error string: nothing secret may reach trace/events/toasts.
-                Err(CommandFailure::Rpc(_)) => {
-                    Err(CommandFailure::Rpc(ACCOUNT_RPC_FAILED_CODE.to_owned()))
-                }
+                // Known fixed daemon account codes (invalid mnemonic, existing
+                // account, offline, ...) pass through so the UI can show the
+                // right message; unknown/raw strings are remapped so nothing
+                // secret can reach trace/events/toasts.
+                Err(CommandFailure::Rpc(err)) => Err(CommandFailure::Rpc(
+                    sanitize_account_error_code(&err).to_owned(),
+                )),
             }
         }
         Command::ForgetAccount => rpc_timeout(timeout, "forget device", client.forget_account())
@@ -1392,6 +1425,17 @@ mod tests {
         }
     }
 
+    /// Records when a cancelled `store_account` future drops its state.
+    struct CancellationMarker(Arc<Mutex<Vec<String>>>);
+
+    impl Drop for CancellationMarker {
+        fn drop(&mut self) {
+            if let Ok(mut calls) = self.0.lock() {
+                calls.push("store_account_cancelled".to_owned());
+            }
+        }
+    }
+
     struct FakeClient {
         events: Option<UnboundedReceiver<Result<TunnelEvent, String>>>,
         fail_config: bool,
@@ -1586,9 +1630,18 @@ mod tests {
             Ok(())
         }
 
-        async fn store_account(&mut self, request: StoreAccountRequest) -> Result<(), String> {
+        async fn store_account(
+            &mut self,
+            request: ZeroizingStoreAccountRequest,
+        ) -> Result<(), String> {
             if self.store_account_hang {
+                let marker = CancellationMarker(Arc::clone(&self.calls));
                 std::future::pending::<()>().await;
+                // Keeps both the marker and the zeroizing request alive
+                // across the await so timeout cancellation drops them here.
+                drop(marker);
+                drop(request);
+                return Ok(());
             }
             // Deliberately ignore the request contents: tests only record the
             // RPC method name, never the recovery phrase.
@@ -2130,12 +2183,87 @@ mod tests {
     }
 
     #[test]
+    fn known_store_account_error_code_passes_through_bridge() {
+        test_runtime().block_on(async {
+            let (emit, ui_rx, trace_log) = test_emitter_with_trace_log();
+            let (cmd_tx, mut cmd_rx) = unbounded_channel();
+            let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, _calls, _block, _started, _gate) = FakeClient::new(ev_rx, false);
+            fake.store_account_error = Some("account-invalid-mnemonic".to_owned());
+            let phrase = "dummy invalid phrase that must not leak";
+
+            let session = run_session(&emit, &mut cmd_rx, fake, Duration::from_millis(500));
+            tokio::pin!(session);
+            cmd_tx
+                .send(Outgoing {
+                    id: 1,
+                    command: Command::AddAccount(SecretMnemonic::new(phrase.to_owned())),
+                })
+                .unwrap();
+
+            let mut received = Vec::new();
+            drive_until(&mut session, || {
+                received.extend(ui_rx.try_iter());
+                received.iter().any(|event| {
+                    matches!(
+                        event,
+                        BridgeEvent::CommandResult {
+                            id: 1,
+                            result: Err(_),
+                            ..
+                        }
+                    )
+                })
+            })
+            .await;
+
+            let result = received
+                .iter()
+                .find_map(|event| match event {
+                    BridgeEvent::CommandResult {
+                        id: 1,
+                        result: Err(err),
+                        ..
+                    } => Some(err),
+                    _ => None,
+                })
+                .expect("daemon account error result");
+            assert_eq!(result, "account-invalid-mnemonic");
+            assert_ne!(result, ACCOUNT_RPC_FAILED_CODE);
+            for event in &received {
+                let debug = format!("{event:?}");
+                assert!(
+                    !debug.contains(phrase),
+                    "recovery phrase leaked into bridge event: {debug}"
+                );
+            }
+            let trace = trace_log.lock().unwrap().clone();
+            assert!(
+                trace
+                    .iter()
+                    .any(|line| line.contains("account-invalid-mnemonic")),
+                "known daemon account code should be traceable: {trace:?}"
+            );
+            for line in &trace {
+                assert!(
+                    !line.contains(phrase),
+                    "recovery phrase leaked into bridge trace: {line}"
+                );
+            }
+
+            drop(ev_tx);
+            drop(cmd_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut session).await;
+        });
+    }
+
+    #[test]
     fn add_account_timeout_tears_down_session_without_leaking_phrase() {
         test_runtime().block_on(async {
             let (emit, ui_rx, trace_log) = test_emitter_with_trace_log();
             let (cmd_tx, mut cmd_rx) = unbounded_channel();
             let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (mut fake, _calls, _block, _started, _gate) = FakeClient::new(ev_rx, false);
+            let (mut fake, calls, _block, _started, _gate) = FakeClient::new(ev_rx, false);
             fake.store_account_hang = true;
             let phrase = "dummy phrase held across add-account timeout";
 
@@ -2152,6 +2280,14 @@ mod tests {
                 .await
                 .expect("hung add-account RPC must time out");
             assert_eq!(end, SessionEnd::Reconnect);
+            assert!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|call| call == "store_account_cancelled"),
+                "timeout cancellation must drop the pending store_account future (and its zeroizing request)"
+            );
 
             let events: Vec<BridgeEvent> = ui_rx.try_iter().collect();
             let mut saw_timeout = false;
@@ -2162,7 +2298,7 @@ mod tests {
                     ..
                 } = event
                 {
-                    assert_eq!(err, "Request timed out");
+                    assert_eq!(err, REQUEST_TIMEOUT_CODE);
                     saw_timeout = true;
                 }
                 let debug = format!("{event:?}");
@@ -2199,6 +2335,21 @@ mod tests {
         let command_debug = format!("{command:?}");
         assert!(!command_debug.contains("dummy"));
         assert!(command_debug.contains("redacted"));
+    }
+
+    #[test]
+    fn account_error_sanitizer_passes_closed_set_and_remaps_unknown() {
+        for code in ACCOUNT_PASSTHROUGH_ERROR_CODES {
+            assert_eq!(sanitize_account_error_code(code), *code);
+        }
+        assert_eq!(
+            sanitize_account_error_code("raw store_account error: dummy phrase"),
+            ACCOUNT_RPC_FAILED_CODE
+        );
+        assert_eq!(
+            sanitize_account_error_code("Invalid mnemonic: dummy phrase"),
+            ACCOUNT_RPC_FAILED_CODE
+        );
     }
 
     #[test]

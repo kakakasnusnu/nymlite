@@ -17,7 +17,7 @@ use nym_vpn_lib_types::{
     NymVpnUsage, ParsedAccountLinks, PrivyDerivationMessage, Profile, QrUrl, RecentGateways,
     Socks5Settings, Socks5Status, SplitApp, SplitTunnelExcludedProcessList, StoreAccountRequest,
     StoredAccountMode, SystemMessage, TunnelEvent, TunnelState, TunnelType, VpnAccountSummary,
-    VpnServiceConfig, VpnServiceInfo,
+    VpnServiceConfig, VpnServiceInfo, ZeroizingStoreAccountRequest,
 };
 
 use crate::authorization_token::AuthorizationToken;
@@ -273,7 +273,11 @@ impl RpcClient {
     }
 
     pub async fn store_account(&self, request: StoreAccountRequest) -> Result<()> {
-        let response = self.inner.clone().store_account(request).await?;
+        let response = self
+            .inner
+            .clone()
+            .store_account(ZeroizingStoreAccountRequest::new(request))
+            .await?;
 
         if let Some(err) = response.error {
             Err(RpcError::new(InnerRpcError::AccountCommand(Arc::new(err))))

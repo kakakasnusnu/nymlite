@@ -14,7 +14,7 @@ use nym_vpn_lib_types::{
     LewesProtocolDetails, LewesProtocolDetailsData, ListGatewaysOptions, LogPath,
     NymNetworkDetails, NymVpnNetwork, Performance, QrPairingConfirmation, QrUrl, QuicClientOptions,
     SshClientOptions, StoreAccountRequest, SystemMessage, TlsClientOptions, UserAgent,
-    VpnServiceInfo,
+    VpnServiceInfo, ZeroizingStoreAccountRequest,
 };
 
 use crate::{
@@ -804,37 +804,48 @@ impl TryFrom<proto::StoreAccountRequest> for StoreAccountRequest {
     }
 }
 
+fn take_store_account_mnemonic(value: &mut StoreAccountRequest) -> proto::StoreAccountRequest {
+    let request = match value {
+        StoreAccountRequest::Vpn { mnemonic } => {
+            proto::store_account_request::Request::VpnAccountStore(proto::VpnAccountStoreRequest {
+                mnemonic: std::mem::take(mnemonic),
+            })
+        }
+        StoreAccountRequest::Decentralised { mnemonic } => {
+            proto::store_account_request::Request::DecentralisedAccountStore(
+                proto::DecentralisedAccountStoreRequest {
+                    mnemonic: std::mem::take(mnemonic),
+                },
+            )
+        }
+        StoreAccountRequest::Privy { mnemonic } => {
+            proto::store_account_request::Request::PrivyAccountStore(
+                proto::PrivyAccountStoreRequest {
+                    mnemonic: std::mem::take(mnemonic),
+                },
+            )
+        }
+    };
+
+    proto::StoreAccountRequest {
+        request: Some(request),
+    }
+}
+
 impl From<StoreAccountRequest> for proto::StoreAccountRequest {
     fn from(mut value: StoreAccountRequest) -> Self {
-        // Both request types are zeroize-on-drop; move each mnemonic into the
-        // proto message so the proto Drop impl owns zeroization from here on.
-        let request = match &mut value {
-            StoreAccountRequest::Vpn { mnemonic } => {
-                proto::store_account_request::Request::VpnAccountStore(
-                    proto::VpnAccountStoreRequest {
-                        mnemonic: std::mem::take(mnemonic),
-                    },
-                )
-            }
-            StoreAccountRequest::Decentralised { mnemonic } => {
-                proto::store_account_request::Request::DecentralisedAccountStore(
-                    proto::DecentralisedAccountStoreRequest {
-                        mnemonic: std::mem::take(mnemonic),
-                    },
-                )
-            }
-            StoreAccountRequest::Privy { mnemonic } => {
-                proto::store_account_request::Request::PrivyAccountStore(
-                    proto::PrivyAccountStoreRequest {
-                        mnemonic: std::mem::take(mnemonic),
-                    },
-                )
-            }
-        };
+        // Move each mnemonic into the proto message so the proto Drop impl owns
+        // zeroization from here on; the source strings become empty.
+        take_store_account_mnemonic(&mut value)
+    }
+}
 
-        proto::StoreAccountRequest {
-            request: Some(request),
-        }
+impl From<ZeroizingStoreAccountRequest> for proto::StoreAccountRequest {
+    fn from(mut value: ZeroizingStoreAccountRequest) -> Self {
+        // Take the mnemonic out of the zeroize-on-drop wrapper into the proto
+        // message; the wrapper's Drop then sees empty strings, and the proto
+        // Drop owns zeroization for the rest of the transport path.
+        take_store_account_mnemonic(value.request_mut())
     }
 }
 

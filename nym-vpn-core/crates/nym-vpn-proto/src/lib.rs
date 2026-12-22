@@ -48,6 +48,40 @@ pub mod rpc_client;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WatchingAllocator;
+    static WATCH_PTR: AtomicUsize = AtomicUsize::new(0);
+    static WATCH_LEN: AtomicUsize = AtomicUsize::new(0);
+    static WATCH_RESULT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe impl GlobalAlloc for WatchingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let watch_ptr = WATCH_PTR.load(Ordering::SeqCst);
+            if watch_ptr != 0
+                && watch_ptr == ptr as usize
+                && WATCH_LEN.load(Ordering::SeqCst) == layout.size()
+            {
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, layout.size()) };
+                let all_zero = bytes.iter().all(|byte| *byte == 0);
+                WATCH_RESULT.store(if all_zero { 1 } else { 2 }, Ordering::SeqCst);
+                WATCH_PTR.store(0, Ordering::SeqCst);
+            }
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: WatchingAllocator = WatchingAllocator;
 
     fn mnemonic_backing(request: &proto::StoreAccountRequest) -> (*const u8, usize) {
         match request.request.as_ref().expect("request set") {
@@ -63,15 +97,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proto_store_account_request_zeroizes_full_mnemonic_allocation() {
-        let mut request = proto::StoreAccountRequest {
+    fn vpn_request(phrase: &str) -> proto::StoreAccountRequest {
+        proto::StoreAccountRequest {
             request: Some(proto::store_account_request::Request::VpnAccountStore(
                 proto::VpnAccountStoreRequest {
-                    mnemonic: "dummy proto phrase alpha beta gamma".to_owned(),
+                    mnemonic: phrase.to_owned(),
                 },
             )),
-        };
+        }
+    }
+
+    #[test]
+    fn proto_store_account_request_zeroizes_full_mnemonic_allocation() {
+        let mut request = vpn_request("dummy proto phrase alpha beta gamma");
         let (ptr, capacity) = mnemonic_backing(&request);
         assert!(capacity > 0);
         assert!(std::mem::needs_drop::<proto::StoreAccountRequest>());
@@ -80,7 +118,24 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(ptr, capacity) };
         assert!(
             bytes.iter().all(|byte| *byte == 0),
-            "proto request drop path must zero the mnemonic backing allocation"
+            "proto request zeroize must clear the mnemonic backing allocation"
+        );
+    }
+
+    #[test]
+    fn dropping_proto_store_account_request_zeroizes_mnemonic_allocation() {
+        let request = vpn_request("dummy proto drop phrase alpha beta gamma");
+        let (ptr, capacity) = mnemonic_backing(&request);
+        assert!(capacity > 0);
+
+        WATCH_RESULT.store(0, Ordering::SeqCst);
+        WATCH_LEN.store(capacity, Ordering::SeqCst);
+        WATCH_PTR.store(ptr as usize, Ordering::SeqCst);
+        drop(request);
+        assert_eq!(
+            WATCH_RESULT.load(Ordering::SeqCst),
+            1,
+            "proto request Drop must zero the mnemonic backing allocation before deallocation"
         );
     }
 }
