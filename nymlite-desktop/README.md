@@ -4,12 +4,14 @@ Rust + egui rewrite of the NymLite desktop client. This workspace is separate
 from the legacy Tauri app in `../nym-vpn-app`, which stays runnable until the
 native shell reaches feature parity.
 
-**Status: Phase 2 (module split, command bridge, widget kit, Connect screen)
-complete.** The shell talks to the system `nym-vpnd` service over its
-named-pipe gRPC interface, renders the full Connect screen (route map, route
-cards, timer, mode toggle, live status) and sends UI commands (connect,
-disconnect, mode, node/config operations) to the daemon over the bridge
-command channel. Locations/Settings/Onboarding are Phase 2 placeholders.
+**Status: Phase 3 (Locations screen) complete.** The shell talks to the
+system `nym-vpnd` service over its named-pipe gRPC interface, renders the full
+Connect screen (route map, route cards, timer, mode toggle, live status) and
+the full Locations screen (Map/List views, search and gateway-class filters,
+map pan/zoom/dots/details rail, regions accordion, staged draft + Apply bar),
+and sends UI commands (connect, disconnect, mode, node/config operations) to
+the daemon over the bridge command channel. Settings/Onboarding remain Phase 2
+placeholders.
 
 ## Layout
 
@@ -24,14 +26,15 @@ crates/nymlite-app/
   src/bridge.rs               background Tokio thread <-> nym-vpnd RPC client,
                               command channel + events
   src/status.rs               daemon/tunnel status mapping + tooltip text
-  src/nodes.rs                node/tunnel/route helpers, exit rotation, tests
+  src/nodes.rs                node/tunnel/route helpers, exit rotation, locations
+                              selection/filter/region/draft helpers, tests
   src/flags.rs                baked country flag atlas
   src/icons.rs                vector icon set
   src/map.rs                  Web Mercator projection, viewport clamp/zoom/pan/
                               fit/animate, country triangulation + hit-testing
   src/theme.rs                NymLite dark palette (from nym-vpn-app/styles.css)
-  src/screens/                connect.rs (full) + locations/settings/onboarding
-                              placeholders
+  src/screens/                connect.rs (full) + locations.rs (full) +
+                              settings/onboarding placeholders
   src/widgets/                reusable widget kit (badges, buttons, inputs,
                               lists, popovers, segmented, toggles, tooltips)
   src/assets/mod.rs
@@ -276,6 +279,99 @@ Build/run in this worktree used `CARGO_TARGET_DIR='C:\ta-nymlite-w1'` from
   ticks once per second only on the visible Connect screen, and any other screen
   or disconnected state idles at 0% CPU.
 
+## Phase 3 gate results: Locations screen
+
+`src/screens/locations.rs` ports `nym-vpn-app/src/screens/Locations.tsx`
+onto the Phase 2 bridge and widget kit. Pure selection, region, filter and
+draft logic lives in `src/nodes.rs` so it can be unit-tested without egui.
+
+- **Page controls**: title/subtitle (Entry/Exit wording), right-aligned
+  Map/List and Entry/Exit segmented toggles (hop rightmost), search field,
+  Gateway class segmented filter
+  (`Any`/`Residential`/`Datacenter`), `?` HelpTip with the legacy ASN/class
+  text, Residential/Datacenter count chips over the unfiltered list, and an
+  error banner with Retry when no gateway list is loaded.
+- **Map view**: pan (drag), wheel zoom at cursor, double-click 1.8x zoom,
+  keyboard `+`/`-`/`0`/arrows, Automatic/Random pills, legend, zoom/Fit HUD
+  with percent readout, available-country highlighting, hover/selected
+  country outlines, class-colored country dots sized by gateway count,
+  loading/empty overlay with `Show all gateways`, and the persistent 380px
+  details rail (`Explore locations` empty state, country panel with flag,
+  whole-country pick, sub counts and close, region/gateway body, Apply bar).
+- **List view**: full-width scrollable country rows with expand chevron,
+  flag/name whole-country pick, Active/Staged badges, class-mix chips,
+  filtered count, inline region/gateway detail cards and the Apply bar footer.
+- **Regions**: gateways grouped by `location.region || city || "Other"`.
+  Header click only expands/collapses (expanded by default); a separate
+  target button stages the region. Exact US states (`US`, not `Other`, and
+  every unfiltered gateway in the group has `location.region == name`) use
+  the native daemon `Region` node. Every other region (non-US, city groups,
+  `Other`) resolves at Apply to a random gateway from the region's filtered
+  group (current class filter + search), pinned as a gateway with an
+  in-memory `ClientRegionMark { gateway_id, country_code, region }`; an empty
+  candidate list shows a warning notice and keeps the draft. While the active
+  gateway matches the mark, the region header and gateway row both show
+  Active.
+- **Draft + Apply**: country/dot, gateway row, region target and
+  Automatic/Random clicks only stage an in-memory `DraftState`; nothing is
+  sent to the daemon until Apply. The Apply bar shows the legacy selection
+  summary, Cancel, and Apply / Apply & reconnect (`connected`/`connecting`).
+  Entry/Exit hop switches or clicking the already-active hop clear the draft;
+  drafts survive Map↔List; failed applies restore the previous optimistic
+  config and keep the draft; bridge session reset restores in-flight config
+  and keeps the draft. Exit commands follow legacy order: explicit
+  gateway/random = node first then `SetExitClass(Any)`; automatic/country/
+  region = saved class first then node. Class changes are browse-only while
+  the exit is pinned or random. Nothing is persisted to disk this phase
+  (view mode, draft, exit-class preference and client region marks are
+  in-memory only).
+- **Repaints**: no timers or continuous animations on Locations. The spinner
+  schedules a 50 ms repaint only while the gateway list is loading; dots use
+  a static current ring (no CSS-style infinite ping); otherwise the screen
+  repaints only on input or bridge events.
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | 55/55 passed (bridge 10, app 6, map 5, nodes 19, status 8, flags 1, locations 6) |
+| `cargo fmt --check` | clean |
+| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\nymlite-desktop.exe` 8,411,648 bytes |
+| Unit coverage | selection keys/conversions, region grouping + US-state native detection (including Other/city fallback and mixed groups), class rules/search/filter/counts, dot class/size, draft staging/liveness, apply command ordering/summary, failed apply keeps draft + restores config, client region mark lifecycle, browse-only class filter, bridge reset rollback |
+| Idle repaint policy | no steady repaint: Locations has no timer/animation; only `loadingBlock` schedules 50 ms repaints, otherwise input/bridge events only |
+
+Build/test in this worktree used `CARGO_HOME='C:\ch'` and
+`CARGO_TARGET_DIR='C:\ta-nymlite-w2'` from `nymlite-desktop/`.
+
+### Phase 3 manual checks (UI, no screenshots)
+
+- Top bar Locations opens with Map selected, Exit hop default, search/class
+  controls, count chips and help tip; Map↔List and Entry↔Exit toggles update
+  the subtitle/selected states; clicking the already-active hop clears a
+  staged draft; a draft survives Map↔List.
+- Search by country name/code, city, region, gateway id/name or ASN filters
+  countries and gateway rows; class filter hides Unknown gateways under
+  Residential/Datacenter; counts stay unfiltered; clearing filters from the
+  empty-state button resets search and class to Any.
+- Map: drag pans, wheel zooms at cursor, double-click zooms 1.8x, `+`/`-`/
+  `0`/arrows work, zoom controls disable at limits, hover highlights
+  available countries, clicking a highlighted country or dot opens the rail
+  panel and stages the country, Automatic/Random pills stage and clear their
+  active state, Esc closes the rail panel (and list row detail in List view).
+- Rail/list regions: clicking a region header only collapses/expands; the
+  target button stages the region; US states apply as native Region nodes;
+  non-US/city/Other regions pick a random filtered gateway at Apply and show
+  Active on both region header and pinned gateway row while active; applying
+  a region with no matching filtered gateways warns and keeps the draft.
+- Apply bar appears only with a draft; Cancel clears it; disconnected shows
+  Apply, connected/connecting shows Apply & reconnect; Apply sends the
+  expected command order, success clears the draft and updates Active/Staged
+  state, failure shows a danger notice, restores the previous selection and
+  keeps the draft; class filter changes do not touch daemon flags while a
+  gateway/random exit is active (browse-only) and do while automatic/country/
+  region.
+- No disk persistence this phase: restarting the app resets view mode to Map,
+  exit-class preference to daemon config, and client region marks to none;
+  idle CPU remains 0% with no loading overlay.
+
 ## Manual check list
 
 Phase 0 map checks:
@@ -309,8 +405,9 @@ Phase 1 bridge checks (still open):
 
 ## Next phase
 
-Phase 2 (module split, widget kit, command bridge, Connect screen) is complete
-(see "Phase 2 gate results" above); this commit is the shared base for parallel
-Phase 3 (Locations) and Phase 4 (Settings + Onboarding) work. The bridge already
-exposes the settings/lockdown/auto-connect commands; Phase 4 adds account RPCs
-and the real Settings/Onboarding screens.
+Phase 3 (Locations screen) is complete (see "Phase 3 gate results" above).
+Phase 4 (Settings + Onboarding) remains: the bridge already exposes the
+settings/lockdown/auto-connect commands; Phase 4 adds account RPCs and the
+real Settings/Onboarding screens. Locations disk persistence (view mode,
+exit-class preference, client region marks) is intentionally deferred beyond
+this phase.

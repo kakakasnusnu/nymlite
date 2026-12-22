@@ -140,6 +140,7 @@ pub struct NymLiteApp {
     // Router
     pub screen: Screen,
     pub locations_hop: Hop,
+    pub locations_ui: crate::screens::locations::LocationsUi,
 
     // Daemon bridge and live daemon state
     pub bridge: Option<Bridge>,
@@ -257,6 +258,7 @@ impl NymLiteApp {
             diagnostics,
             screen: Screen::Connect,
             locations_hop: Hop::Exit,
+            locations_ui: Default::default(),
             bridge: Some(bridge),
             trace,
             daemon: None,
@@ -430,6 +432,7 @@ impl NymLiteApp {
         self.pending_gateways.clear();
         self.gateways_loading.clear();
         self.pending_recent = None;
+        crate::screens::locations::reset_pending(self);
     }
 
     fn cancel_refresh_state(&mut self) {
@@ -456,7 +459,7 @@ impl NymLiteApp {
         }
     }
 
-    fn mark_bridge_down(&mut self, reason: &str) {
+    pub(crate) fn mark_bridge_down(&mut self, reason: &str) {
         self.daemon = Some(DaemonState::Down(reason.to_owned()));
         self.reset_bridge_pending();
     }
@@ -477,7 +480,7 @@ impl NymLiteApp {
         self.ensure_recent(mode);
     }
 
-    fn ensure_gateways_for_mode(&mut self, mode: VpnMode) {
+    pub(crate) fn ensure_gateways_for_mode(&mut self, mode: VpnMode) {
         for gw_type in mode.gateway_types() {
             if self.gateways.contains_key(&gw_type) || self.gateways_loading.contains(&gw_type) {
                 continue;
@@ -532,6 +535,9 @@ impl NymLiteApp {
         command: &'static str,
         result: Result<CommandOutput, String>,
     ) {
+        if crate::screens::locations::handle_command_result(self, id, command, &result) {
+            return;
+        }
         if self.pending_connect == Some(id) {
             self.pending_connect = None;
             self.busy_connect = false;
@@ -613,6 +619,10 @@ impl NymLiteApp {
                         }
                         self.push_notice(NoticeKind::Danger, error);
                     } else {
+                        // Refresh is an exit selection without a region mark,
+                        // so it clears any client-side region origin like
+                        // legacy `selectNode`.
+                        self.locations_ui.client_regions.remove(&Hop::Exit);
                         self.record_exit(&pending.code);
                         self.push_notice(
                             NoticeKind::Info,
@@ -801,7 +811,7 @@ impl NymLiteApp {
         self.refresh_status();
     }
 
-    fn record_exit(&mut self, code: &str) {
+    pub(crate) fn record_exit(&mut self, code: &str) {
         nodes::record_exit_location(&mut self.exit_history, code, Self::now_ms());
     }
 
@@ -1472,7 +1482,7 @@ fn random_fraction() -> f32 {
     (nanos % 1_000_000) as f32 / 1_000_000.0
 }
 
-fn friendly_error(command: &str, err: &str) -> String {
+pub(crate) fn friendly_error(command: &str, err: &str) -> String {
     let trimmed = err.trim();
     if trimmed.is_empty() {
         return format!("{command} failed.");
@@ -1704,7 +1714,7 @@ pub fn full_view() -> MapView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc::Sender;
 
     use nym_vpn_lib_types::Location;
@@ -1738,7 +1748,7 @@ mod tests {
         }
     }
 
-    fn test_app(
+    pub(crate) fn test_app(
         config: VpnServiceConfig,
     ) -> (NymLiteApp, UnboundedReceiver<Outgoing>, Sender<BridgeEvent>) {
         let (bridge, commands, events) = test_bridge_channels();
@@ -1763,6 +1773,7 @@ mod tests {
             diagnostics: false,
             screen: Screen::Connect,
             locations_hop: Hop::Exit,
+            locations_ui: Default::default(),
             bridge: Some(bridge),
             trace: false,
             daemon: Some(DaemonState::Ok(DaemonInfo {
