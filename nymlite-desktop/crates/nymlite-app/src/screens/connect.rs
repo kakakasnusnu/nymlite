@@ -416,10 +416,10 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             // ── dock card ──────────────────────────────────────────────────
             painter.add(
                 Shadow {
-                    offset: [0, 22],
-                    blur: 60,
+                    offset: [0, 12],
+                    blur: 24,
                     spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 128),
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 }
                 .as_shape(card_rect, CornerRadius::same(theme::RADIUS_CARD)),
             );

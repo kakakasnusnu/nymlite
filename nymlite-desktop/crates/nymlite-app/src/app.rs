@@ -1830,10 +1830,10 @@ impl NymLiteApp {
                     .corner_radius(CornerRadius::same(theme::RADIUS))
                     .inner_margin(egui::Margin::symmetric(14, 11))
                     .shadow(egui::epaint::Shadow {
-                        offset: [0, 12],
-                        blur: 32,
+                        offset: [0, 8],
+                        blur: 16,
                         spread: 0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 100),
                     })
                     .show(ui, |ui| {
                         ui.set_max_width(660.0);
@@ -2065,6 +2065,12 @@ pub(crate) fn friendly_error(command: &str, err: &str) -> String {
 
 impl eframe::App for NymLiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Phase 5 hook: tray/menu actions, close-to-tray, quit handshake and
+        // the startup error screen run before the normal UI.
+        if crate::shell::before_update(self, ctx, _frame) {
+            return;
+        }
+
         let previous = self.updates.fetch_add(1, Ordering::Relaxed);
         if previous == 0 {
             println!(
@@ -2104,6 +2110,8 @@ impl eframe::App for NymLiteApp {
                 self.diagnostics_bar(ctx);
             }
             self.notice_toast(ctx);
+            // Phase 5 hook (bench early return)
+            crate::shell::after_update(self, ctx);
             return;
         }
 
@@ -2114,6 +2122,8 @@ impl eframe::App for NymLiteApp {
         if matches!(self.account, Some(AccountControllerState::LoggedOut)) {
             crate::screens::onboarding::show(self, ctx, now);
             self.notice_toast(ctx);
+            // Phase 5 hook (onboarding early return)
+            crate::shell::after_update(self, ctx);
             return;
         }
 
@@ -2143,6 +2153,20 @@ impl eframe::App for NymLiteApp {
             // own 1 Hz tick only while connected and visible.
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+
+        // Phase 5 hook
+        crate::shell::after_update(self, ctx);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Phase 5 hook: match the theme so the first painted frame and any
+        // resize exposure never flash the default light clear color.
+        theme::BG.to_normalized_gamma_f32()
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Phase 5 hook
+        crate::shell::shutdown();
     }
 }
 

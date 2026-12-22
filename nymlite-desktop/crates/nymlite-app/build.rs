@@ -1,7 +1,15 @@
 //! Mirrors the legacy backend's `vpnd_compat.toml` handling: the daemon
 //! version requirement is baked into the binary at compile time.
+//!
+//! Phase 5 also embeds the multi-size Windows application icon (the legacy
+//! `icon.ico`) into the executable via a small `windres` resource pass. A
+//! missing resource compiler is only a warning so unit tests still build on
+//! machines without MinGW binutils; this machine has Strawberry Perl's copy.
 
-use std::{env, fs, path::PathBuf};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn main() {
     let manifest_dir =
@@ -9,28 +17,105 @@ fn main() {
     let compat_file = manifest_dir.join("vpnd_compat.toml");
     println!("cargo:rerun-if-changed={}", compat_file.display());
 
-    let Ok(content) = fs::read_to_string(&compat_file) else {
+    if let Ok(content) = fs::read_to_string(&compat_file) {
+        let requirement = content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#'))
+            .find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == "version").then(|| value.trim().trim_matches('"'))
+            });
+
+        match requirement {
+            Some(req) if !req.is_empty() => println!("cargo:rustc-env=VPND_COMPAT_REQ={req}"),
+            _ => println!(
+                "cargo:warning=no version requirement found in `{}`; daemon version check disabled",
+                compat_file.display()
+            ),
+        }
+    } else {
         println!(
             "cargo:warning=failed to read `{}`; daemon version check disabled",
             compat_file.display()
         );
+    }
+
+    embed_icon(&manifest_dir);
+}
+
+/// Compiles `src/assets/shell/icon.ico` into a COFF resource and links it into
+/// the binary, so Explorer, the taskbar and Alt-Tab all see the multi-size
+/// NymLite icon. Falls back to a warning if `windres` is not installed.
+fn embed_icon(manifest_dir: &Path) {
+    let icon = manifest_dir.join("src/assets/shell/icon.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-changed=build.rs");
+
+    if !icon.is_file() {
+        println!(
+            "cargo:warning=app icon `{}` is missing; executable icon not embedded",
+            icon.display()
+        );
         return;
+    }
+
+    let target = match env::var("CARGO_CFG_TARGET_ARCH")
+        .unwrap_or_default()
+        .as_str()
+    {
+        "x86_64" => "pe-x86-64",
+        "x86" => "pe-i386",
+        other => {
+            println!(
+                "cargo:warning=no windres target mapping for `{other}`; executable icon not embedded"
+            );
+            return;
+        }
     };
 
-    let requirement = content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
-        .find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == "version").then(|| value.trim().trim_matches('"'))
-        });
+    let windres = env::var_os("WINDRES")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let bundled = PathBuf::from(r"C:\Strawberry\c\bin\windres.exe");
+            bundled.is_file().then_some(bundled)
+        })
+        .unwrap_or_else(|| PathBuf::from("windres"));
 
-    match requirement {
-        Some(req) if !req.is_empty() => println!("cargo:rustc-env=VPND_COMPAT_REQ={req}"),
-        _ => println!(
-            "cargo:warning=no version requirement found in `{}`; daemon version check disabled",
-            compat_file.display()
-        ),
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let rc_path = out_dir.join("nymlite-icon.rc");
+    let res_path = out_dir.join("nymlite-icon.res");
+    let icon_for_rc = icon.to_string_lossy().replace('\\', "/");
+    if let Err(err) = fs::write(&rc_path, format!("1 ICON \"{icon_for_rc}\"\n")) {
+        println!("cargo:warning=failed to write icon resource script: {err}");
+        return;
+    }
+
+    match Command::new(&windres)
+        .arg(format!("--target={target}"))
+        .arg("--input")
+        .arg(&rc_path)
+        .arg("--output")
+        .arg(&res_path)
+        .output()
+    {
+        Ok(output) if output.status.success() && res_path.is_file() => {
+            let res = res_path.to_string_lossy().replace('\\', "/");
+            println!("cargo:rustc-link-arg-bins={res}");
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            println!(
+                "cargo:warning=failed to compile app icon with {}: {}",
+                windres.display(),
+                stderr.trim()
+            );
+        }
+        Err(err) => {
+            println!(
+                "cargo:warning=windres ({}) unavailable for app icon: {err}",
+                windres.display()
+            );
+        }
     }
 }

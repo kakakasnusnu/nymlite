@@ -6,8 +6,9 @@
 //! badges, tooltips) and preserves the legacy three-card layout:
 //!
 //! - Connection: VPN mode, default exit class, Allow LAN, Enable IPv6, ad
-//!   blocking, conflict detection, bridge mode, plus the Phase 1b/Phase 4
-//!   lockdown mode and auto-connect daemon settings.
+//!   blocking, conflict detection and bridge mode.
+//! - Startup: Launch with Windows (HKCU Run, shell), Connect on startup
+//!   (daemon `auto_connect`) and Lockdown (daemon-enforced `lockdown_mode`).
 //! - Account: status badge, Refresh, Account ID + Copy, Traffic, Forget device.
 //! - About: app version, daemon version/network and the GPLv3 blurb.
 
@@ -21,7 +22,7 @@ use nym_vpn_lib_types::{
     NymVpnSubscriptionKind, NymVpnSubscriptionStatus, VpnAccountSummary, VpnServiceConfig,
 };
 
-use crate::app::NymLiteApp;
+use crate::app::{NoticeKind, NymLiteApp};
 use crate::bridge::{DaemonState, ExitClass};
 use crate::icons::{Icon, paint_icon};
 use crate::nodes::{self, VpnMode};
@@ -70,6 +71,7 @@ struct Snapshot {
     confirm_forget: bool,
     copy_label: &'static str,
     daemon: Option<DaemonState>,
+    launch_with_windows: bool,
 }
 
 enum Action {
@@ -82,6 +84,7 @@ enum Action {
     SetBridgeMode(BridgeMode),
     SetLockdownMode(bool),
     SetAutoConnect(bool),
+    SetLaunchWithWindows(bool),
     RefreshAccount,
     CopyAccountId(String),
     StartForget,
@@ -115,6 +118,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
         confirm_forget: app.account_ui.settings_ui.confirm_forget,
         copy_label: app.account_ui.settings_ui.copy_label,
         daemon: app.daemon.clone(),
+        launch_with_windows: crate::shell::launch_on_startup(),
     };
     let mut actions: Vec<Action> = Vec::new();
 
@@ -131,6 +135,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                     ui.set_width(grid_w);
                     page_head(ui);
                     connection_card(ui, grid_w, &snapshot, &mut actions);
+                    ui.add_space(18.0);
+                    startup_card(ui, grid_w, &snapshot, &mut actions);
                     ui.add_space(18.0);
                     account_card(ui, grid_w, &snapshot, &mut actions);
                     ui.add_space(18.0);
@@ -150,6 +156,11 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
             Action::SetBridgeMode(mode) => app.set_bridge_mode(mode),
             Action::SetLockdownMode(value) => app.set_lockdown_mode(value),
             Action::SetAutoConnect(value) => app.set_auto_connect(value),
+            Action::SetLaunchWithWindows(value) => {
+                if let Err(err) = crate::shell::set_launch_on_startup(value) {
+                    app.push_notice(NoticeKind::Danger, err);
+                }
+            }
             Action::RefreshAccount => app.refresh_account(),
             Action::CopyAccountId(text) => {
                 ctx.copy_text(text);
@@ -563,40 +574,46 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
                 }
             },
         );
+    });
+}
 
-        // Lockdown mode (Phase 1b daemon setting)
+/// Mullvad-style Startup surface: OS autostart in the per-user Run key,
+/// daemon auto-connect and daemon-enforced lockdown.
+fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<Action>) {
+    let config = &snapshot.config;
+    card(ui, "Startup", width, |ui| {
+        // Launch with Windows (HKCU Run key, handled by the shell module)
         row(
             ui,
             width,
             40.0,
             |ui| {
-                row_label(ui, "Lockdown mode");
+                row_label(ui, "Launch with Windows");
                 row_desc(
                     ui,
-                    "Keep the firewall blocking all traffic while the tunnel is down. When \
-                     off, traffic uses your normal connection while disconnected.",
+                    "Start NymLite automatically when you sign in to Windows. This uses \
+                     the current user's startup apps and can be removed at any time.",
                 );
             },
             |ui| {
                 if let Some(value) = toggle_control(
                     ui,
-                    config.lockdown_mode,
-                    "Lockdown mode",
-                    "Kill switch: block all non-tunnel traffic whenever the VPN is disconnected. \
-                     Toggling takes effect immediately on the VPN service.",
+                    snapshot.launch_with_windows,
+                    "Launch with Windows",
+                    "Start NymLite automatically when you sign in to Windows.",
                 ) {
-                    actions.push(Action::SetLockdownMode(value));
+                    actions.push(Action::SetLaunchWithWindows(value));
                 }
             },
         );
 
-        // Auto-connect
+        // Connect on startup (daemon auto_connect)
         row(
             ui,
             width,
             40.0,
             |ui| {
-                row_label(ui, "Auto-connect");
+                row_label(ui, "Connect on startup");
                 row_desc(
                     ui,
                     "Connect the tunnel automatically when the VPN service starts.",
@@ -606,10 +623,38 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
                 if let Some(value) = toggle_control(
                     ui,
                     config.auto_connect,
-                    "Auto-connect",
-                    "Automatically connect the tunnel when the VPN service starts or an account is added.",
+                    "Connect on startup",
+                    "Connect the tunnel automatically when the VPN service starts or an account is added.",
                 ) {
                     actions.push(Action::SetAutoConnect(value));
+                }
+            },
+        );
+
+        // Lockdown (daemon-enforced kill switch, including before the UI starts)
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Lockdown");
+                row_desc(
+                    ui,
+                    "Block all non-tunnel traffic whenever the VPN is disconnected, including \
+                     while NymLite is not running. When off, traffic uses your normal \
+                     connection while disconnected.",
+                );
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    config.lockdown_mode,
+                    "Lockdown",
+                    "Kill switch: block all non-tunnel traffic whenever the VPN is disconnected. \
+                     Enforced by the VPN service, so it stays active during startup and while \
+                     the app is closed.",
+                ) {
+                    actions.push(Action::SetLockdownMode(value));
                 }
             },
         );

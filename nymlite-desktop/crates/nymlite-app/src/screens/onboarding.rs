@@ -113,13 +113,11 @@ fn normalize_phrase(text: &str) -> String {
 }
 
 /// External-link hook corresponding to legacy `openExternal`
-/// (`nym-vpn-app/src/lib/open.ts`).
-///
-/// TODO(Phase 5): launch the system browser (e.g. ShellExecuteW /
-/// `open`/`xdg-open`) with the daemon-provided account URL. Until then the
-/// click surfaces the target as an informational notice.
+/// (`nym-vpn-app/src/lib/open.ts`). Opens the daemon-provided account URL in
+/// the system default browser through the Phase 5 shell, with strict
+/// `https://` validation.
 pub fn open_external(url: &str) -> String {
-    format!("Opening links in your browser arrives in Phase 5 ({url}).")
+    crate::shell::external::open_external(url)
 }
 
 fn busy_repaint_delay(busy: bool) -> Option<Duration> {
@@ -308,10 +306,10 @@ fn centered_card(ui: &mut Ui, add: impl FnOnce(&mut Ui, f32)) {
                     bottom: CARD_PAD_BOTTOM as i8,
                 })
                 .shadow(Shadow {
-                    offset: [0, 12],
-                    blur: 32,
+                    offset: [0, 8],
+                    blur: 16,
                     spread: 0,
-                    color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                    color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 110),
                 })
                 .show(ui, |ui| {
                     ui.set_width(content_w);
@@ -434,9 +432,9 @@ mod tests {
     }
 
     #[test]
-    fn external_link_placeholder_mentions_phase_five_and_target() {
-        let notice = open_external("https://example.invalid/sign-up");
-        assert!(notice.contains("Phase 5"));
-        assert!(notice.contains("https://example.invalid/sign-up"));
+    fn external_links_reject_non_https_without_echoing_target() {
+        let notice = open_external("javascript:alert(1)");
+        assert!(notice.contains("https://"));
+        assert!(!notice.contains("javascript"));
     }
 }

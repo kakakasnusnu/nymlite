@@ -1801,10 +1801,12 @@ dependencies = [
  "nym-vpn-lib-types",
  "nym-vpn-proto",
  "png",
+ "raw-window-handle",
  "semver",
  "time",
  "tokio",
  "tokio-stream",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
