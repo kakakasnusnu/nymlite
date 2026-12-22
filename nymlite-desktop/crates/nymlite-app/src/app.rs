@@ -2894,6 +2894,99 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn select_exit_class_delegates_browse_only_for_pinned_and_random() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Any;
+
+        app.config.as_mut().unwrap().exit_point = ExitPoint::Random;
+        app.select_exit_class(ExitClass::Residential);
+        assert_eq!(app.exit_class_pref, ExitClass::Residential);
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(app.locations_ui.pending_class.is_none());
+        assert!(
+            commands.try_recv().is_err(),
+            "random exit must be browse-only"
+        );
+
+        let valid = "11111111111111111111111111111111";
+        app.config.as_mut().unwrap().exit_point = ExitPoint::Gateway {
+            identity: nym_vpn_lib_types::NodeIdentity::from_base58_string(valid).unwrap(),
+        };
+        app.select_exit_class(ExitClass::Datacenter);
+        assert_eq!(app.exit_class_pref, ExitClass::Datacenter);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+        assert!(app.locations_ui.pending_class.is_none());
+        assert!(
+            commands.try_recv().is_err(),
+            "pinned exit must be browse-only"
+        );
+    }
+
+    #[test]
+    fn config_event_tracks_pending_class_change_without_clobbering_pref() {
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Any;
+        app.select_exit_class(ExitClass::Residential);
+        let request = commands.try_recv().expect("SetExitClass queued");
+        let pending_id = app.locations_ui.pending_class.as_ref().unwrap().id;
+        assert_eq!(pending_id, request.id);
+
+        let mut incoming = VpnServiceConfig::default();
+        incoming.exit_point = ExitPoint::Auto {
+            exclude_entry_point_country: false,
+            exclude_user_country: false,
+        };
+        incoming.residential_exit = false;
+        incoming.datacenter_exit = true;
+        events
+            .send(BridgeEvent::Config(Box::new(incoming)))
+            .unwrap();
+        app.pump_bridge();
+
+        assert_eq!(
+            app.exit_class_pref,
+            ExitClass::Residential,
+            "pending class change must keep the optimistic pref across a Config event"
+        );
+        assert!(app.config.as_ref().unwrap().datacenter_exit);
+        assert_eq!(
+            app.locations_ui.pending_class.as_ref().unwrap().id,
+            pending_id
+        );
+
+        app.handle_command_result(pending_id, "Set exit class", Ok(CommandOutput::Unit));
+        assert!(app.locations_ui.pending_class.is_none());
+        assert_eq!(app.exit_class_pref, ExitClass::Residential);
+    }
+
+    #[test]
+    fn reset_bridge_pending_restores_settings_pending_class_state() {
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Residential;
+        app.select_exit_class(ExitClass::Datacenter);
+        let _request = commands.try_recv().expect("SetExitClass queued");
+        assert_eq!(app.exit_class_pref, ExitClass::Datacenter);
+        assert!(app.config.as_ref().unwrap().datacenter_exit);
+        assert!(app.locations_ui.pending_class.is_some());
+
+        events
+            .send(BridgeEvent::Daemon(DaemonState::Down(
+                "daemon went down".to_owned(),
+            )))
+            .unwrap();
+        app.pump_bridge();
+
+        assert!(app.locations_ui.pending_class.is_none());
+        assert_eq!(
+            app.exit_class_pref,
+            ExitClass::Residential,
+            "bridge reset must restore the saved pref, not flags-derived Any"
+        );
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+    }
+
+    #[test]
     fn config_event_with_automatic_exit_updates_exit_class_pref() {
         let (mut app, _commands, events) = test_app(VpnServiceConfig::default());
         app.exit_class_pref = ExitClass::Any;

@@ -492,7 +492,7 @@ Secret handling guarantee:
 | --- | --- |
 | `cargo test` (pre-merge Phase 4 chain) | 75/75 passed (bridge 19, app 17, map 5, nodes 12, status 8, flags 1, onboarding 6, settings 7) |
 | `cargo fmt --check` | clean |
-| Core checks/tests | `cargo check -p nym-vpn-lib-types --features uniffi-bindings`, `cargo check -p nym-vpn-lib-uniffi` and `cargo check -p nym-vpnd` clean; `nym-vpn-lib-types` 37 passed; `nym-vpn-proto` 3 passed |
+| Core checks/tests | `cargo check -p nym-vpn-lib-types --features uniffi-bindings`, `cargo check -p nym-vpn-lib-uniffi` and `cargo check -p nym-vpnd` clean; `cargo test -p nym-vpn-lib-types --features nym-type-conversions,uniffi-bindings`: 37 passed; `cargo test -p nym-vpn-proto --features conversions`: 3 passed (plain `cargo test` without those features runs 28 and 2 because the extra tests are feature-gated) |
 | `cargo build --release` | clean; `C:\ta-nymlite-w3\release\nymlite-desktop.exe` 8,434,688 bytes |
 | Idle (`--idle 6 --trace`, daemon attached, disconnected) | 47 updates total: startup + one-time config/gateway snapshot, then no steady repaints until close |
 | Live lockdown + auto-connect bridge trace (running `nym-vpnd` v2026.18.1, Disconnected) | `Command::SetLockdownMode(true)` -> ok and `nym-vpnc lockdown get` = on; `SetAutoConnect(true)` -> ok and `nym-vpnc auto-connect get` = on; then both `false` -> ok and CLI = off/off; daemon left Disconnected, lockdown off, auto-connect off (no service stop/start/install) |
@@ -529,20 +529,26 @@ review-fix documentation above, and unifies exit-class selection on the
 revision-guarded `screens::locations::set_exit_class` path (Settings'
 `select_exit_class` delegates to it). `apply_config` treats an in-flight
 pending class change from that shared path as a pending ExitClass change when
-deciding whether to adopt daemon class flags.
+deciding whether to adopt daemon class flags. Pending class rollback captures
+and restores the saved `exit_class_pref` (not flags-derived class), and class
+changes are serialized with both a pending class RPC and an in-flight
+location apply.
 
 | Check | Result |
 | --- | --- |
-| `cargo test` (merged) | 99/99 passed (bridge 19, app 17, map 5, nodes 19, status 8, flags 1, locations 16, popovers 1, onboarding 6, settings 7) |
+| `cargo test` (merged + follow-up) | 106/106 passed (bridge 19, app 20, map 5, nodes 19, status 8, flags 1, locations 20, popovers 1, onboarding 6, settings 7) |
 | `cargo fmt --check` | clean |
 | `cargo build --release` | clean; `C:\ta-nymlite-w2\release\nymlite-desktop.exe` 8,766,976 bytes |
-| Core checks/tests | `cargo check -p nym-vpn-lib-types --features uniffi-bindings` and `cargo check -p nym-vpn-lib-uniffi` clean; `cargo test -p nym-vpn-lib-types -p nym-vpn-proto`: `nym-vpn-lib-types` 28 passed, `nym-vpn-proto` 2 passed |
+| Core checks/tests | `cargo check -p nym-vpn-lib-types --features uniffi-bindings`, `cargo check -p nym-vpn-lib-uniffi` and `cargo check -p nym-vpnd` clean; `cargo test -p nym-vpn-lib-types --features nym-type-conversions,uniffi-bindings`: 37 passed; `cargo test -p nym-vpn-proto --features conversions`: 3 passed (plain `cargo test` without those features runs 28 and 2 because the extra tests are feature-gated) |
 
 Reconciliation: 66 (Phase 3 chain) + 75 (Phase 4 chain) = 141, minus 42
 shared tests already present on both sides (bridge 10, app 6, map 5, nodes 12,
-status 8, flags 1) = 99 merged tests. No test was dropped or renamed; the
-overlapping exit-class behavior from both suites now runs through the single
-unified implementation.
+status 8, flags 1) = 99 merged tests. No test was dropped; the overlapping
+exit-class behavior from both suites now runs through the single unified
+implementation. The integration follow-up adds 7 tests (4 locations, 3 app)
+for saved-pref rollback, cross-phase class serialization, delegation
+browse-only behavior, config-event pending-class tracking, and bridge-reset
+class restoration = 106.
 
 Build/test in this merged worktree used `CARGO_HOME='C:\ch'` and
 `CARGO_TARGET_DIR='C:\ta-nymlite-w2'` from `nymlite-desktop/`.

@@ -68,6 +68,13 @@ pub struct PendingApply {
 #[derive(Debug, Clone)]
 pub struct PendingExitClass {
     pub id: RequestId,
+    /// Saved preference before the optimistic change. The pref can diverge
+    /// from daemon flags (e.g. rescued across random/pinned transitions), so
+    /// rollback must restore this exact value rather than derive it from flags.
+    pub prev_pref: ExitClass,
+    /// Preference being applied; used to reconcile with an authoritative
+    /// config event during a bridge reset.
+    pub desired: ExitClass,
     pub prev_residential: bool,
     pub prev_datacenter: bool,
     pub config_revision: u64,
@@ -184,6 +191,13 @@ pub fn apply_location(
     if app.locations_ui.pending_apply.is_some() {
         return;
     }
+    if app.locations_ui.pending_class.is_some() {
+        app.push_notice(
+            NoticeKind::Warn,
+            "Wait for the exit class change to finish.",
+        );
+        return;
+    }
     let Some(config) = app.config.as_ref() else {
         return;
     };
@@ -265,6 +279,19 @@ pub fn apply_location(
 /// random exits keep the preference client-side without touching daemon flags.
 /// Shared by the Locations class control and Settings' default exit class.
 pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
+    // Serialize class changes with an in-flight location apply (Settings and
+    // Locations share this path).
+    if app.locations_ui.pending_apply.is_some() {
+        app.push_notice(NoticeKind::Warn, "Wait for the location change to finish.");
+        return;
+    }
+    // Only one SetExitClass may be in flight; overlapping changes are ignored
+    // so a second request cannot overwrite the single pending slot and orphan
+    // the first optimistic update.
+    if app.locations_ui.pending_class.is_some() {
+        return;
+    }
+    let previous_pref = app.exit_class_pref;
     app.exit_class_pref = cls;
     let Some(config) = app.config.as_ref() else {
         return;
@@ -293,6 +320,8 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
         Some(id) => {
             app.locations_ui.pending_class = Some(PendingExitClass {
                 id,
+                prev_pref: previous_pref,
+                desired: cls,
                 prev_residential,
                 prev_datacenter,
                 config_revision,
@@ -303,7 +332,7 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
                 config.residential_exit = prev_residential;
                 config.datacenter_exit = prev_datacenter;
             }
-            app.exit_class_pref = nodes::exit_class_from_flags(prev_residential, prev_datacenter);
+            app.exit_class_pref = previous_pref;
             let text = crate::app::friendly_error("Set exit class", "Bridge unavailable");
             app.push_notice(NoticeKind::Danger, text);
             app.mark_bridge_down("The VPN service bridge is not running.");
@@ -411,8 +440,7 @@ pub fn handle_command_result(
                     config.residential_exit = pending.prev_residential;
                     config.datacenter_exit = pending.prev_datacenter;
                 }
-                app.exit_class_pref =
-                    nodes::exit_class_from_flags(pending.prev_residential, pending.prev_datacenter);
+                app.exit_class_pref = pending.prev_pref;
             }
             let text = crate::app::friendly_error(command, err);
             app.push_notice(NoticeKind::Danger, text);
@@ -511,20 +539,24 @@ pub fn reset_pending(app: &mut NymLiteApp) {
     if let Some(pending) = app.locations_ui.pending_apply.take() {
         restore_pending_apply_config(app, &pending);
     }
-    if let Some(pending) = app.locations_ui.pending_class.take()
-        && !config_superseded(app, pending.config_revision)
-    {
-        let mut restored = None;
-        if let Some(config) = app.config.as_mut() {
-            config.residential_exit = pending.prev_residential;
-            config.datacenter_exit = pending.prev_datacenter;
-            restored = Some(nodes::exit_class_from_flags(
-                pending.prev_residential,
-                pending.prev_datacenter,
-            ));
-        }
-        if let Some(cls) = restored {
-            app.exit_class_pref = cls;
+    if let Some(pending) = app.locations_ui.pending_class.take() {
+        if !config_superseded(app, pending.config_revision) {
+            if let Some(config) = app.config.as_mut() {
+                config.residential_exit = pending.prev_residential;
+                config.datacenter_exit = pending.prev_datacenter;
+            }
+            app.exit_class_pref = pending.prev_pref;
+        } else {
+            // A newer authoritative config event arrived while the class RPC
+            // was in flight: keep its flags, but only keep the optimistic pref
+            // when that incoming filtered config actually reflects it.
+            let reflects_pending = app.config.as_ref().is_some_and(|config| {
+                nodes::exit_uses_class_filter(&config.exit_point)
+                    && nodes::exit_class_from_config(config) == pending.desired
+            });
+            if !reflects_pending {
+                app.exit_class_pref = pending.prev_pref;
+            }
         }
     }
 }
@@ -4088,7 +4120,7 @@ mod tests {
     }
 
     #[test]
-    fn class_toggle_during_in_flight_apply_rolls_back_both_and_keeps_draft_live() {
+    fn class_toggle_during_in_flight_apply_is_blocked_and_draft_stays_live() {
         let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
         let draft = DraftState {
             hop: Hop::Exit,
@@ -4111,14 +4143,21 @@ mod tests {
             ExitPoint::Country { .. }
         ));
 
-        // Race: toggle the class in place while the apply RPC is in flight.
+        // Class toggles are serialized with the in-flight apply: blocked with
+        // a notice, no command queued, no optimistic flag mutation and no
+        // pending_class overwrite.
         set_exit_class(&mut app, ExitClass::Residential);
-        assert!(app.config.as_ref().unwrap().residential_exit);
-        let class_id = app.locations_ui.pending_class.as_ref().unwrap().id;
+        assert!(drain_commands(&mut commands).is_empty());
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+        assert!(app.locations_ui.pending_class.is_none());
+        assert_eq!(
+            app.notice.as_ref().map(|n| n.text.as_str()),
+            Some("Wait for the location change to finish.")
+        );
         let revision = app.config_revision();
 
-        // Both commands fail: the in-place flag change is not authoritative,
-        // so the apply rollback must still restore the exit point.
+        // Apply failure still restores the exit point and keeps the draft.
         assert!(handle_command_result(
             &mut app,
             apply_id,
@@ -4130,19 +4169,13 @@ mod tests {
             app.config.as_ref().unwrap().exit_point,
             ExitPoint::Auto { .. }
         ));
-        assert!(handle_command_result(
-            &mut app,
-            class_id,
-            "Set exit class",
-            &Err("class failed".to_owned())
-        ));
         assert!(!app.config.as_ref().unwrap().residential_exit);
         assert!(!app.config.as_ref().unwrap().datacenter_exit);
         assert_eq!(app.exit_class_pref, ExitClass::Any);
         let active_key = LocationNode::from_exit(&app.config.as_ref().unwrap().exit_point).key();
         assert!(
             draft.is_live(Hop::Exit, Some(&active_key), None),
-            "draft must stay live after both failures"
+            "draft must stay live after the failed apply"
         );
         assert_eq!(app.locations_ui.draft, Some(draft));
         assert!(app.notice.is_some());
@@ -4247,6 +4280,156 @@ mod tests {
         assert_eq!(app.locations_ui.client_regions.get(&Hop::Exit), Some(&mark));
         assert!(app.locations_ui.draft.is_some());
         assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn exit_class_failure_restores_saved_pref_when_flags_differ() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        // Saved preference can diverge from daemon flags after returning from
+        // a random/pinned exit; rollback must restore the saved pref exactly.
+        app.exit_class_pref = ExitClass::Residential;
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+
+        set_exit_class(&mut app, ExitClass::Datacenter);
+        assert_eq!(app.exit_class_pref, ExitClass::Datacenter);
+        assert!(app.config.as_ref().unwrap().datacenter_exit);
+        let request = commands.try_recv().expect("SetExitClass queued");
+        assert!(matches!(
+            request.command,
+            Command::SetExitClass(ExitClass::Datacenter)
+        ));
+
+        assert!(handle_command_result(
+            &mut app,
+            request.id,
+            "Set exit class",
+            &Err("boom".to_owned())
+        ));
+        assert_eq!(
+            app.exit_class_pref,
+            ExitClass::Residential,
+            "failed class change must restore the saved pref, not flags-derived Any"
+        );
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+        assert!(app.locations_ui.pending_class.is_none());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn exit_class_bridge_unavailable_restores_saved_pref() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Residential;
+        app.bridge = None;
+
+        set_exit_class(&mut app, ExitClass::Datacenter);
+        assert_eq!(
+            app.exit_class_pref,
+            ExitClass::Residential,
+            "bridge-unavailable rollback must restore the saved pref"
+        );
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+        assert!(app.locations_ui.pending_class.is_none());
+        assert!(drain_commands(&mut commands).is_empty());
+        assert!(matches!(
+            app.notice.as_ref().map(|n| n.kind),
+            Some(NoticeKind::Danger)
+        ));
+        assert!(matches!(
+            app.daemon,
+            Some(crate::bridge::DaemonState::Down(_))
+        ));
+    }
+
+    #[test]
+    fn settings_exit_class_blocked_while_location_apply_in_flight() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Any;
+        apply_location(
+            &mut app,
+            Hop::Exit,
+            LocationNode::Country { code: "DE".into() },
+            None,
+        );
+        let _ = drain_commands(&mut commands);
+        let apply_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+
+        app.select_exit_class(ExitClass::Datacenter);
+        assert!(
+            drain_commands(&mut commands).is_empty(),
+            "no class command may be sent during a location apply"
+        );
+        assert!(app.locations_ui.pending_class.is_none());
+        assert_eq!(app.exit_class_pref, ExitClass::Any);
+        assert_eq!(
+            app.locations_ui.pending_apply.as_ref().unwrap().current_id,
+            apply_id
+        );
+        assert_eq!(
+            app.notice.as_ref().map(|n| n.text.as_str()),
+            Some("Wait for the location change to finish.")
+        );
+    }
+
+    #[test]
+    fn overlapping_exit_class_changes_are_ignored_and_first_failure_rolls_back() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Residential;
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+
+        app.select_exit_class(ExitClass::Datacenter);
+        let first = commands.try_recv().expect("SetExitClass queued");
+        assert!(matches!(
+            first.command,
+            Command::SetExitClass(ExitClass::Datacenter)
+        ));
+        let first_id = app.locations_ui.pending_class.as_ref().unwrap().id;
+        assert_eq!(first_id, first.id);
+
+        // Second rapid change while the first is pending is ignored.
+        app.select_exit_class(ExitClass::Residential);
+        assert!(drain_commands(&mut commands).is_empty());
+        assert_eq!(
+            app.locations_ui.pending_class.as_ref().unwrap().id,
+            first_id
+        );
+        assert_eq!(app.exit_class_pref, ExitClass::Datacenter);
+        assert!(app.config.as_ref().unwrap().datacenter_exit);
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+
+        // A location apply is also blocked while the class change is pending.
+        let notice_before = app.notice.clone();
+        apply_location(
+            &mut app,
+            Hop::Exit,
+            LocationNode::Country { code: "DE".into() },
+            None,
+        );
+        assert!(drain_commands(&mut commands).is_empty());
+        assert!(app.locations_ui.pending_apply.is_none());
+        assert_eq!(
+            app.locations_ui.pending_class.as_ref().unwrap().id,
+            first_id
+        );
+        assert_ne!(
+            app.notice.as_ref().map(|n| &n.text),
+            notice_before.as_ref().map(|n| &n.text)
+        );
+
+        // The first failure rolls back exactly the first optimistic change.
+        assert!(handle_command_result(
+            &mut app,
+            first_id,
+            "Set exit class",
+            &Err("boom".to_owned())
+        ));
+        assert!(app.locations_ui.pending_class.is_none());
+        assert_eq!(app.exit_class_pref, ExitClass::Residential);
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
     }
 
     #[test]
