@@ -11,14 +11,15 @@
 //! Apply is pressed. Failures restore the previous daemon config and keep the
 //! draft so the user can retry or cancel.
 
-use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Margin, PointerButton,
     Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
-use nym_vpn_lib_types::{EntryPoint, ExitPoint, Gateway, GatewayType, Score, TunnelState};
+use nym_vpn_lib_types::{
+    EntryPoint, ExitPoint, Gateway, GatewayType, Score, TunnelState, VpnServiceConfig,
+};
 
 use crate::app::{NoticeKind, NymLiteApp};
 use crate::bridge::{Command, CommandOutput, ExitClass, RequestId};
@@ -48,11 +49,22 @@ pub struct PendingApply {
     pub hop: Hop,
     pub node: LocationNode,
     pub region_mark: Option<ClientRegionMark>,
-    pub ids: Vec<RequestId>,
+    /// Request currently in flight; the next command is only sent after it
+    /// succeeds so a failure aborts the chain like legacy `selectNode`.
+    pub current_id: RequestId,
+    pub in_flight: ApplyCommand,
+    pub remaining: VecDeque<ApplyCommand>,
+    pub node_committed: bool,
     pub prev_entry: EntryPoint,
     pub prev_exit: ExitPoint,
     pub prev_residential: bool,
     pub prev_datacenter: bool,
+    /// Config snapshot right after the optimistic update, plus the identity of
+    /// the config allocation. `apply_config` replaces the box on every
+    /// authoritative `BridgeEvent::Config`, so either difference means a newer
+    /// daemon config must not be clobbered by rollback.
+    pub optimistic_config: Box<VpnServiceConfig>,
+    pub config_identity: usize,
     pub error: Option<String>,
 }
 
@@ -61,6 +73,8 @@ pub struct PendingExitClass {
     pub id: RequestId,
     pub prev_residential: bool,
     pub prev_datacenter: bool,
+    pub optimistic_config: Box<VpnServiceConfig>,
+    pub config_identity: usize,
 }
 
 /// In-memory Locations state (no disk persistence this phase). Owned by the
@@ -79,6 +93,11 @@ pub struct LocationsUi {
     pub pending_apply: Option<PendingApply>,
     pub pending_class: Option<PendingExitClass>,
     pub last_hop: Option<Hop>,
+    /// Bumped when the daemon gateway list changes (or its slice identity
+    /// changes) so derived country groups/counts are recomputed only then.
+    gateway_generation: u64,
+    last_gateway_list: Option<(usize, usize)>,
+    derived: DerivedGroups,
 }
 
 impl Default for LocationsUi {
@@ -96,14 +115,57 @@ impl Default for LocationsUi {
             pending_apply: None,
             pending_class: None,
             last_hop: None,
+            gateway_generation: 0,
+            last_gateway_list: None,
+            derived: DerivedGroups::default(),
         }
+    }
+}
+
+impl LocationsUi {
+    fn invalidate_gateways(&mut self) {
+        self.gateway_generation = self.gateway_generation.wrapping_add(1);
+    }
+
+    fn note_gateway_list(&mut self, gateways: &[Gateway]) {
+        let signature = (gateways.as_ptr() as usize, gateways.len());
+        if self.last_gateway_list != Some(signature) {
+            self.last_gateway_list = Some(signature);
+            self.invalidate_gateways();
+        }
+    }
+}
+
+fn config_identity(app: &NymLiteApp) -> usize {
+    app.config
+        .as_ref()
+        .map(|config| (&**config as *const VpnServiceConfig) as usize)
+        .unwrap_or(0)
+}
+
+/// True when a newer authoritative `BridgeEvent::Config` has replaced or
+/// changed the optimistic snapshot since the request started.
+fn config_superseded(app: &NymLiteApp, identity: usize, optimistic: &VpnServiceConfig) -> bool {
+    match app.config.as_ref() {
+        Some(config) => config_identity(app) != identity || config.as_ref() != optimistic,
+        None => true,
+    }
+}
+
+fn apply_command_to_bridge(command: ApplyCommand) -> Command {
+    match command {
+        ApplyCommand::SetEntryPoint(point) => Command::SetEntryPoint(point),
+        ApplyCommand::SetExitPoint(point) => Command::SetExitPoint(point),
+        ApplyCommand::SetExitClass(class) => Command::SetExitClass(class),
     }
 }
 
 // ── app-level hooks (called from app.rs) ────────────────────────────────────
 
-/// Sends the ordered daemon commands for a staged selection. Optimistically
-/// updates the local config like legacy `selectNode`; failures restore it.
+/// Sends the ordered daemon commands for a staged selection one at a time.
+/// Optimistically updates the local config like legacy `selectNode`; the
+/// second command is only sent after the first succeeds, and failures restore
+/// the previous config unless a newer authoritative config event arrived.
 pub fn apply_location(
     app: &mut NymLiteApp,
     hop: Hop,
@@ -148,28 +210,18 @@ pub fn apply_location(
             }
         }
     }
+    let optimistic_config = app.config.as_ref().expect("config checked above").clone();
+    let identity = config_identity(app);
 
-    let mut ids = Vec::with_capacity(commands.len());
-    let mut send_failed = app.bridge.is_none();
-    if !send_failed {
-        let bridge = app.bridge.as_ref().expect("bridge checked above");
-        for command in commands {
-            let command = match command {
-                ApplyCommand::SetEntryPoint(point) => Command::SetEntryPoint(point),
-                ApplyCommand::SetExitPoint(point) => Command::SetExitPoint(point),
-                ApplyCommand::SetExitClass(class) => Command::SetExitClass(class),
-            };
-            match bridge.send(command) {
-                Some(id) => ids.push(id),
-                None => {
-                    send_failed = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    if send_failed {
+    let mut commands = commands.into_iter();
+    let Some(first) = commands.next() else {
+        return;
+    };
+    let first_id = app
+        .bridge
+        .as_ref()
+        .and_then(|bridge| bridge.send(apply_command_to_bridge(first.clone())));
+    let Some(first_id) = first_id else {
         if let Some(config) = app.config.as_mut() {
             config.entry_point = prev_entry;
             config.exit_point = prev_exit;
@@ -180,18 +232,23 @@ pub fn apply_location(
         app.push_notice(NoticeKind::Danger, text);
         app.mark_bridge_down("The VPN service bridge is not running.");
         return;
-    }
+    };
 
     app.locations_ui.applying = true;
     app.locations_ui.pending_apply = Some(PendingApply {
         hop,
         node,
         region_mark,
-        ids,
+        current_id: first_id,
+        in_flight: first,
+        remaining: commands.collect(),
+        node_committed: false,
         prev_entry,
         prev_exit,
         prev_residential,
         prev_datacenter,
+        optimistic_config,
+        config_identity: identity,
         error: None,
     });
 }
@@ -218,6 +275,8 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
         config.residential_exit = residential;
         config.datacenter_exit = datacenter;
     }
+    let optimistic_config = app.config.as_ref().expect("config checked above").clone();
+    let identity = config_identity(app);
     let id = app
         .bridge
         .as_ref()
@@ -228,6 +287,8 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
                 id,
                 prev_residential,
                 prev_datacenter,
+                optimistic_config,
+                config_identity: identity,
             });
         }
         None => {
@@ -243,6 +304,63 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
     }
 }
 
+fn restore_pending_apply_config(app: &mut NymLiteApp, pending: &PendingApply) {
+    if config_superseded(app, pending.config_identity, &pending.optimistic_config) {
+        return;
+    }
+    if let Some(config) = app.config.as_mut() {
+        config.entry_point = pending.prev_entry.clone();
+        config.exit_point = pending.prev_exit.clone();
+        config.residential_exit = pending.prev_residential;
+        config.datacenter_exit = pending.prev_datacenter;
+    }
+}
+
+fn finish_pending_apply(app: &mut NymLiteApp, pending: PendingApply) {
+    app.locations_ui.applying = false;
+    if let Some(error) = pending.error.as_ref() {
+        restore_pending_apply_config(app, &pending);
+        // The pin command may have succeeded even though the follow-up class
+        // command failed; keep the client region origin so the region shows
+        // Active once the authoritative config reflects the pin.
+        if pending.node_committed
+            && let Some(mark) = &pending.region_mark
+        {
+            app.locations_ui
+                .client_regions
+                .insert(pending.hop, mark.clone());
+        }
+        app.push_notice(NoticeKind::Danger, error.clone());
+        // Draft is preserved so the user can retry or cancel.
+        return;
+    }
+    match &pending.region_mark {
+        Some(mark) => {
+            app.locations_ui
+                .client_regions
+                .insert(pending.hop, mark.clone());
+        }
+        None => {
+            app.locations_ui.client_regions.remove(&pending.hop);
+        }
+    }
+    if pending.hop == Hop::Exit {
+        let gw_type = app.mode().gateway_type(Hop::Exit);
+        let view = nodes::resolve_location(&pending.node, app.gateways_for(gw_type));
+        if let Some(code) = view.country_code.clone() {
+            app.record_exit(&code);
+        }
+    }
+    if app
+        .locations_ui
+        .draft
+        .as_ref()
+        .is_some_and(|draft| draft.hop == pending.hop)
+    {
+        app.locations_ui.draft = None;
+    }
+}
+
 /// Handles command results for pending location applies and class changes.
 /// Returns `true` when the result belonged to one of them.
 pub fn handle_command_result(
@@ -252,6 +370,12 @@ pub fn handle_command_result(
     result: &Result<CommandOutput, String>,
 ) -> bool {
     let mut handled = false;
+
+    if matches!(result, Ok(CommandOutput::Gateways { .. })) {
+        // app.rs inserts the new list right after this hook returns; bump the
+        // generation now so the next frame re-derives country groups.
+        app.locations_ui.invalidate_gateways();
+    }
 
     if app
         .locations_ui
@@ -265,9 +389,11 @@ pub fn handle_command_result(
             .take()
             .expect("pending class checked above");
         if let Err(err) = result {
-            if let Some(config) = app.config.as_mut() {
-                config.residential_exit = pending.prev_residential;
-                config.datacenter_exit = pending.prev_datacenter;
+            if !config_superseded(app, pending.config_identity, &pending.optimistic_config) {
+                if let Some(config) = app.config.as_mut() {
+                    config.residential_exit = pending.prev_residential;
+                    config.datacenter_exit = pending.prev_datacenter;
+                }
                 app.exit_class_pref =
                     nodes::exit_class_from_flags(pending.prev_residential, pending.prev_datacenter);
             }
@@ -281,67 +407,77 @@ pub fn handle_command_result(
         .locations_ui
         .pending_apply
         .as_ref()
-        .is_some_and(|pending| pending.ids.contains(&id));
+        .is_some_and(|pending| pending.current_id == id);
     if is_apply {
-        let finished = {
+        let mut follow_up: Option<ApplyCommand> = None;
+        let mut complete = false;
+        let mut finished: Option<PendingApply> = None;
+        let mut bridge_down = false;
+        {
             let pending = app
                 .locations_ui
                 .pending_apply
                 .as_mut()
                 .expect("pending apply checked above");
-            if let Some(pos) = pending.ids.iter().position(|pending_id| *pending_id == id) {
-                pending.ids.remove(pos);
-            }
-            if let Err(err) = result
-                && pending.error.is_none()
-            {
-                pending.error = Some(crate::app::friendly_error(command, err));
-            }
-            pending.ids.is_empty()
-        };
-        if finished {
-            let pending = app
-                .locations_ui
-                .pending_apply
-                .take()
-                .expect("pending apply exists while finishing");
-            app.locations_ui.applying = false;
-            if let Some(error) = pending.error {
-                if let Some(config) = app.config.as_mut() {
-                    config.entry_point = pending.prev_entry;
-                    config.exit_point = pending.prev_exit;
-                    config.residential_exit = pending.prev_residential;
-                    config.datacenter_exit = pending.prev_datacenter;
-                }
-                app.push_notice(NoticeKind::Danger, error);
-                // Draft is preserved so the user can retry or cancel.
-            } else {
-                match &pending.region_mark {
-                    Some(mark) => {
-                        app.locations_ui
-                            .client_regions
-                            .insert(pending.hop, mark.clone());
+            match result {
+                Ok(_) => {
+                    if matches!(
+                        pending.in_flight,
+                        ApplyCommand::SetExitPoint(_) | ApplyCommand::SetEntryPoint(_)
+                    ) {
+                        pending.node_committed = true;
                     }
-                    None => {
-                        app.locations_ui.client_regions.remove(&pending.hop);
+                    if let Some(next) = pending.remaining.pop_front() {
+                        follow_up = Some(next);
+                    } else {
+                        complete = true;
                     }
                 }
-                if pending.hop == Hop::Exit {
-                    let gw_type = app.mode().gateway_type(Hop::Exit);
-                    let view = nodes::resolve_location(&pending.node, app.gateways_for(gw_type));
-                    if let Some(code) = view.country_code.clone() {
-                        app.record_exit(&code);
-                    }
-                }
-                if app
-                    .locations_ui
-                    .draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.hop == pending.hop)
-                {
-                    app.locations_ui.draft = None;
+                Err(err) => {
+                    pending.remaining.clear();
+                    pending.error = Some(crate::app::friendly_error(command, err));
+                    complete = true;
                 }
             }
+        }
+        if complete {
+            finished = app.locations_ui.pending_apply.take();
+        }
+
+        if let Some(next) = follow_up {
+            let next_id = app
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.send(apply_command_to_bridge(next.clone())));
+            match next_id {
+                Some(next_id) => {
+                    if let Some(pending) = app.locations_ui.pending_apply.as_mut() {
+                        pending.current_id = next_id;
+                        pending.in_flight = next;
+                    }
+                }
+                None => {
+                    let mut pending = app
+                        .locations_ui
+                        .pending_apply
+                        .take()
+                        .expect("pending apply exists when follow-up send fails");
+                    pending.remaining.clear();
+                    pending.error = Some(crate::app::friendly_error(
+                        "Set location",
+                        "Bridge unavailable",
+                    ));
+                    bridge_down = true;
+                    finished = Some(pending);
+                }
+            }
+        }
+
+        if let Some(pending) = finished {
+            finish_pending_apply(app, pending);
+        }
+        if bridge_down {
+            app.mark_bridge_down("The VPN service bridge is not running.");
         }
         handled = true;
     }
@@ -353,15 +489,12 @@ pub fn handle_command_result(
 /// restoring the pre-apply config while keeping the staged draft.
 pub fn reset_pending(app: &mut NymLiteApp) {
     app.locations_ui.applying = false;
-    if let Some(pending) = app.locations_ui.pending_apply.take()
-        && let Some(config) = app.config.as_mut()
-    {
-        config.entry_point = pending.prev_entry;
-        config.exit_point = pending.prev_exit;
-        config.residential_exit = pending.prev_residential;
-        config.datacenter_exit = pending.prev_datacenter;
+    if let Some(pending) = app.locations_ui.pending_apply.take() {
+        restore_pending_apply_config(app, &pending);
     }
-    if let Some(pending) = app.locations_ui.pending_class.take() {
+    if let Some(pending) = app.locations_ui.pending_class.take()
+        && !config_superseded(app, pending.config_identity, &pending.optimistic_config)
+    {
         let mut restored = None;
         if let Some(config) = app.config.as_mut() {
             config.residential_exit = pending.prev_residential;
@@ -394,9 +527,139 @@ enum Action {
 struct CountryGroup {
     code: String,
     name: String,
-    all: Vec<Gateway>,
-    filtered: Vec<Gateway>,
+    /// Indices into the current gateway slice, sorted by performance score.
+    all: Vec<usize>,
+    /// Indices matching the current class filter/search (same order as `all`).
+    filtered: Vec<usize>,
     point: Option<Pos2>,
+    /// Class counts over `filtered`, computed once when the groups are derived.
+    counts: ClassCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeriveKey {
+    generation: u64,
+    mode: VpnMode,
+    hop: Hop,
+    pref: ExitClass,
+    query: String,
+}
+
+#[derive(Default)]
+struct DerivedGroups {
+    key: Option<DeriveKey>,
+    groups: Vec<CountryGroup>,
+    available_codes: HashSet<String>,
+    totals: ClassCounts,
+    computations: u64,
+}
+
+impl DerivedGroups {
+    fn update(
+        &mut self,
+        key: DeriveKey,
+        gateways: &[Gateway],
+        mixnet: bool,
+    ) -> (&[CountryGroup], &HashSet<String>, ClassCounts) {
+        if self.key.as_ref() != Some(&key) {
+            let derived = derive_groups(gateways, mixnet, key.pref, &key.query);
+            self.groups = derived.groups;
+            self.available_codes = derived.available_codes;
+            self.totals = derived.totals;
+            self.computations += 1;
+            self.key = Some(key);
+        }
+        (&self.groups, &self.available_codes, self.totals)
+    }
+
+    #[cfg(test)]
+    fn computations(&self) -> u64 {
+        self.computations
+    }
+}
+
+struct DerivedGroupsResult {
+    groups: Vec<CountryGroup>,
+    available_codes: HashSet<String>,
+    totals: ClassCounts,
+}
+
+/// Derives sorted country groups, filtered indices and counts. Gateways are
+/// borrowed from the daemon list (only indices are stored) and the query is
+/// already normalized lowercase.
+fn derive_groups(
+    gateways: &[Gateway],
+    mixnet: bool,
+    pref: ExitClass,
+    query_lower: &str,
+) -> DerivedGroupsResult {
+    let mut by_country: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, gw) in gateways.iter().enumerate() {
+        if let Some(code) = nodes::gateway_country_code(gw) {
+            by_country
+                .entry(code.to_ascii_uppercase())
+                .or_default()
+                .push(index);
+        }
+    }
+    let mut groups = Vec::with_capacity(by_country.len());
+    for (code, mut all) in by_country {
+        all.sort_by(|&a, &b| {
+            let ra = nodes::score_rank(nodes::gateway_score(&gateways[a], mixnet));
+            let rb = nodes::score_rank(nodes::gateway_score(&gateways[b], mixnet));
+            rb.cmp(&ra)
+        });
+        let name = nodes::country_name(&code);
+        let country_ok = nodes::country_matches_lower(&name, &code, query_lower);
+        let filtered: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let gw = &gateways[index];
+                nodes::matches_filter(nodes::gateway_class(gw), pref)
+                    && (country_ok || nodes::gw_matches_lower(gw, query_lower))
+            })
+            .collect();
+        if filtered.is_empty() {
+            continue;
+        }
+        let mut lat = 0.0f64;
+        let mut lon = 0.0f64;
+        let mut located = 0u32;
+        for &index in &all {
+            if let Some((la, lo)) = nodes::gateway_lat_lon(&gateways[index]) {
+                lat += la;
+                lon += lo;
+                located += 1;
+            }
+        }
+        let point = (located > 0)
+            .then(|| map::project((lat / located as f64) as f32, (lon / located as f64) as f32));
+        let mut counts = ClassCounts::default();
+        for &index in &filtered {
+            match nodes::gateway_class(&gateways[index]) {
+                NodeClass::Residential => counts.residential += 1,
+                NodeClass::Datacenter => counts.datacenter += 1,
+                NodeClass::Unknown => counts.unknown += 1,
+            }
+        }
+        groups.push(CountryGroup {
+            code,
+            name,
+            all,
+            filtered,
+            point,
+            counts,
+        });
+    }
+    groups.sort_by(|a, b| a.name.cmp(&b.name));
+    let available_codes: HashSet<String> = groups.iter().map(|g| g.code.clone()).collect();
+    let totals = nodes::class_counts(gateways);
+    DerivedGroupsResult {
+        groups,
+        available_codes,
+        totals,
+    }
 }
 
 enum RegionEvent {
@@ -420,6 +683,7 @@ struct ScreenCtx<'a> {
     hop: Hop,
     is_exit: bool,
     mixnet: bool,
+    gateways: &'a [Gateway],
     groups: &'a [CountryGroup],
     available_codes: &'a HashSet<String>,
     active_key: Option<&'a str>,
@@ -439,14 +703,6 @@ struct ScreenCtx<'a> {
     apply_data: Option<&'a ApplyBarOwned>,
     reconnect: bool,
     now: f64,
-}
-
-fn random_fraction() -> f32 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    (nanos % 1_000_000) as f32 / 1_000_000.0
 }
 
 fn try_stage_node(
@@ -493,15 +749,30 @@ fn try_stage_region(
     );
 }
 
-fn apply_action_for(draft: &DraftState, groups: &[CountryGroup], hop: Hop) -> Action {
+fn apply_action_for(
+    draft: &DraftState,
+    groups: &[CountryGroup],
+    gateways: &[Gateway],
+    hop: Hop,
+) -> Action {
     match &draft.region {
         Some(region) => {
-            let candidates: Vec<Gateway> = groups
+            let candidates: Vec<&Gateway> = groups
                 .iter()
                 .find(|group| group.code.eq_ignore_ascii_case(&region.country_code))
-                .map(|group| group.filtered.clone())
+                .map(|group| {
+                    group
+                        .filtered
+                        .iter()
+                        .map(|&index| &gateways[index])
+                        .collect()
+                })
                 .unwrap_or_default();
-            match nodes::resolve_region_apply(region, &candidates, random_fraction()) {
+            match nodes::resolve_region_apply_refs(
+                region,
+                &candidates,
+                crate::app::random_fraction(),
+            ) {
                 Ok((node, region_mark)) => Action::Apply {
                     hop,
                     node,
@@ -549,8 +820,9 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     };
     let mixnet = mode == VpnMode::Mixnet;
     let gw_type = mode.gateway_type(hop);
-    let gateways: Vec<Gateway> = app.gateways_for(gw_type).to_vec();
     let list_present = app.gateways.contains_key(&gw_type);
+    let gateways: &[Gateway] = app.gateways.get(&gw_type).map(Vec::as_slice).unwrap_or(&[]);
+    ui_state.note_gateway_list(gateways);
     let loading = app.gateways_loading.contains(&gw_type);
     let error = app.gateways_error.get(&gw_type).cloned();
     let pref = app.exit_class_pref;
@@ -560,49 +832,18 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         Some(TunnelState::Connected { .. } | TunnelState::Connecting { .. })
     );
 
-    // Search + class filter groups (legacy `groups` useMemo).
-    let q = ui_state.query.trim().to_lowercase();
-    let mut by_country: HashMap<String, Vec<Gateway>> = HashMap::new();
-    for gw in &gateways {
-        if let Some(code) = nodes::gateway_country_code(gw) {
-            by_country
-                .entry(code.to_ascii_uppercase())
-                .or_default()
-                .push(gw.clone());
-        }
-    }
-    let mut groups: Vec<CountryGroup> = Vec::new();
-    for (code, mut all) in by_country {
-        all.sort_by(|a, b| {
-            let ra = nodes::score_rank(nodes::gateway_score(a, mixnet));
-            let rb = nodes::score_rank(nodes::gateway_score(b, mixnet));
-            rb.cmp(&ra)
-        });
-        let name = nodes::country_name(&code);
-        let country_ok = nodes::country_matches(&name, &code, &q);
-        let filtered: Vec<Gateway> = all
-            .iter()
-            .filter(|gw| {
-                nodes::matches_filter(nodes::gateway_class(gw), pref)
-                    && (country_ok || nodes::gw_matches(gw, &q))
-            })
-            .cloned()
-            .collect();
-        if filtered.is_empty() {
-            continue;
-        }
-        let point = nodes::country_centroid(&all, &code)
-            .map(|(lat, lon)| map::project(lat as f32, lon as f32));
-        groups.push(CountryGroup {
-            code,
-            name,
-            all,
-            filtered,
-            point,
-        });
-    }
-    groups.sort_by(|a, b| a.name.cmp(&b.name));
-    let available_codes: HashSet<String> = groups.iter().map(|g| g.code.clone()).collect();
+    // Search + class filter groups (legacy `groups` useMemo), cached by
+    // gateway-list generation, mode, hop, class preference and query.
+    let query_lower = nodes::normalize_query(&ui_state.query);
+    let derive_key = DeriveKey {
+        generation: ui_state.gateway_generation,
+        mode,
+        hop,
+        pref,
+        query: query_lower,
+    };
+    let mut derived = std::mem::take(&mut ui_state.derived);
+    let (groups, available_codes, totals) = derived.update(derive_key, gateways, mixnet);
     if let Some(code) = ui_state.active_code.as_deref()
         && !available_codes.contains(code)
     {
@@ -612,7 +853,6 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         ui_state.collapsed_regions.clear();
         ui_state.last_active_code = ui_state.active_code.clone();
     }
-    let totals = nodes::class_counts(&gateways);
 
     let active_key = current_node.as_ref().map(LocationNode::key);
     let marked_region = ui_state.client_regions.get(&hop).cloned();
@@ -645,10 +885,10 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         .or_else(|| current_node.clone());
     let shown_view = shown_node
         .as_ref()
-        .map(|node| nodes::resolve_location(node, &gateways));
+        .map(|node| nodes::resolve_location(node, gateways));
     let active_view = current_node
         .as_ref()
-        .map(|node| nodes::resolve_location(node, &gateways));
+        .map(|node| nodes::resolve_location(node, gateways));
     let active_key_str = active_key.as_deref();
     let active_region_key_str = active_region_key.as_deref();
     let shown_key = match &shown_draft {
@@ -862,7 +1102,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                     hop,
                     is_exit,
                     mixnet,
-                    groups: &groups,
+                    gateways,
+                    groups,
                     available_codes: &available_codes,
                     active_key: active_key_str,
                     active_region_key: active_region_key_str,
@@ -907,6 +1148,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     }
 
     app.flags = flags;
+    ui_state.derived = derived;
     app.locations_ui = ui_state;
 
     if clear_filters_clicked {
@@ -1228,7 +1470,7 @@ fn show_map_view(
     }
     dots.sort_by(|a, b| a.2.total_cmp(&b.2));
     for (group, pos, _) in dots {
-        let counts = nodes::class_counts(&group.filtered);
+        let counts = group.counts;
         let class = nodes::dot_class(counts);
         let size = nodes::dot_size(group.filtered.len());
         let selected = ctx.selected_code == Some(group.code.as_str());
@@ -1407,16 +1649,7 @@ fn show_map_view(
         view = MapView::full();
         ui_state.map_view = view;
     }
-    paint_zoom_panel(
-        &painter,
-        zoom_rect,
-        zoom_level,
-        zoom_sep_x,
-        view,
-        !at_min_zoom && !overlay_open,
-        !is_world && !overlay_open,
-        !is_world && !overlay_open,
-    );
+    paint_zoom_panel(&painter, zoom_rect, zoom_level, zoom_sep_x, view);
 
     // Loading / empty overlay.
     if overlay_open {
@@ -1661,11 +1894,7 @@ fn paint_zoom_panel(
     level_rect: Rect,
     sep_x: f32,
     view: MapView,
-    zoom_in_enabled: bool,
-    zoom_out_enabled: bool,
-    fit_enabled: bool,
 ) {
-    let _ = (zoom_in_enabled, zoom_out_enabled, fit_enabled);
     painter.rect(
         rect,
         CornerRadius::same(12),
@@ -1961,7 +2190,7 @@ fn paint_rail(
                 whole_staged,
             );
         }
-        let counts = nodes::class_counts(&group.filtered);
+        let counts = group.counts;
         let plural = if group.filtered.len() == 1 {
             "gateway"
         } else {
@@ -2073,8 +2302,15 @@ fn paint_rail(
             let hop = ctx.hop;
             let is_exit = ctx.is_exit;
             let mixnet = ctx.mixnet;
+            let gateways = ctx.gateways;
             let current_node = ctx.current_node;
             let body_w = body_rect.width();
+            let all_refs: Vec<&Gateway> = group.all.iter().map(|&index| &gateways[index]).collect();
+            let filtered_refs: Vec<&Gateway> = group
+                .filtered
+                .iter()
+                .map(|&index| &gateways[index])
+                .collect();
             let mut staged_event: Option<RegionEvent> = None;
             ui.scope_builder(
                 UiBuilder::new()
@@ -2095,8 +2331,8 @@ fn paint_rail(
                                 &group.name,
                                 is_exit,
                                 mixnet,
-                                &group.all,
-                                &group.filtered,
+                                &all_refs,
+                                &filtered_refs,
                                 active_key,
                                 active_region_key,
                                 shown_key,
@@ -2161,7 +2397,7 @@ fn paint_rail(
             && !ui_state.applying
             && let Some(draft) = ctx.active_draft
         {
-            actions.push(apply_action_for(draft, ctx.groups, ctx.hop));
+            actions.push(apply_action_for(draft, ctx.groups, ctx.gateways, ctx.hop));
         }
     }
 }
@@ -2423,29 +2659,6 @@ fn show_list_view(
     let avail = ui.available_rect_before_wrap();
     let height = avail.height().max(320.0);
     let content = Rect::from_min_size(avail.min, vec2(avail.width(), height));
-    let empty_state = ctx.loading_block || ctx.show_empty || !ctx.list_present;
-    if empty_state {
-        let painter = ui.painter().clone();
-        painter.rect(
-            content,
-            CornerRadius::same(20),
-            theme::SURFACE,
-            Stroke::new(1.0_f32, theme::LINE),
-            StrokeKind::Inside,
-        );
-        if show_state_card(
-            ui,
-            content.center(),
-            ctx.loading_block,
-            ctx.filter_active,
-            ctx.pref,
-            ctx.now,
-        ) {
-            *clear_filters = true;
-        }
-        return;
-    }
-
     let show_apply = ctx.apply_data.is_some();
     let apply_h = if show_apply { 54.0 } else { 0.0 };
     let gap = if show_apply { 12.0 } else { 0.0 };
@@ -2455,298 +2668,325 @@ fn show_list_view(
         pos2(content.left(), list_rect.bottom() + gap),
         vec2(content.width(), apply_h),
     );
-
-    let painter = ui.painter().clone();
-    let list_clip = painter.with_clip_rect(list_rect);
-    list_clip.rect(
-        list_rect,
-        CornerRadius::same(20),
-        theme::SURFACE,
-        Stroke::new(1.0_f32, theme::LINE),
-        StrokeKind::Inside,
-    );
-    let inner = list_rect.shrink(1.0);
-    let width = inner.width();
-    let flags = ctx.flags;
-    let groups = ctx.groups;
-    let hop = ctx.hop;
-    let is_exit = ctx.is_exit;
-    let mixnet = ctx.mixnet;
-    let active_key = ctx.active_key;
-    let active_region_key = ctx.active_region_key;
-    let shown_key = ctx.shown_key;
-    let current_node = ctx.current_node;
-    let active_draft = ctx.active_draft;
-    let apply_data = ctx.apply_data;
-    let reconnect = ctx.reconnect;
-
+    let empty_state = ctx.loading_block || ctx.show_empty || !ctx.list_present;
     let mut clicked_apply = false;
     let mut clicked_cancel = false;
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::top_down(Align::Min)),
-        |ui| {
-            ui.set_width(width);
-            ui.set_height(inner.height());
-            ScrollArea::vertical()
-                .id_salt("loc-list-scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let row_w = ui.available_width();
-                    ui.set_width(row_w);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for group in groups {
-                        let c_key = nodes::country_key(&group.code);
-                        let active = active_key == Some(c_key.as_str());
-                        let staged = shown_key == Some(c_key.as_str()) && !active;
-                        let expanded = ui_state.active_code.as_deref() == Some(group.code.as_str());
-                        let counts = nodes::class_counts(&group.filtered);
+    if empty_state {
+        let painter = ui.painter().clone();
+        painter.rect(
+            list_rect,
+            CornerRadius::same(20),
+            theme::SURFACE,
+            Stroke::new(1.0_f32, theme::LINE),
+            StrokeKind::Inside,
+        );
+        if show_state_card(
+            ui,
+            list_rect.center(),
+            ctx.loading_block,
+            ctx.filter_active,
+            ctx.pref,
+            ctx.now,
+        ) {
+            *clear_filters = true;
+        }
+    } else {
+        let painter = ui.painter().clone();
+        let list_clip = painter.with_clip_rect(list_rect);
+        list_clip.rect(
+            list_rect,
+            CornerRadius::same(20),
+            theme::SURFACE,
+            Stroke::new(1.0_f32, theme::LINE),
+            StrokeKind::Inside,
+        );
+        let inner = list_rect.shrink(1.0);
+        let width = inner.width();
+        let flags = ctx.flags;
+        let gateways = ctx.gateways;
+        let groups = ctx.groups;
+        let hop = ctx.hop;
+        let is_exit = ctx.is_exit;
+        let mixnet = ctx.mixnet;
+        let active_key = ctx.active_key;
+        let active_region_key = ctx.active_region_key;
+        let shown_key = ctx.shown_key;
+        let current_node = ctx.current_node;
 
-                        // Country row (58 px).
-                        let row_h = 58.0;
-                        let (row_rect, _) =
-                            ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
-                        let toggle_rect =
-                            Rect::from_min_size(row_rect.min, vec2(44.0, row_rect.height()));
-                        let pick_rect = Rect::from_min_max(
-                            pos2(toggle_rect.right(), row_rect.top()),
-                            row_rect.max,
-                        );
-                        let toggle_resp = ui.interact(
-                            toggle_rect,
-                            Id::new(("loc-row-toggle", &group.code)),
-                            Sense::click(),
-                        );
-                        let pick_resp = ui.interact(
-                            pick_rect,
-                            Id::new(("loc-row-pick", &group.code)),
-                            Sense::click(),
-                        );
-                        let row_bg = if staged {
-                            mix_color(theme::SURFACE, theme::VIOLET, 0.08)
-                        } else if active {
-                            mix_color(theme::SURFACE, theme::ACCENT, 0.045)
-                        } else if expanded {
-                            mix_color(theme::SURFACE, Color32::WHITE, 0.03)
-                        } else if pick_resp.hovered() || toggle_resp.hovered() {
-                            mix_color(theme::SURFACE, Color32::WHITE, 0.025)
-                        } else {
-                            theme::SURFACE
-                        };
-                        list_clip.rect_filled(row_rect, CornerRadius::ZERO, row_bg);
-                        if toggle_resp.hovered() {
-                            list_clip.rect_filled(
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(width);
+                ui.set_height(inner.height());
+                ScrollArea::vertical()
+                    .id_salt("loc-list-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let row_w = ui.available_width();
+                        ui.set_width(row_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for group in groups {
+                            let c_key = nodes::country_key(&group.code);
+                            let active = active_key == Some(c_key.as_str());
+                            let staged = shown_key == Some(c_key.as_str()) && !active;
+                            let expanded =
+                                ui_state.active_code.as_deref() == Some(group.code.as_str());
+                            let counts = group.counts;
+
+                            // Country row (58 px).
+                            let row_h = 58.0;
+                            let (row_rect, _) =
+                                ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                            let toggle_rect =
+                                Rect::from_min_size(row_rect.min, vec2(44.0, row_rect.height()));
+                            let pick_rect = Rect::from_min_max(
+                                pos2(toggle_rect.right(), row_rect.top()),
+                                row_rect.max,
+                            );
+                            let toggle_resp = ui.interact(
                                 toggle_rect,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                                Id::new(("loc-row-toggle", &group.code)),
+                                Sense::click(),
                             );
-                        }
-                        paint_chevron(
-                            &list_clip,
-                            toggle_rect.center(),
-                            15.0,
-                            if expanded {
-                                theme::TEXT_2
-                            } else if toggle_resp.hovered() {
-                                theme::TEXT
-                            } else {
-                                theme::TEXT_DIM
-                            },
-                            expanded,
-                        );
-                        let flag_rect = Rect::from_min_size(
-                            pos2(pick_rect.left() + 2.0, row_rect.center().y - 10.5),
-                            vec2(30.0, 21.0),
-                        );
-                        paint_flag(&list_clip, flag_rect, &group.code, flags);
-                        let name_x = flag_rect.right() + 12.0;
-                        let right = pick_rect.right() - 18.0;
-                        let count_text = format!(
-                            "{} {}",
-                            group.filtered.len(),
-                            if group.filtered.len() == 1 {
-                                "gateway"
-                            } else {
-                                "gateways"
-                            }
-                        );
-                        let count_font = theme::font(12.0);
-                        let count_w =
-                            widgets::text_width(&list_clip, &count_text, count_font.clone());
-                        let count_col = count_w.max(86.0);
-                        let mix_w = class_mix_width(&list_clip, counts);
-                        let pick_w = pick_state_width(&list_clip, active, staged);
-                        let mut x = right;
-                        list_clip.text(
-                            pos2(x, row_rect.center().y),
-                            Align2::RIGHT_CENTER,
-                            &count_text,
-                            count_font,
-                            theme::TEXT_DIM,
-                        );
-                        x -= count_col;
-                        if mix_w > 0.0 {
-                            paint_class_mix(&list_clip, x - mix_w, row_rect.center().y, counts);
-                            x -= mix_w + 12.0;
-                        }
-                        if pick_w > 0.0 {
-                            paint_pick_state_at(
-                                &list_clip,
-                                pos2(x - pick_w, row_rect.center().y - 9.0),
-                                active,
-                                staged,
+                            let pick_resp = ui.interact(
+                                pick_rect,
+                                Id::new(("loc-row-pick", &group.code)),
+                                Sense::click(),
                             );
-                            x -= pick_w + 12.0;
-                        }
-                        let name_max = (x - name_x).max(0.0);
-                        let name = widgets::truncate_text(
-                            &list_clip,
-                            &group.name,
-                            theme::font(14.0),
-                            name_max,
-                        );
-                        list_clip.text(
-                            pos2(name_x, row_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            name,
-                            theme::font(14.0),
-                            theme::TEXT,
-                        );
-
-                        let toggle_resp = tooltips::attach_tooltip(
-                            toggle_resp,
-                            if expanded {
-                                "Collapse gateways"
+                            let row_bg = if staged {
+                                mix_color(theme::SURFACE, theme::VIOLET, 0.08)
+                            } else if active {
+                                mix_color(theme::SURFACE, theme::ACCENT, 0.045)
+                            } else if expanded {
+                                mix_color(theme::SURFACE, Color32::WHITE, 0.03)
+                            } else if pick_resp.hovered() || toggle_resp.hovered() {
+                                mix_color(theme::SURFACE, Color32::WHITE, 0.025)
                             } else {
-                                "Show gateways"
-                            },
-                        );
-                        if toggle_resp.clicked() {
-                            ui_state.active_code = if expanded {
-                                None
-                            } else {
-                                Some(group.code.clone())
+                                theme::SURFACE
                             };
-                        }
-                        if toggle_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        let pick_tip = if is_exit {
-                            format!("Select {} as a whole country for the exit", group.name)
-                        } else {
-                            format!("Select {} as a whole country for the entry", group.name)
-                        };
-                        let pick_resp = tooltips::attach_tooltip(pick_resp, pick_tip);
-                        if pick_resp.clicked() {
-                            try_stage_node(
-                                ui_state,
-                                hop,
-                                current_node,
-                                active_key,
-                                active_region_key,
-                                LocationNode::Country {
-                                    code: group.code.clone(),
+                            list_clip.rect_filled(row_rect, CornerRadius::ZERO, row_bg);
+                            if toggle_resp.hovered() {
+                                list_clip.rect_filled(
+                                    toggle_rect,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                                );
+                            }
+                            paint_chevron(
+                                &list_clip,
+                                toggle_rect.center(),
+                                15.0,
+                                if expanded {
+                                    theme::TEXT_2
+                                } else if toggle_resp.hovered() {
+                                    theme::TEXT
+                                } else {
+                                    theme::TEXT_DIM
                                 },
+                                expanded,
                             );
-                        }
-                        if pick_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
+                            let flag_rect = Rect::from_min_size(
+                                pos2(pick_rect.left() + 2.0, row_rect.center().y - 10.5),
+                                vec2(30.0, 21.0),
+                            );
+                            paint_flag(&list_clip, flag_rect, &group.code, flags);
+                            let name_x = flag_rect.right() + 12.0;
+                            let right = pick_rect.right() - 18.0;
+                            let count_text = format!(
+                                "{} {}",
+                                group.filtered.len(),
+                                if group.filtered.len() == 1 {
+                                    "gateway"
+                                } else {
+                                    "gateways"
+                                }
+                            );
+                            let count_font = theme::font(12.0);
+                            let count_w =
+                                widgets::text_width(&list_clip, &count_text, count_font.clone());
+                            let count_col = count_w.max(86.0);
+                            let mix_w = class_mix_width(&list_clip, counts);
+                            let pick_w = pick_state_width(&list_clip, active, staged);
+                            let mut x = right;
+                            list_clip.text(
+                                pos2(x, row_rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                &count_text,
+                                count_font,
+                                theme::TEXT_DIM,
+                            );
+                            x -= count_col;
+                            if mix_w > 0.0 {
+                                paint_class_mix(&list_clip, x - mix_w, row_rect.center().y, counts);
+                                x -= mix_w + 12.0;
+                            }
+                            if pick_w > 0.0 {
+                                paint_pick_state_at(
+                                    &list_clip,
+                                    pos2(x - pick_w, row_rect.center().y - 9.0),
+                                    active,
+                                    staged,
+                                );
+                                x -= pick_w + 12.0;
+                            }
+                            let name_max = (x - name_x).max(0.0);
+                            let name = widgets::truncate_text(
+                                &list_clip,
+                                &group.name,
+                                theme::font(14.0),
+                                name_max,
+                            );
+                            list_clip.text(
+                                pos2(name_x, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                name,
+                                theme::font(14.0),
+                                theme::TEXT,
+                            );
 
-                        // Expanded detail.
-                        if expanded {
-                            let detail_h =
-                                10.0 + regions_height(
-                                    &group.filtered,
-                                    &group.code,
-                                    &ui_state.collapsed_regions,
-                                    true,
-                                ) + 18.0;
-                            let (detail_rect, _) = ui.allocate_exact_size(
-                                vec2(row_w, detail_h.max(40.0)),
-                                Sense::hover(),
-                            );
-                            list_clip.rect_filled(
-                                detail_rect,
-                                CornerRadius::ZERO,
-                                mix_color(theme::SURFACE, Color32::BLACK, 0.14),
-                            );
-                            list_clip.line_segment(
-                                [detail_rect.left_top(), detail_rect.right_top()],
-                                Stroke::new(1.0_f32, theme::LINE),
-                            );
-                            let detail_inner = Rect::from_min_max(
-                                pos2(detail_rect.left() + 60.0, detail_rect.top() + 10.0),
-                                pos2(detail_rect.right() - 18.0, detail_rect.bottom() - 18.0),
-                            );
-                            let mut staged_event: Option<RegionEvent> = None;
-                            ui.scope_builder(
-                                UiBuilder::new()
-                                    .max_rect(detail_inner)
-                                    .layout(Layout::top_down(Align::Min)),
-                                |ui| {
-                                    ui.set_width(detail_inner.width());
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    if let Some(event) = show_country_regions(
-                                        ui,
-                                        &group.code,
-                                        &group.name,
-                                        is_exit,
-                                        mixnet,
-                                        &group.all,
-                                        &group.filtered,
-                                        active_key,
-                                        active_region_key,
-                                        shown_key,
-                                        &mut ui_state.collapsed_regions,
-                                        flags,
-                                        true,
-                                        hop,
-                                    ) {
-                                        staged_event = Some(event);
-                                    }
+                            let toggle_resp = tooltips::attach_tooltip(
+                                toggle_resp,
+                                if expanded {
+                                    "Collapse gateways"
+                                } else {
+                                    "Show gateways"
                                 },
                             );
-                            if let Some(event) = staged_event {
-                                match event {
-                                    RegionEvent::SelectRegion {
-                                        country_code,
-                                        name,
-                                        native,
-                                    } => try_stage_region(
-                                        ui_state,
-                                        hop,
-                                        current_node,
-                                        active_key,
-                                        active_region_key,
-                                        &country_code,
-                                        &name,
-                                        native,
-                                    ),
-                                    RegionEvent::SelectGateway(id) => try_stage_node(
-                                        ui_state,
-                                        hop,
-                                        current_node,
-                                        active_key,
-                                        active_region_key,
-                                        LocationNode::Gateway { id },
-                                    ),
+                            if toggle_resp.clicked() {
+                                ui_state.active_code = if expanded {
+                                    None
+                                } else {
+                                    Some(group.code.clone())
+                                };
+                            }
+                            if toggle_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let pick_tip = if is_exit {
+                                format!("Select {} as a whole country for the exit", group.name)
+                            } else {
+                                format!("Select {} as a whole country for the entry", group.name)
+                            };
+                            let pick_resp = tooltips::attach_tooltip(pick_resp, pick_tip);
+                            if pick_resp.clicked() {
+                                try_stage_node(
+                                    ui_state,
+                                    hop,
+                                    current_node,
+                                    active_key,
+                                    active_region_key,
+                                    LocationNode::Country {
+                                        code: group.code.clone(),
+                                    },
+                                );
+                            }
+                            if pick_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+
+                            // Expanded detail.
+                            if expanded {
+                                let all_refs: Vec<&Gateway> =
+                                    group.all.iter().map(|&index| &gateways[index]).collect();
+                                let filtered_refs: Vec<&Gateway> = group
+                                    .filtered
+                                    .iter()
+                                    .map(|&index| &gateways[index])
+                                    .collect();
+                                let detail_h =
+                                    10.0 + regions_height(
+                                        &filtered_refs,
+                                        &group.code,
+                                        &ui_state.collapsed_regions,
+                                        true,
+                                    ) + 18.0;
+                                let (detail_rect, _) = ui.allocate_exact_size(
+                                    vec2(row_w, detail_h.max(40.0)),
+                                    Sense::hover(),
+                                );
+                                list_clip.rect_filled(
+                                    detail_rect,
+                                    CornerRadius::ZERO,
+                                    mix_color(theme::SURFACE, Color32::BLACK, 0.14),
+                                );
+                                list_clip.line_segment(
+                                    [detail_rect.left_top(), detail_rect.right_top()],
+                                    Stroke::new(1.0_f32, theme::LINE),
+                                );
+                                let detail_inner = Rect::from_min_max(
+                                    pos2(detail_rect.left() + 60.0, detail_rect.top() + 10.0),
+                                    pos2(detail_rect.right() - 18.0, detail_rect.bottom() - 18.0),
+                                );
+                                let mut staged_event: Option<RegionEvent> = None;
+                                ui.scope_builder(
+                                    UiBuilder::new()
+                                        .max_rect(detail_inner)
+                                        .layout(Layout::top_down(Align::Min)),
+                                    |ui| {
+                                        ui.set_width(detail_inner.width());
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        if let Some(event) = show_country_regions(
+                                            ui,
+                                            &group.code,
+                                            &group.name,
+                                            is_exit,
+                                            mixnet,
+                                            &all_refs,
+                                            &filtered_refs,
+                                            active_key,
+                                            active_region_key,
+                                            shown_key,
+                                            &mut ui_state.collapsed_regions,
+                                            flags,
+                                            true,
+                                            hop,
+                                        ) {
+                                            staged_event = Some(event);
+                                        }
+                                    },
+                                );
+                                if let Some(event) = staged_event {
+                                    match event {
+                                        RegionEvent::SelectRegion {
+                                            country_code,
+                                            name,
+                                            native,
+                                        } => try_stage_region(
+                                            ui_state,
+                                            hop,
+                                            current_node,
+                                            active_key,
+                                            active_region_key,
+                                            &country_code,
+                                            &name,
+                                            native,
+                                        ),
+                                        RegionEvent::SelectGateway(id) => try_stage_node(
+                                            ui_state,
+                                            hop,
+                                            current_node,
+                                            active_key,
+                                            active_region_key,
+                                            LocationNode::Gateway { id },
+                                        ),
+                                    }
                                 }
                             }
                         }
-                    }
-                });
-        },
-    );
+                    });
+            },
+        );
+    }
 
-    if let Some(data) = apply_data {
+    if let Some(data) = ctx.apply_data {
         let (apply, cancel) = show_apply_bar(
             ui,
             apply_rect,
-            hop,
+            ctx.hop,
             data,
-            reconnect,
+            ctx.reconnect,
             ui_state.applying,
             false,
         );
@@ -2758,9 +2998,9 @@ fn show_list_view(
     }
     if clicked_apply
         && !ui_state.applying
-        && let Some(draft) = active_draft
+        && let Some(draft) = ctx.active_draft
     {
-        actions.push(apply_action_for(draft, groups, hop));
+        actions.push(apply_action_for(draft, ctx.groups, ctx.gateways, ctx.hop));
     }
 }
 
@@ -2773,8 +3013,8 @@ fn show_country_regions(
     _country_name: &str,
     is_exit: bool,
     mixnet: bool,
-    all: &[Gateway],
-    filtered: &[Gateway],
+    all: &[&Gateway],
+    filtered: &[&Gateway],
     active_key: Option<&str>,
     active_region_key: Option<&str>,
     shown_key: Option<&str>,
@@ -2785,7 +3025,7 @@ fn show_country_regions(
 ) -> Option<RegionEvent> {
     let painter = ui.painter().clone();
     let width = ui.available_width();
-    let regions = nodes::region_groups(filtered);
+    let regions = nodes::region_groups_refs(filtered);
     let header_h = 36.0;
     let row_h = if boxed { 56.0 } else { 58.0 };
     let block_bg = if boxed {
@@ -2827,6 +3067,7 @@ fn show_country_regions(
         // legacy `allInRegion`.
         let all_in_region: Vec<&Gateway> = all
             .iter()
+            .copied()
             .filter(|gw| nodes::gateway_region_key(gw) == *name)
             .collect();
         let native = nodes::is_native_region(country_code, name, &all_in_region);
@@ -3146,12 +3387,12 @@ fn show_country_regions(
 }
 
 fn regions_height(
-    filtered: &[Gateway],
+    filtered: &[&Gateway],
     country_code: &str,
     collapsed: &HashSet<String>,
     boxed: bool,
 ) -> f32 {
-    let groups = nodes::region_groups(filtered);
+    let groups = nodes::region_groups_refs(filtered);
     let header_h = 36.0;
     let row_h = if boxed { 56.0 } else { 58.0 };
     let mut total = 0.0;
@@ -3486,6 +3727,30 @@ mod tests {
         out
     }
 
+    fn complete_apply_ok(
+        app: &mut NymLiteApp,
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<crate::bridge::Outgoing>,
+    ) -> Vec<RequestId> {
+        let mut ids = Vec::new();
+        while let Some(id) = app
+            .locations_ui
+            .pending_apply
+            .as_ref()
+            .map(|pending| pending.current_id)
+        {
+            ids.push(id);
+            let _ = drain_commands(commands);
+            assert!(handle_command_result(
+                app,
+                id,
+                "Set exit",
+                &Ok(CommandOutput::Unit)
+            ));
+        }
+        let _ = drain_commands(commands);
+        ids
+    }
+
     #[test]
     fn apply_exit_country_orders_class_first_and_failure_preserves_draft() {
         let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
@@ -3504,26 +3769,29 @@ mod tests {
         );
         assert!(app.locations_ui.applying);
         let queued = drain_commands(&mut commands);
-        assert_eq!(queued.len(), 2);
+        assert_eq!(queued.len(), 1);
         assert!(matches!(
             queued[0],
             Command::SetExitClass(ExitClass::Residential)
         ));
-        assert!(matches!(
-            queued[1],
-            Command::SetExitPoint(ExitPoint::Country { .. })
-        ));
-
-        let pending_ids = app.locations_ui.pending_apply.as_ref().unwrap().ids.clone();
+        let first_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
         assert!(handle_command_result(
             &mut app,
-            pending_ids[0],
+            first_id,
             "Set exit class",
             &Ok(CommandOutput::Unit)
         ));
+        // The node command is only sent after the class command succeeds.
+        let queued = drain_commands(&mut commands);
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            queued[0],
+            Command::SetExitPoint(ExitPoint::Country { .. })
+        ));
+        let second_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
         assert!(handle_command_result(
             &mut app,
-            pending_ids[1],
+            second_id,
             "Set exit",
             &Err("boom".to_owned())
         ));
@@ -3553,21 +3821,28 @@ mod tests {
         assert!(!app.config.as_ref().unwrap().residential_exit);
         assert!(!app.config.as_ref().unwrap().datacenter_exit);
         let queued = drain_commands(&mut commands);
+        assert_eq!(queued.len(), 1);
         assert!(matches!(
             queued[0],
             Command::SetExitPoint(ExitPoint::Random)
         ));
-        assert!(matches!(queued[1], Command::SetExitClass(ExitClass::Any)));
-
-        let pending_ids = app.locations_ui.pending_apply.as_ref().unwrap().ids.clone();
-        for id in &pending_ids {
-            assert!(handle_command_result(
-                &mut app,
-                *id,
-                "Set exit",
-                &Ok(CommandOutput::Unit)
-            ));
-        }
+        let first_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        assert!(handle_command_result(
+            &mut app,
+            first_id,
+            "Set exit",
+            &Ok(CommandOutput::Unit)
+        ));
+        let queued = drain_commands(&mut commands);
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(queued[0], Command::SetExitClass(ExitClass::Any)));
+        let second_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        assert!(handle_command_result(
+            &mut app,
+            second_id,
+            "Set exit class",
+            &Ok(CommandOutput::Unit)
+        ));
         assert!(!app.locations_ui.applying);
         assert!(app.locations_ui.draft.is_none());
     }
@@ -3587,11 +3862,7 @@ mod tests {
             LocationNode::Gateway { id: gw.into() },
             Some(mark.clone()),
         );
-        let _ = drain_commands(&mut commands);
-        let pending_ids = app.locations_ui.pending_apply.as_ref().unwrap().ids.clone();
-        for id in &pending_ids {
-            handle_command_result(&mut app, *id, "Set exit", &Ok(CommandOutput::Unit));
-        }
+        complete_apply_ok(&mut app, &mut commands);
         assert_eq!(app.locations_ui.client_regions.get(&Hop::Exit), Some(&mark));
         let current = LocationNode::Gateway { id: gw.into() };
         assert_eq!(
@@ -3605,11 +3876,217 @@ mod tests {
             LocationNode::Country { code: "FR".into() },
             None,
         );
-        let pending_ids = app.locations_ui.pending_apply.as_ref().unwrap().ids.clone();
-        for id in &pending_ids {
-            handle_command_result(&mut app, *id, "Set exit", &Ok(CommandOutput::Unit));
-        }
+        complete_apply_ok(&mut app, &mut commands);
         assert!(!app.locations_ui.client_regions.contains_key(&Hop::Exit));
+    }
+
+    #[test]
+    fn set_exit_class_failure_aborts_before_set_exit_point() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Residential;
+        app.locations_ui.draft = Some(DraftState {
+            hop: Hop::Exit,
+            base_key: "auto:1:1".into(),
+            node: LocationNode::Country { code: "DE".into() },
+            region: None,
+        });
+        apply_location(
+            &mut app,
+            Hop::Exit,
+            LocationNode::Country { code: "DE".into() },
+            None,
+        );
+        let queued = drain_commands(&mut commands);
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            queued[0],
+            Command::SetExitClass(ExitClass::Residential)
+        ));
+        let id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        assert!(handle_command_result(
+            &mut app,
+            id,
+            "Set exit class",
+            &Err("class failed".to_owned())
+        ));
+        assert!(
+            drain_commands(&mut commands).is_empty(),
+            "SetExitPoint must not be sent after SetExitClass fails"
+        );
+        assert!(!app.locations_ui.applying);
+        assert!(app.locations_ui.pending_apply.is_none());
+        assert!(app.locations_ui.draft.is_some());
+        assert!(matches!(
+            app.config.as_ref().unwrap().exit_point,
+            ExitPoint::Auto { .. }
+        ));
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn set_exit_point_failure_does_not_send_set_exit_class_any() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.config.as_mut().unwrap().residential_exit = true;
+        app.exit_class_pref = ExitClass::Residential;
+        app.locations_ui.draft = Some(DraftState {
+            hop: Hop::Exit,
+            base_key: "auto:1:1".into(),
+            node: LocationNode::Random,
+            region: None,
+        });
+        apply_location(&mut app, Hop::Exit, LocationNode::Random, None);
+        let queued = drain_commands(&mut commands);
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            queued[0],
+            Command::SetExitPoint(ExitPoint::Random)
+        ));
+        let id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        assert!(handle_command_result(
+            &mut app,
+            id,
+            "Set exit",
+            &Err("node failed".to_owned())
+        ));
+        assert!(
+            drain_commands(&mut commands).is_empty(),
+            "SetExitClass(Any) must not be sent after SetExitPoint fails"
+        );
+        assert!(!app.locations_ui.applying);
+        assert!(app.locations_ui.pending_apply.is_none());
+        assert!(app.locations_ui.draft.is_some());
+        assert!(matches!(
+            app.config.as_ref().unwrap().exit_point,
+            ExitPoint::Auto { .. }
+        ));
+        assert!(app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn rollback_does_not_overwrite_newer_authoritative_config_event() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.locations_ui.draft = Some(DraftState {
+            hop: Hop::Exit,
+            base_key: "auto:1:1".into(),
+            node: LocationNode::Random,
+            region: None,
+        });
+        apply_location(&mut app, Hop::Exit, LocationNode::Random, None);
+        let _ = drain_commands(&mut commands);
+        let id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+
+        // Simulate `BridgeEvent::Config` replacing the config box with a newer
+        // authoritative config (different exit).
+        let mut authoritative = (**app.config.as_ref().unwrap()).clone();
+        authoritative.exit_point = ExitPoint::Country {
+            two_letter_iso_country_code: "FR".into(),
+        };
+        app.config = Some(Box::new(authoritative));
+
+        assert!(handle_command_result(
+            &mut app,
+            id,
+            "Set exit",
+            &Err("late failure".to_owned())
+        ));
+        assert!(matches!(
+            app.config.as_ref().unwrap().exit_point,
+            ExitPoint::Country { .. }
+        ));
+        assert_eq!(
+            match &app.config.as_ref().unwrap().exit_point {
+                ExitPoint::Country {
+                    two_letter_iso_country_code,
+                } => two_letter_iso_country_code.as_str(),
+                _ => "",
+            },
+            "FR"
+        );
+        assert!(app.locations_ui.draft.is_some());
+    }
+
+    #[test]
+    fn authoritative_config_with_same_values_still_prevents_rollback() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.locations_ui.draft = Some(DraftState {
+            hop: Hop::Exit,
+            base_key: "auto:1:1".into(),
+            node: LocationNode::Random,
+            region: None,
+        });
+        apply_location(&mut app, Hop::Exit, LocationNode::Random, None);
+        let _ = drain_commands(&mut commands);
+        let id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+
+        // A fresh config allocation with the same values as the optimistic
+        // snapshot still means the daemon sent an authoritative config event.
+        let same = (**app.config.as_ref().unwrap()).clone();
+        app.config = Some(Box::new(same));
+        assert!(handle_command_result(
+            &mut app,
+            id,
+            "Set exit",
+            &Err("late failure".to_owned())
+        ));
+        assert!(matches!(
+            app.config.as_ref().unwrap().exit_point,
+            ExitPoint::Random
+        ));
+        assert!(app.locations_ui.draft.is_some());
+    }
+
+    #[test]
+    fn pin_success_class_failure_keeps_region_mark() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let gw = "11111111111111111111111111111111";
+        let mark = ClientRegionMark {
+            gateway_id: gw.into(),
+            country_code: "DE".into(),
+            region: "Hesse".into(),
+        };
+        app.locations_ui.draft = Some(DraftState {
+            hop: Hop::Exit,
+            base_key: "auto:1:1".into(),
+            node: LocationNode::Gateway { id: gw.into() },
+            region: Some(RegionDraft {
+                country_code: "DE".into(),
+                name: "Hesse".into(),
+                native: false,
+            }),
+        });
+        apply_location(
+            &mut app,
+            Hop::Exit,
+            LocationNode::Gateway { id: gw.into() },
+            Some(mark.clone()),
+        );
+        let queued = drain_commands(&mut commands);
+        assert!(matches!(
+            queued[0],
+            Command::SetExitPoint(ExitPoint::Gateway { .. })
+        ));
+        let first_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        assert!(handle_command_result(
+            &mut app,
+            first_id,
+            "Set exit",
+            &Ok(CommandOutput::Unit)
+        ));
+        let queued = drain_commands(&mut commands);
+        assert!(matches!(queued[0], Command::SetExitClass(ExitClass::Any)));
+        let second_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        assert!(handle_command_result(
+            &mut app,
+            second_id,
+            "Set exit class",
+            &Err("class failed".to_owned())
+        ));
+        assert_eq!(app.locations_ui.client_regions.get(&Hop::Exit), Some(&mark));
+        assert!(app.locations_ui.draft.is_some());
+        assert!(app.notice.is_some());
     }
 
     #[test]
@@ -3705,16 +4182,338 @@ mod tests {
         let groups = vec![CountryGroup {
             code: "DE".into(),
             name: "Germany".into(),
-            all: app.gateways_for(GatewayType::Wg).to_vec(),
-            filtered: app.gateways_for(GatewayType::Wg).to_vec(),
+            all: vec![0],
+            filtered: vec![0],
             point: None,
+            counts: ClassCounts::default(),
         }];
-        let action = apply_action_for(&draft, &groups, Hop::Exit);
+        let action = apply_action_for(
+            &draft,
+            &groups,
+            app.gateways_for(GatewayType::Wg),
+            Hop::Exit,
+        );
         match action {
             Action::Warn(text) => assert!(text.contains("Saxony")),
             _ => panic!("expected warn action for empty region"),
         }
         assert!(drain_commands(&mut commands).is_empty());
         assert!(!app.locations_ui.applying);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_list_frame(
+        ctx: &egui::Context,
+        screen: Rect,
+        events: Vec<egui::Event>,
+        world: &World,
+        mesh: &mut egui::Mesh,
+        current: &LocationNode,
+        draft: &DraftState,
+        apply_data: &ApplyBarOwned,
+        groups: &[CountryGroup],
+        available_codes: &HashSet<String>,
+        ui_state: &mut LocationsUi,
+        actions: &mut Vec<Action>,
+        clear_filters: &mut bool,
+    ) -> (Pos2, Pos2) {
+        let mut centers = (Pos2::ZERO, Pos2::ZERO);
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let avail = ui.available_rect_before_wrap();
+                    let height = avail.height().max(320.0);
+                    let content = Rect::from_min_size(avail.min, vec2(avail.width(), height));
+                    let apply_h = 54.0;
+                    let gap = 12.0;
+                    let list_h = (content.height() - apply_h - gap).max(0.0);
+                    let list_rect = Rect::from_min_size(content.min, vec2(content.width(), list_h));
+                    let apply_rect = Rect::from_min_size(
+                        pos2(content.left(), list_rect.bottom() + gap),
+                        vec2(content.width(), apply_h),
+                    );
+                    let mut screen_ctx = ScreenCtx {
+                        world,
+                        mesh,
+                        flags: None,
+                        hop: Hop::Exit,
+                        is_exit: true,
+                        mixnet: false,
+                        gateways: &[],
+                        groups,
+                        available_codes,
+                        active_key: Some("auto:0:0"),
+                        active_region_key: None,
+                        shown_key: Some("country:de"),
+                        selected_code: Some("DE"),
+                        current_code: None,
+                        selected_auto: false,
+                        selected_random: false,
+                        pref: ExitClass::Any,
+                        filter_active: false,
+                        loading_block: false,
+                        show_empty: true,
+                        list_present: true,
+                        current_node: Some(current),
+                        active_draft: Some(draft),
+                        apply_data: Some(apply_data),
+                        reconnect: false,
+                        now: 0.0,
+                    };
+                    show_list_view(ui, ui_state, &mut screen_ctx, actions, clear_filters);
+
+                    let painter = ui.painter();
+                    let font = theme::font(12.5);
+                    let apply_w = widgets::text_width(painter, "Apply", font.clone()) + 26.0;
+                    let cancel_w = widgets::text_width(painter, "Cancel", font) + 26.0;
+                    let inner = apply_rect.shrink2(vec2(14.0, 10.0));
+                    let actions_left = inner.right() - (apply_w + 6.0 + cancel_w);
+                    let apply_center = pos2(inner.right() - apply_w * 0.5, inner.center().y);
+                    let cancel_center = pos2(actions_left + cancel_w * 0.5, inner.center().y);
+                    centers = (apply_center, cancel_center);
+                });
+        });
+        centers
+    }
+
+    #[test]
+    fn list_view_empty_state_keeps_apply_bar_actions_available() {
+        let ctx = egui::Context::default();
+        let world = World::load();
+        let mut mesh = egui::Mesh::default();
+        let current = LocationNode::Auto {
+            exclude_user_country: false,
+            exclude_entry_point_country: false,
+        };
+        let draft = DraftState {
+            hop: Hop::Exit,
+            base_key: "auto:0:0".into(),
+            node: LocationNode::Country { code: "DE".into() },
+            region: None,
+        };
+        let apply_data = ApplyBarOwned {
+            title: "Germany".into(),
+            detail: "Whole country".into(),
+        };
+        let groups: Vec<CountryGroup> = Vec::new();
+        let available_codes = HashSet::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut ui_state = LocationsUi::default();
+        ui_state.view_mode = ViewMode::List;
+        ui_state.draft = Some(draft.clone());
+        let mut actions = Vec::new();
+        let mut clear_filters = false;
+
+        // First frame lays out the empty-state list and its Apply bar.
+        let (apply_center, cancel_center) = run_list_frame(
+            &ctx,
+            screen,
+            Vec::new(),
+            &world,
+            &mut mesh,
+            &current,
+            &draft,
+            &apply_data,
+            &groups,
+            &available_codes,
+            &mut ui_state,
+            &mut actions,
+            &mut clear_filters,
+        );
+        assert!(cancel_center.x < apply_center.x);
+
+        // Click Cancel: the draft clears even though groups are empty.
+        let press = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let release = |pos| {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }]
+        };
+        run_list_frame(
+            &ctx,
+            screen,
+            press(cancel_center),
+            &world,
+            &mut mesh,
+            &current,
+            &draft,
+            &apply_data,
+            &groups,
+            &available_codes,
+            &mut ui_state,
+            &mut actions,
+            &mut clear_filters,
+        );
+        run_list_frame(
+            &ctx,
+            screen,
+            release(cancel_center),
+            &world,
+            &mut mesh,
+            &current,
+            &draft,
+            &apply_data,
+            &groups,
+            &available_codes,
+            &mut ui_state,
+            &mut actions,
+            &mut clear_filters,
+        );
+        assert!(
+            ui_state.draft.is_none(),
+            "Cancel must be reachable with zero groups and a staged draft"
+        );
+
+        // Click Apply with the draft restored: the apply action is emitted.
+        ui_state.draft = Some(draft.clone());
+        run_list_frame(
+            &ctx,
+            screen,
+            press(apply_center),
+            &world,
+            &mut mesh,
+            &current,
+            &draft,
+            &apply_data,
+            &groups,
+            &available_codes,
+            &mut ui_state,
+            &mut actions,
+            &mut clear_filters,
+        );
+        run_list_frame(
+            &ctx,
+            screen,
+            release(apply_center),
+            &world,
+            &mut mesh,
+            &current,
+            &draft,
+            &apply_data,
+            &groups,
+            &available_codes,
+            &mut ui_state,
+            &mut actions,
+            &mut clear_filters,
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Apply {
+                    hop: Hop::Exit,
+                    node: LocationNode::Country { code },
+                    region_mark: None,
+                } if code == "DE"
+            )),
+            "Apply must be reachable with zero groups and a staged draft"
+        );
+    }
+
+    #[test]
+    fn derivation_cache_reuses_groups_and_invalidates_on_input_changes() {
+        let gws = vec![
+            gateway_with("gw1", "DE", "Hesse", "Frankfurt"),
+            gateway_with("gw2", "FR", "Ile-de-France", "Paris"),
+        ];
+        let key =
+            |generation: u64, mode: VpnMode, hop: Hop, pref: ExitClass, query: &str| DeriveKey {
+                generation,
+                mode,
+                hop,
+                pref,
+                query: query.to_owned(),
+            };
+        let mut cache = DerivedGroups::default();
+        {
+            let (groups, codes, totals) = cache.update(
+                key(1, VpnMode::Wg, Hop::Exit, ExitClass::Any, ""),
+                &gws,
+                false,
+            );
+            assert_eq!(groups.len(), 2);
+            assert_eq!(codes.len(), 2);
+            assert_eq!(totals.unknown, 2);
+        }
+        assert_eq!(cache.computations(), 1);
+
+        // Same inputs/generation: cached groups are reused.
+        {
+            let (groups, _, _) = cache.update(
+                key(1, VpnMode::Wg, Hop::Exit, ExitClass::Any, ""),
+                &gws,
+                false,
+            );
+            assert_eq!(groups.len(), 2);
+        }
+        assert_eq!(cache.computations(), 1);
+
+        // Query change.
+        {
+            let (groups, _, _) = cache.update(
+                key(1, VpnMode::Wg, Hop::Exit, ExitClass::Any, "frankfurt"),
+                &gws,
+                false,
+            );
+            assert_eq!(groups.len(), 1);
+        }
+        assert_eq!(cache.computations(), 2);
+
+        // Class preference change.
+        cache.update(
+            key(
+                1,
+                VpnMode::Wg,
+                Hop::Exit,
+                ExitClass::Residential,
+                "frankfurt",
+            ),
+            &gws,
+            false,
+        );
+        assert_eq!(cache.computations(), 3);
+        assert!(cache.groups.is_empty());
+
+        // Hop change.
+        cache.update(
+            key(1, VpnMode::Wg, Hop::Entry, ExitClass::Any, "frankfurt"),
+            &gws,
+            false,
+        );
+        assert_eq!(cache.computations(), 4);
+
+        // Mode change.
+        cache.update(
+            key(1, VpnMode::Mixnet, Hop::Entry, ExitClass::Any, "frankfurt"),
+            &gws,
+            true,
+        );
+        assert_eq!(cache.computations(), 5);
+
+        // Gateway list generation change.
+        cache.update(
+            key(2, VpnMode::Mixnet, Hop::Entry, ExitClass::Any, "frankfurt"),
+            &gws,
+            true,
+        );
+        assert_eq!(cache.computations(), 6);
     }
 }

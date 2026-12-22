@@ -432,7 +432,7 @@ impl NymLiteApp {
         self.pending_gateways.clear();
         self.gateways_loading.clear();
         self.pending_recent = None;
-        crate::screens::locations::reset_pending(self);
+        crate::screens::locations::reset_pending(self); // Phase 3 hook (merge point with Phase 4 resets)
     }
 
     fn cancel_refresh_state(&mut self) {
@@ -1473,8 +1473,8 @@ fn same_view(a: MapView, b: MapView) -> bool {
     (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01 && (a.width - b.width).abs() < 0.01
 }
 
-/// Cheap session entropy for the Refresh pick (legacy used `Math.random`).
-fn random_fraction() -> f32 {
+/// Cheap session entropy for Refresh/region picks (legacy used `Math.random`).
+pub(crate) fn random_fraction() -> f32 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())

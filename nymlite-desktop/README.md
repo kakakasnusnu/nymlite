@@ -285,6 +285,12 @@ Build/run in this worktree used `CARGO_TARGET_DIR='C:\ta-nymlite-w1'` from
 onto the Phase 2 bridge and widget kit. Pure selection, region, filter and
 draft logic lives in `src/nodes.rs` so it can be unit-tested without egui.
 
+**Persistence deferral (accepted deviation):** disk persistence of the
+Locations view mode, exit-class preference and client-region marks is deferred
+to a later phase (legacy stored them in `localStorage`). Restarting the app
+resets them: view mode returns to Map, class preference follows daemon config,
+and client region marks are cleared. The staged draft is in-memory only too.
+
 - **Page controls**: title/subtitle (Entry/Exit wording), right-aligned
   Map/List and Entry/Exit segmented toggles (hop rightmost), search field,
   Gateway class segmented filter
@@ -315,28 +321,39 @@ draft logic lives in `src/nodes.rs` so it can be unit-tested without egui.
 - **Draft + Apply**: country/dot, gateway row, region target and
   Automatic/Random clicks only stage an in-memory `DraftState`; nothing is
   sent to the daemon until Apply. The Apply bar shows the legacy selection
-  summary, Cancel, and Apply / Apply & reconnect (`connected`/`connecting`).
-  Entry/Exit hop switches or clicking the already-active hop clear the draft;
-  drafts survive Map↔List; failed applies restore the previous optimistic
-  config and keep the draft; bridge session reset restores in-flight config
-  and keeps the draft. Exit commands follow legacy order: explicit
-  gateway/random = node first then `SetExitClass(Any)`; automatic/country/
-  region = saved class first then node. Class changes are browse-only while
-  the exit is pinned or random. Nothing is persisted to disk this phase
-  (view mode, draft, exit-class preference and client region marks are
-  in-memory only).
-- **Repaints**: no timers or continuous animations on Locations. The spinner
-  schedules a 50 ms repaint only while the gateway list is loading; dots use
-  a static current ring (no CSS-style infinite ping); otherwise the screen
+  summary, Cancel, and Apply / Apply & reconnect (`connected`/`connecting`),
+  and stays reachable in List view even when search/filter yields zero groups
+  (empty state) while a draft is staged. Entry/Exit hop switches or clicking
+  the already-active hop clear the draft; drafts survive Map↔List; dependent
+  apply commands are sent one at a time (second only after the first succeeds,
+  aborting the chain on the first error); failed applies restore the previous
+  optimistic config unless a newer authoritative daemon config event arrived,
+  and keep the draft; bridge session reset restores in-flight config and keeps
+  the draft. Exit commands follow legacy order: explicit gateway/random = node
+  first then `SetExitClass(Any)`; automatic/country/region = saved class first
+  then node. Class changes are browse-only while the exit is pinned or random.
+  Nothing is persisted to disk this phase (view mode, draft, exit-class
+  preference and client region marks are in-memory only; see the persistence
+  deferral note above).
+- **Repaints / pulse deviation**: no timers or continuous animations on
+  Locations. The spinner schedules a 50 ms repaint only while the gateway list
+  is loading; dots use a static current ring instead of the legacy CSS-style
+  infinite ping. The legacy active-connection pulse is also omitted: the only
+  existing 1 Hz repaint driver runs on the visible Connect screen, and adding a
+  timer here would introduce steady repaint pressure. Otherwise the screen
   repaints only on input or bridge events.
+- **Derivation cache**: country groups, filtered gateway indices, class counts
+  and country-name lookups are cached by gateway-list generation, mode, hop,
+  class preference and normalized query; gateways are borrowed by index rather
+  than cloned per frame.
 
 | Check | Result |
 | --- | --- |
-| `cargo test` | 55/55 passed (bridge 10, app 6, map 5, nodes 19, status 8, flags 1, locations 6) |
+| `cargo test` | 63/63 passed (bridge 10, app 6, map 5, nodes 19, status 8, flags 1, locations 13, popovers 1) |
 | `cargo fmt --check` | clean |
-| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\nymlite-desktop.exe` 8,411,648 bytes |
-| Unit coverage | selection keys/conversions, region grouping + US-state native detection (including Other/city fallback and mixed groups), class rules/search/filter/counts, dot class/size, draft staging/liveness, apply command ordering/summary, failed apply keeps draft + restores config, client region mark lifecycle, browse-only class filter, bridge reset rollback |
-| Idle repaint policy | no steady repaint: Locations has no timer/animation; only `loadingBlock` schedules 50 ms repaints, otherwise input/bridge events only |
+| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\nymlite-desktop.exe` 8,425,472 bytes |
+| Unit coverage | selection keys/conversions, region grouping + US-state native detection (including Other/city fallback and mixed groups), class rules/search/filter/counts, dot class/size, draft staging/liveness, sequential apply command ordering + abort on first failure, failed apply keeps draft + respects newer authoritative config, client region mark lifecycle (including pin success + class failure), browse-only class filter, bridge reset rollback, derivation cache reuse/invalidation, empty-state Apply bar actions, HelpTip hover/focus/click/dismiss |
+| Idle repaint policy | no steady repaint: Locations has no timer/animation; only `loadingBlock` schedules 50 ms repaints, otherwise input/bridge events only; active-connection dot pulse is a documented visual deviation |
 
 Build/test in this worktree used `CARGO_HOME='C:\ch'` and
 `CARGO_TARGET_DIR='C:\ta-nymlite-w2'` from `nymlite-desktop/`.
@@ -346,7 +363,9 @@ Build/test in this worktree used `CARGO_HOME='C:\ch'` and
 - Top bar Locations opens with Map selected, Exit hop default, search/class
   controls, count chips and help tip; Map↔List and Entry↔Exit toggles update
   the subtitle/selected states; clicking the already-active hop clears a
-  staged draft; a draft survives Map↔List.
+  staged draft; a draft survives Map↔List; the `?` help tip opens on hover,
+  keyboard focus (Tab) and click, pins on click, and closes on Escape or an
+  outside click.
 - Search by country name/code, city, region, gateway id/name or ASN filters
   countries and gateway rows; class filter hides Unknown gateways under
   Residential/Datacenter; counts stay unfiltered; clearing filters from the
@@ -363,14 +382,18 @@ Build/test in this worktree used `CARGO_HOME='C:\ch'` and
   a region with no matching filtered gateways warns and keeps the draft.
 - Apply bar appears only with a draft; Cancel clears it; disconnected shows
   Apply, connected/connecting shows Apply & reconnect; Apply sends the
-  expected command order, success clears the draft and updates Active/Staged
-  state, failure shows a danger notice, restores the previous selection and
-  keeps the draft; class filter changes do not touch daemon flags while a
-  gateway/random exit is active (browse-only) and do while automatic/country/
-  region.
+  expected command order one command at a time (a failed first command aborts
+  before the second is sent), success clears the draft and updates
+  Active/Staged state, failure shows a danger notice, restores the previous
+  selection unless a newer daemon config event arrived, and keeps the draft;
+  in List view with zero search/filter results the Apply bar stays visible so
+  Cancel/Apply/Apply & reconnect remain reachable; class filter changes do not
+  touch daemon flags while a gateway/random exit is active (browse-only) and
+  do while automatic/country/region.
 - No disk persistence this phase: restarting the app resets view mode to Map,
   exit-class preference to daemon config, and client region marks to none;
-  idle CPU remains 0% with no loading overlay.
+  the active-connection dot keeps its static ring (pulse omitted to avoid idle
+  repaint); idle CPU remains 0% with no loading overlay.
 
 ## Manual check list
 

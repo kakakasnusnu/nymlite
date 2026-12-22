@@ -6,6 +6,7 @@
 //! `formatDuration`, `describeRoute`, `resolveMarker`).
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use nym_vpn_lib_types::{
     Asn, AsnKind, EntryPoint, EstablishConnectionState, ExitPoint, Gateway, GatewayLightInfo,
@@ -302,18 +303,30 @@ pub fn country_centroid(gateways: &[Gateway], code: &str) -> Option<(f64, f64)> 
     (count > 0).then(|| (lat / count as f64, lon / count as f64))
 }
 
-pub fn country_name(code: &str) -> String {
-    // The embedded map dataset uses long-form names ("United States of
-    // America"); the daemon country list shown in the legacy UI uses the
-    // short form.
-    if code.eq_ignore_ascii_case("US") {
-        return "United States".to_owned();
+/// Built once from the embedded map dataset. The dataset uses long-form names
+/// ("United States of America"); the daemon country list shown in the legacy
+/// UI uses the short form, so `US` is overridden.
+static COUNTRY_NAMES: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
+    let mut names = HashMap::with_capacity(COUNTRIES.len() + 1);
+    for country in COUNTRIES {
+        names.insert(country.code.to_ascii_uppercase(), country.name);
     }
-    COUNTRIES
-        .iter()
-        .find(|country| country.code.eq_ignore_ascii_case(code))
-        .map(|country| country.name.to_owned())
-        .unwrap_or_else(|| code.to_uppercase())
+    names.insert("US".to_owned(), "United States");
+    names
+});
+
+pub fn country_name(code: &str) -> String {
+    let upper = code.to_ascii_uppercase();
+    COUNTRY_NAMES
+        .get(&upper)
+        .map(|name| (*name).to_owned())
+        .unwrap_or(upper)
+}
+
+/// Normalizes a raw search query once so repeated gateway/country checks do
+/// not re-trim or re-lowercase it per row.
+pub fn normalize_query(q: &str) -> String {
+    q.trim().to_lowercase()
 }
 
 pub fn count_gateways_in_country(gateways: &[Gateway], code: &str) -> usize {
@@ -1175,9 +1188,9 @@ pub fn active_region_key(
 /// Resolves a staged region into the node to apply. Native regions stay a
 /// daemon `Region` selection; client-side regions pin a random gateway from
 /// the region's filtered group and return the mark that remembers its origin.
-pub fn resolve_region_apply(
+pub fn resolve_region_apply_refs(
     region: &RegionDraft,
-    candidates: &[Gateway],
+    candidates: &[&Gateway],
     random: f32,
 ) -> Result<(LocationNode, Option<ClientRegionMark>), String> {
     if region.native {
@@ -1190,6 +1203,7 @@ pub fn resolve_region_apply(
     }
     let matching: Vec<&Gateway> = candidates
         .iter()
+        .copied()
         .filter(|gw| gateway_region_key(gw) == region.name)
         .collect();
     if matching.is_empty() {
@@ -1210,6 +1224,15 @@ pub fn resolve_region_apply(
     ))
 }
 
+pub fn resolve_region_apply(
+    region: &RegionDraft,
+    candidates: &[Gateway],
+    random: f32,
+) -> Result<(LocationNode, Option<ClientRegionMark>), String> {
+    let refs: Vec<&Gateway> = candidates.iter().collect();
+    resolve_region_apply_refs(region, &refs, random)
+}
+
 pub fn matches_filter(class: NodeClass, filter: ExitClass) -> bool {
     match filter {
         ExitClass::Any => true,
@@ -1218,13 +1241,13 @@ pub fn matches_filter(class: NodeClass, filter: ExitClass) -> bool {
     }
 }
 
-/// Legacy `gwMatches`: search gateway name, city, region, id and ASN.
-pub fn gw_matches(gw: &Gateway, q: &str) -> bool {
-    let q = q.trim().to_lowercase();
+/// Legacy `gwMatches`: search gateway name, city, region, id and ASN. `q` is
+/// expected to be normalized once via [`normalize_query`].
+pub fn gw_matches_lower(gw: &Gateway, q: &str) -> bool {
     if q.is_empty() {
         return true;
     }
-    let contains = |value: &str| value.to_lowercase().contains(&q);
+    let contains = |value: &str| value.to_lowercase().contains(q);
     if contains(&gw.name) || contains(&gw.identity_key) {
         return true;
     }
@@ -1241,9 +1264,16 @@ pub fn gw_matches(gw: &Gateway, q: &str) -> bool {
     false
 }
 
+pub fn gw_matches(gw: &Gateway, q: &str) -> bool {
+    gw_matches_lower(gw, &normalize_query(q))
+}
+
+pub fn country_matches_lower(name: &str, code: &str, q: &str) -> bool {
+    q.is_empty() || name.to_lowercase().contains(q) || code.to_lowercase() == q
+}
+
 pub fn country_matches(name: &str, code: &str, q: &str) -> bool {
-    let q = q.trim().to_lowercase();
-    q.is_empty() || name.to_lowercase().contains(&q) || code.to_lowercase() == q
+    country_matches_lower(name, code, &normalize_query(q))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1292,10 +1322,10 @@ pub fn dot_size(filtered_len: usize) -> f32 {
 }
 
 /// Groups gateways by `gatewayRegionKey`, sorted by region name.
-pub fn region_groups<'a>(gateways: &'a [Gateway]) -> Vec<(String, Vec<&'a Gateway>)> {
+pub fn region_groups_refs<'a>(gateways: &[&'a Gateway]) -> Vec<(String, Vec<&'a Gateway>)> {
     let mut map: HashMap<String, Vec<&'a Gateway>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    for gw in gateways {
+    for gw in gateways.iter().copied() {
         let key = gateway_region_key(gw);
         if !map.contains_key(&key) {
             order.push(key.clone());
@@ -1314,6 +1344,11 @@ pub fn region_groups<'a>(gateways: &'a [Gateway]) -> Vec<(String, Vec<&'a Gatewa
             (name, gws)
         })
         .collect()
+}
+
+pub fn region_groups<'a>(gateways: &'a [Gateway]) -> Vec<(String, Vec<&'a Gateway>)> {
+    let refs: Vec<&'a Gateway> = gateways.iter().collect();
+    region_groups_refs(&refs)
 }
 
 /// Native region iff the country is the US, the name is not `Other`, there is
