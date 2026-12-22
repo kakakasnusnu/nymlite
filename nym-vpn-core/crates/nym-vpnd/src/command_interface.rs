@@ -694,8 +694,10 @@ impl NymVpnService for CommandInterface {
         request: tonic::Request<proto::StoreAccountRequest>,
     ) -> Result<tonic::Response<proto::AccountCommandResponse>> {
         let client = client(&request);
-        let store_request = nym_vpn_lib_types::StoreAccountRequest::try_from(request.into_inner())
-            .map_err(|err| tonic::Status::invalid_argument(err.to_string()))?;
+        let store_request = nym_vpn_lib_types::ZeroizingStoreAccountRequest::new(
+            nym_vpn_lib_types::StoreAccountRequest::try_from(request.into_inner())
+                .map_err(|err| tonic::Status::invalid_argument(err.to_string()))?,
+        );
 
         let result = self
             .send_and_wait(

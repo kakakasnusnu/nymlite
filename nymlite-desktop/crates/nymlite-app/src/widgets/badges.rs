@@ -21,6 +21,7 @@ pub enum BadgeTone {
     Violet,
     Warn,
     Staged,
+    Danger,
 }
 
 impl BadgeTone {
@@ -32,6 +33,7 @@ impl BadgeTone {
             Self::Unknown => (Color32::from_rgb(0x20, 0x26, 0x2d), theme::TEXT_DIM),
             Self::Violet | Self::Staged => (theme::VIOLET_SOFT, theme::VIOLET),
             Self::Warn => (theme::WARN_SOFT, theme::WARN),
+            Self::Danger => (theme::DANGER_SOFT, theme::DANGER),
         }
     }
 }

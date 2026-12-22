@@ -17,9 +17,9 @@ use nym_vpn_lib_types::{
     EntryPoint, ExitPoint, FeatureFlags, FrontingMode, Gateway, GetDeeplinkParams, HttpRpcSettings,
     ListGatewaysOptions, LogPath, LookupGatewayFilters, NetworkStatisticsIdentity, NymVpnDevice,
     NymVpnUsage, ParsedAccountLinks, PrivyDerivationMessage, ProfileOptions, QrPairingConfirmation,
-    QrUrl, RecentGateways, RegistrationReport, Socks5Settings, Socks5Status, StoreAccountRequest,
-    StoredAccountMode, SystemMessage, TentativeGateways, TunnelEvent, TunnelState,
-    VpnAccountSummary, VpnServiceConfig, VpnServiceInfo,
+    QrUrl, RecentGateways, RegistrationReport, Socks5Settings, Socks5Status, StoredAccountMode,
+    SystemMessage, TentativeGateways, TunnelEvent, TunnelState, VpnAccountSummary,
+    VpnServiceConfig, VpnServiceInfo,
 };
 
 use crate::proto::{self, nym_vpn_service_client::NymVpnServiceClient};
@@ -497,9 +497,14 @@ impl RpcClient {
 
     pub async fn store_account(
         &mut self,
-        store_request: StoreAccountRequest,
+        store_request: impl Into<proto::StoreAccountRequest>,
     ) -> Result<AccountCommandResponse> {
-        let request = proto::StoreAccountRequest::from(store_request);
+        // Accepts either the plain uniffi-compatible `StoreAccountRequest` or
+        // `ZeroizingStoreAccountRequest`. Conversion moves the mnemonic into
+        // the proto request synchronously before the RPC is polled; the proto
+        // request's Drop impl zeroizes it when tonic releases it after
+        // completion, failure, cancellation or panic.
+        let request = store_request.into();
         let response = self
             .0
             .store_account(request)

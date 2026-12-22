@@ -23,6 +23,7 @@ thiserror = { workspace = true, optional = true }
 time = { workspace = true, optional = true, features = ["parsing"] }
 nym-vpn-lib-types = { workspace = true, optional = true, features = ["serde"] }
 nym-ipc = { workspace = true, optional = true }
+zeroize.workspace = true
 
 [build-dependencies]
 tonic-prost-build.workspace = true

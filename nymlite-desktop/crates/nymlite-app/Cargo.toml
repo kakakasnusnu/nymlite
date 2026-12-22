@@ -20,9 +20,13 @@ png = "0.18"
 semver = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-stream = "0.1"
+zeroize = "1.9"
 
 # Shared with the legacy Tauri app; see ../../../nym-vpn-core.
 nym-vpn-lib-types = { path = "../../../nym-vpn-core/crates/nym-vpn-lib-types" }
 nym-vpn-proto = { path = "../../../nym-vpn-core/crates/nym-vpn-proto", features = [
     "rpc_client",
 ] }
+
+[dev-dependencies]
+time = "0.3"

@@ -263,6 +263,7 @@ pub fn apply_location(
 
 /// Applies the exit-class filter with the legacy browse-only rules: pinned or
 /// random exits keep the preference client-side without touching daemon flags.
+/// Shared by the Locations class control and Settings' default exit class.
 pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
     app.exit_class_pref = cls;
     let Some(config) = app.config.as_ref() else {

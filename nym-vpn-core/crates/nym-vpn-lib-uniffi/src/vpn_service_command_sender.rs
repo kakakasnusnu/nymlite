@@ -17,7 +17,7 @@ use nym_vpn_lib_types::{
     ParsedAccountLinks, Profile, QrPairingConfirmation, QrUrl, RecentGateways,
     RegisterAccountRequest, RegisterAccountResponse, StoreAccountRequest, StoredAccountMode,
     SystemMessage, TargetState, TentativeGateways, TunnelState, TunnelType, VpnAccountSummary,
-    VpnServiceConfig, VpnServiceInfo,
+    VpnServiceConfig, VpnServiceInfo, ZeroizingStoreAccountRequest,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -347,7 +347,7 @@ impl NymVpnServiceCommandSender {
     pub async fn store_account(&self, request: StoreAccountRequest) -> Result<()> {
         self.send_and_wait(
             VpnServiceCommand::StoreAccount,
-            ClientRequest::new(None, request),
+            ClientRequest::new(None, ZeroizingStoreAccountRequest::new(request)),
         )
         .await?
         .map_err(NymVpnServiceCommandInnerError::Account)?;

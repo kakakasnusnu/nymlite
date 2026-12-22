@@ -1788,6 +1788,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "zeroize",
 ]
 
 [[package]]
@@ -1801,8 +1802,10 @@ dependencies = [
  "nym-vpn-proto",
  "png",
  "semver",
+ "time",
  "tokio",
  "tokio-stream",
+ "zeroize",
 ]
 
 [[package]]
