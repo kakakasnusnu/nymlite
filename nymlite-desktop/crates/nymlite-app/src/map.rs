@@ -54,6 +54,22 @@ pub fn project(lat: f32, lon: f32) -> Pos2 {
     pos2(lon_to_x(lon), lat_to_y(lat))
 }
 
+/// Graticule latitudes drawn by the map painters (`app.rs` paint_grid and
+/// `locations.rs` paint_locations_world). The equator (lat 0) is skipped: it
+/// reads as a seam across the map and the country outlines already carry the
+/// same information.
+pub fn graticule_lats() -> &'static [f32] {
+    const LATS: &[f32] = &[-30.0, 30.0, 60.0];
+    LATS
+}
+
+/// Graticule longitudes drawn by the map painters. The prime meridian (lon 0)
+/// is skipped: `lon_to_x(0)` is the exact horizontal centre of the default
+/// full-map view, where a straight line reads as a seam.
+pub fn graticule_lons() -> impl Iterator<Item = i32> {
+    (-150..=150).step_by(30).filter(|lon| *lon != 0)
+}
+
 /// Crop of the full map that is currently visible, in map units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapView {
@@ -381,6 +397,23 @@ mod tests {
         assert!(view.width >= MIN_ZOOM_WIDTH);
         assert!(view.x >= 0.0);
         assert!(view.y + view.height <= map_height() + 1e-3);
+    }
+
+    #[test]
+    fn graticule_lines_skip_the_map_centre() {
+        assert!(!graticule_lats().contains(&0.0));
+        assert!(graticule_lats().contains(&-30.0));
+        assert!(graticule_lats().contains(&30.0));
+        assert!(graticule_lats().contains(&60.0));
+        let lons: Vec<i32> = graticule_lons().collect();
+        assert!(!lons.contains(&0));
+        assert_eq!(lons.first().copied(), Some(-150));
+        assert_eq!(lons.last().copied(), Some(150));
+        assert_eq!(lons.len(), 10);
+        // The prime meridian sits exactly at the horizontal centre of the
+        // full map (within float precision), which is why it is excluded
+        // from the graticule.
+        assert!((lon_to_x(0.0) - MAP_WIDTH * 0.5).abs() < 1e-3);
     }
 
     #[test]

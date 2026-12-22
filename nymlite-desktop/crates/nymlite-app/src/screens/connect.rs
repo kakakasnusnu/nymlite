@@ -197,11 +197,13 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             let painter = ui.painter().clone();
             painter.rect_filled(rect, CornerRadius::ZERO, theme::BG);
 
-            // Subtle legacy page glow behind the map.
-            painter.circle_filled(
+            // Subtle legacy page glow behind the map (`styles.css` .main
+            // radial-gradient: 900px 420px at 50% -10%, fading to transparent).
+            paint_page_glow(
+                &painter,
                 pos2(rect.center().x, rect.top() - 90.0),
                 540.0,
-                Color32::from_rgba_unmultiplied(20, 231, 111, 7),
+                Color32::from_rgba_unmultiplied(20, 231, 111, 14),
             );
 
             // ── card geometry (needed before the map stage) ────────────────
@@ -673,6 +675,47 @@ fn set_connect_view_now(app: &mut NymLiteApp, view: MapView) {
     {
         app.anim = None;
     }
+}
+
+/// Soft radial page glow matching the legacy `radial-gradient(...) transparent
+/// 70%` falloff. Painted as a two-ring triangle fan with per-vertex alpha so
+/// the edge fades out instead of banding (a single `circle_filled` showed a
+/// hard rim on the glow).
+fn paint_page_glow(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
+    if radius <= 0.0 {
+        return;
+    }
+    let segments = 24;
+    let alpha_at = |ring: f32| -> u8 { (color.a() as f32 * (1.0 - ring) * (1.0 - ring)) as u8 };
+    let mut mesh = egui::Mesh::default();
+    // Center vertex (ring 0, full alpha).
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: center,
+        uv: egui::epaint::WHITE_UV,
+        color: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha_at(0.0)),
+    });
+    // Two rings at 45% and 100% of the radius, fading to fully transparent.
+    for ring in [0.45_f32, 1.0] {
+        let alpha = alpha_at(ring);
+        for i in 0..segments {
+            let angle = std::f32::consts::TAU * i as f32 / segments as f32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center + vec2(angle.cos() * radius * ring, angle.sin() * radius * ring),
+                uv: egui::epaint::WHITE_UV,
+                color: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+            });
+        }
+    }
+    for i in 0..segments {
+        let ring1 = 1 + i;
+        let ring1_next = 1 + (i + 1) % segments;
+        let ring2 = 1 + segments + i;
+        let ring2_next = 1 + segments + (i + 1) % segments;
+        mesh.add_triangle(0, ring1, ring1_next);
+        mesh.add_triangle(ring1, ring2_next, ring1_next);
+        mesh.add_triangle(ring1, ring2, ring2_next);
+    }
+    painter.add(mesh);
 }
 
 fn ptr_primary_dragged(ui: &Ui) -> bool {

@@ -29,8 +29,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use nym_vpn_lib_types::{
-    AccountCommandError, AccountControllerState, BridgeMode, EntryPoint, ExitPoint, Gateway,
-    GatewayType, GetRecentGatewaysParams, ListGatewaysOptions, ParsedAccountLinks, RecentGateways,
+    AccountCommandError, AccountControllerState, BridgeMode, BridgeTransport, DnsServer,
+    EntryPoint, ExitPoint, FrontingMode, Gateway, GatewayType, GetRecentGatewaysParams,
+    ListGatewaysOptions, MixnetTrafficConfig, ParsedAccountLinks, RecentGateways, SplitApp,
     TunnelEvent, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig, VpnServiceInfo,
     ZeroizingStoreAccountRequest,
 };
@@ -200,6 +201,26 @@ pub enum Command {
     SetBridgeMode(BridgeMode),
     SetLockdownMode(bool),
     SetAutoConnect(bool),
+    SetEnableTwoHop(bool),
+    SetNetstack(bool),
+    SetEnableCustomDns(bool),
+    SetCustomDns(Vec<DnsServer>),
+    SetMixnetTraffic(MixnetTrafficConfig),
+    SetFrontingMode(FrontingMode),
+    SetTransportPreference(Option<BridgeTransport>),
+    SetEnableGeoLocation(bool),
+    SetGatewayIndependence(bool),
+    SetGatewayIndependenceNotifications(bool),
+    NetworkStatsSetEnabled(bool),
+    NetworkStatsAllowDisconnected(bool),
+    SplitTunnelSetEnabled(bool),
+    SplitTunnelAddApp(String),
+    SplitTunnelRemoveApp(String),
+    SplitTunnelClear,
+    SplitTunnelSupported,
+    GeoExclusionSetEnabled(bool),
+    GeoExclusionSetListenPort(u16),
+    GeoExclusionSetCountries(Vec<String>),
     ListGateways(GatewayType),
     GetRecentGateways(TunnelType),
     RefreshAccount,
@@ -228,6 +249,28 @@ impl Command {
             Self::SetBridgeMode(_) => "Set bridge mode",
             Self::SetLockdownMode(_) => "Set lockdown",
             Self::SetAutoConnect(_) => "Set auto-connect",
+            Self::SetEnableTwoHop(_) => "Set two-hop",
+            Self::SetNetstack(_) => "Set netstack",
+            Self::SetEnableCustomDns(_) => "Set custom DNS",
+            Self::SetCustomDns(_) => "Set DNS servers",
+            Self::SetMixnetTraffic(_) => "Set mixnet tuning",
+            Self::SetFrontingMode(_) => "Set fronting",
+            Self::SetTransportPreference(_) => "Set bridge transport",
+            Self::SetEnableGeoLocation(_) => "Set gateway geo-location",
+            Self::SetGatewayIndependence(_) => "Set gateway independence",
+            Self::SetGatewayIndependenceNotifications(_) => {
+                "Set gateway independence notifications"
+            }
+            Self::NetworkStatsSetEnabled(_) => "Set network statistics",
+            Self::NetworkStatsAllowDisconnected(_) => "Set statistics when disconnected",
+            Self::SplitTunnelSetEnabled(_) => "Set split tunneling",
+            Self::SplitTunnelAddApp(_) => "Add split tunnel app",
+            Self::SplitTunnelRemoveApp(_) => "Remove split tunnel app",
+            Self::SplitTunnelClear => "Clear split tunnel apps",
+            Self::SplitTunnelSupported => "Check split tunnel support",
+            Self::GeoExclusionSetEnabled(_) => "Set geo exclusion",
+            Self::GeoExclusionSetListenPort(_) => "Set geo exclusion port",
+            Self::GeoExclusionSetCountries(_) => "Set geo exclusion countries",
             Self::ListGateways(_) => "Load gateways",
             Self::GetRecentGateways(_) => "Load recent gateways",
             Self::RefreshAccount => "Refresh account",
@@ -239,12 +282,42 @@ impl Command {
             Self::GetAccountLinks => "Load account links",
         }
     }
+
+    /// True for the Wave 5 settings commands whose daemon/transport errors are
+    /// remapped to fixed friendly codes before they cross the bridge (raw
+    /// validation strings must not reach traces, events or notices).
+    pub(crate) fn uses_fixed_error_codes(&self) -> bool {
+        matches!(
+            self,
+            Self::SetEnableTwoHop(_)
+                | Self::SetNetstack(_)
+                | Self::SetEnableCustomDns(_)
+                | Self::SetCustomDns(_)
+                | Self::SetMixnetTraffic(_)
+                | Self::SetFrontingMode(_)
+                | Self::SetTransportPreference(_)
+                | Self::SetEnableGeoLocation(_)
+                | Self::SetGatewayIndependence(_)
+                | Self::SetGatewayIndependenceNotifications(_)
+                | Self::NetworkStatsSetEnabled(_)
+                | Self::NetworkStatsAllowDisconnected(_)
+                | Self::SplitTunnelSetEnabled(_)
+                | Self::SplitTunnelAddApp(_)
+                | Self::SplitTunnelRemoveApp(_)
+                | Self::SplitTunnelClear
+                | Self::SplitTunnelSupported
+                | Self::GeoExclusionSetEnabled(_)
+                | Self::GeoExclusionSetListenPort(_)
+                | Self::GeoExclusionSetCountries(_)
+        )
+    }
 }
 
 /// Successful command payloads.
 #[derive(Debug)]
 pub enum CommandOutput {
     Unit,
+    Bool(bool),
     Gateways {
         gw_type: GatewayType,
         gateways: Vec<Gateway>,
@@ -562,6 +635,34 @@ trait SessionClient {
     async fn set_bridge_mode(&mut self, mode: BridgeMode) -> Result<(), String>;
     async fn set_lockdown_mode(&mut self, enable: bool) -> Result<(), String>;
     async fn set_auto_connect(&mut self, enable: bool) -> Result<(), String>;
+    async fn set_netstack(&mut self, netstack: bool) -> Result<(), String>;
+    async fn set_enable_custom_dns(&mut self, enable: bool) -> Result<(), String>;
+    async fn set_custom_dns(&mut self, dns_servers: Vec<DnsServer>) -> Result<(), String>;
+    async fn set_mixnet_traffic_config(
+        &mut self,
+        config: MixnetTrafficConfig,
+    ) -> Result<(), String>;
+    async fn set_fronting_mode(&mut self, mode: FrontingMode) -> Result<(), String>;
+    async fn set_transport_preference(
+        &mut self,
+        preference: Option<BridgeTransport>,
+    ) -> Result<(), String>;
+    async fn set_enable_geo_location(&mut self, enable: bool) -> Result<(), String>;
+    async fn set_enable_gateway_independence(&mut self, enable: bool) -> Result<(), String>;
+    async fn set_gateway_independence_notifications(&mut self, enable: bool) -> Result<(), String>;
+    async fn network_stats_set_enabled(&mut self, enabled: bool) -> Result<(), String>;
+    async fn network_stats_allow_disconnected(&mut self, allow: bool) -> Result<(), String>;
+    async fn is_split_tunnel_supported(&mut self) -> Result<bool, String>;
+    async fn set_enable_split_tunnel(&mut self, enable: bool) -> Result<(), String>;
+    async fn add_split_tunnel_app(&mut self, app: SplitApp) -> Result<(), String>;
+    async fn remove_split_tunnel_app(&mut self, app: SplitApp) -> Result<(), String>;
+    async fn clear_split_tunnel_apps(&mut self) -> Result<(), String>;
+    async fn set_geo_exclusion_enabled(&mut self, enabled: bool) -> Result<(), String>;
+    async fn set_geo_exclusion_listen_port(&mut self, port: u16) -> Result<(), String>;
+    async fn set_geo_exclusion_excluded_countries(
+        &mut self,
+        countries: Vec<String>,
+    ) -> Result<(), String>;
     async fn list_gateways(&mut self, options: ListGatewaysOptions)
     -> Result<Vec<Gateway>, String>;
     async fn get_recent_gateways(
@@ -687,6 +788,129 @@ impl SessionClient for RpcClient {
 
     async fn set_auto_connect(&mut self, enable: bool) -> Result<(), String> {
         RpcClient::set_auto_connect(self, enable)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_netstack(&mut self, netstack: bool) -> Result<(), String> {
+        RpcClient::set_netstack(self, netstack)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_enable_custom_dns(&mut self, enable: bool) -> Result<(), String> {
+        RpcClient::set_enable_custom_dns(self, enable)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_custom_dns(&mut self, dns_servers: Vec<DnsServer>) -> Result<(), String> {
+        RpcClient::set_custom_dns(self, dns_servers)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_mixnet_traffic_config(
+        &mut self,
+        config: MixnetTrafficConfig,
+    ) -> Result<(), String> {
+        RpcClient::set_mixnet_traffic_config(self, config)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_fronting_mode(&mut self, mode: FrontingMode) -> Result<(), String> {
+        RpcClient::set_fronting_mode(self, mode)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_transport_preference(
+        &mut self,
+        preference: Option<BridgeTransport>,
+    ) -> Result<(), String> {
+        RpcClient::set_transport_preference(self, preference)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_enable_geo_location(&mut self, enable: bool) -> Result<(), String> {
+        RpcClient::set_enable_geo_location(self, enable)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_enable_gateway_independence(&mut self, enable: bool) -> Result<(), String> {
+        RpcClient::set_enable_gateway_independence(self, enable)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_gateway_independence_notifications(&mut self, enable: bool) -> Result<(), String> {
+        RpcClient::set_gateway_independence_notifications(self, enable)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn network_stats_set_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        RpcClient::network_stats_set_enabled(self, enabled)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn network_stats_allow_disconnected(&mut self, allow: bool) -> Result<(), String> {
+        RpcClient::network_stats_allow_disconnected(self, allow)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn is_split_tunnel_supported(&mut self) -> Result<bool, String> {
+        RpcClient::is_split_tunnel_supported(self)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_enable_split_tunnel(&mut self, enable: bool) -> Result<(), String> {
+        RpcClient::set_enable_split_tunnel(self, enable)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn add_split_tunnel_app(&mut self, app: SplitApp) -> Result<(), String> {
+        RpcClient::add_split_tunnel_app(self, app)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn remove_split_tunnel_app(&mut self, app: SplitApp) -> Result<(), String> {
+        RpcClient::remove_split_tunnel_app(self, app)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn clear_split_tunnel_apps(&mut self) -> Result<(), String> {
+        RpcClient::clear_split_tunnel_apps(self)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_geo_exclusion_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        RpcClient::set_geo_exclusion_enabled(self, enabled)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_geo_exclusion_listen_port(&mut self, port: u16) -> Result<(), String> {
+        RpcClient::set_geo_exclusion_listen_port(self, port)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_geo_exclusion_excluded_countries(
+        &mut self,
+        countries: Vec<String>,
+    ) -> Result<(), String> {
+        RpcClient::set_geo_exclusion_excluded_countries(self, countries)
             .await
             .map_err(rpc_error)
     }
@@ -1050,6 +1274,37 @@ enum CommandFailure {
     Timeout(&'static str),
 }
 
+/// Fixed error codes for Wave 5 settings commands. Daemon validation details
+/// are mapped here so raw strings never reach bridge traces, events or the UI
+/// (mirrors the account-command sanitization). The UI maps these codes to
+/// friendly text in `app::friendly_error`.
+pub const SETTINGS_RPC_FAILED_CODE: &str = "settings-rpc-failed";
+pub const BRIDGE_TRANSPORT_DISABLED_CODE: &str = "bridge-transport-disabled";
+pub const DNS_TOO_MANY_SERVERS_CODE: &str = "dns-too-many-servers";
+pub const DNS_EMPTY_SERVER_NAME_CODE: &str = "dns-empty-server-name";
+
+/// Remaps a raw RPC failure from a Wave 5 settings command into a closed set
+/// of fixed codes: the transport-disabled rejection and the custom-DNS
+/// validations become their own codes, timeouts pass through, and every other
+/// raw string collapses to `SETTINGS_RPC_FAILED_CODE`.
+pub fn sanitize_setting_error(err: &str) -> String {
+    let trimmed = err.trim();
+    if trimmed == REQUEST_TIMEOUT_CODE {
+        return REQUEST_TIMEOUT_CODE.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("disabled on this network") {
+        return BRIDGE_TRANSPORT_DISABLED_CODE.to_owned();
+    }
+    if lower.contains("too many dns servers") {
+        return DNS_TOO_MANY_SERVERS_CODE.to_owned();
+    }
+    if lower.contains("empty server name") {
+        return DNS_EMPTY_SERVER_NAME_CODE.to_owned();
+    }
+    SETTINGS_RPC_FAILED_CODE.to_owned()
+}
+
 async fn rpc_timeout<T, F>(
     timeout: Duration,
     what: &'static str,
@@ -1073,6 +1328,24 @@ fn snapshot_error(err: CommandFailure) -> String {
 }
 
 async fn execute_command<C: SessionClient>(
+    client: &mut C,
+    command: Command,
+    timeout: Duration,
+) -> Result<CommandOutput, CommandFailure> {
+    let fixed_codes = command.uses_fixed_error_codes();
+    let outcome = execute_command_inner(client, command, timeout).await;
+    match outcome {
+        // Wave 5 settings commands remap raw daemon/transport validation
+        // strings into the closed set of fixed codes before they cross the
+        // bridge, so raw text never reaches traces, events or notices.
+        Err(CommandFailure::Rpc(err)) if fixed_codes => {
+            Err(CommandFailure::Rpc(sanitize_setting_error(&err)))
+        }
+        other => other,
+    }
+}
+
+async fn execute_command_inner<C: SessionClient>(
     client: &mut C,
     command: Command,
     timeout: Duration,
@@ -1186,6 +1459,138 @@ async fn execute_command<C: SessionClient>(
             timeout,
             "set auto-connect",
             client.set_auto_connect(enabled),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SetEnableTwoHop(enabled) => {
+            rpc_timeout(timeout, "set two-hop", client.set_enable_two_hop(enabled))
+                .await
+                .map(|()| CommandOutput::Unit)
+        }
+        Command::SetNetstack(enabled) => {
+            rpc_timeout(timeout, "set netstack", client.set_netstack(enabled))
+                .await
+                .map(|()| CommandOutput::Unit)
+        }
+        Command::SetEnableCustomDns(enabled) => rpc_timeout(
+            timeout,
+            "set custom DNS",
+            client.set_enable_custom_dns(enabled),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SetCustomDns(servers) => {
+            rpc_timeout(timeout, "set DNS servers", client.set_custom_dns(servers))
+                .await
+                .map(|()| CommandOutput::Unit)
+        }
+        Command::SetMixnetTraffic(config) => rpc_timeout(
+            timeout,
+            "set mixnet tuning",
+            client.set_mixnet_traffic_config(config),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SetFrontingMode(mode) => {
+            rpc_timeout(timeout, "set fronting", client.set_fronting_mode(mode))
+                .await
+                .map(|()| CommandOutput::Unit)
+        }
+        Command::SetTransportPreference(preference) => rpc_timeout(
+            timeout,
+            "set bridge transport",
+            client.set_transport_preference(preference),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SetEnableGeoLocation(enabled) => rpc_timeout(
+            timeout,
+            "set gateway geo-location",
+            client.set_enable_geo_location(enabled),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SetGatewayIndependence(enabled) => rpc_timeout(
+            timeout,
+            "set gateway independence",
+            client.set_enable_gateway_independence(enabled),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SetGatewayIndependenceNotifications(enabled) => rpc_timeout(
+            timeout,
+            "set gateway independence notifications",
+            client.set_gateway_independence_notifications(enabled),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::NetworkStatsSetEnabled(enabled) => rpc_timeout(
+            timeout,
+            "set network statistics",
+            client.network_stats_set_enabled(enabled),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::NetworkStatsAllowDisconnected(allow) => rpc_timeout(
+            timeout,
+            "set statistics when disconnected",
+            client.network_stats_allow_disconnected(allow),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SplitTunnelSetEnabled(enabled) => rpc_timeout(
+            timeout,
+            "set split tunneling",
+            client.set_enable_split_tunnel(enabled),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SplitTunnelAddApp(path) => rpc_timeout(
+            timeout,
+            "add split tunnel app",
+            client.add_split_tunnel_app(SplitApp::new(path)),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SplitTunnelRemoveApp(path) => rpc_timeout(
+            timeout,
+            "remove split tunnel app",
+            client.remove_split_tunnel_app(SplitApp::new(path)),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SplitTunnelClear => rpc_timeout(
+            timeout,
+            "clear split tunnel apps",
+            client.clear_split_tunnel_apps(),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SplitTunnelSupported => rpc_timeout(
+            timeout,
+            "check split tunnel support",
+            client.is_split_tunnel_supported(),
+        )
+        .await
+        .map(CommandOutput::Bool),
+        Command::GeoExclusionSetEnabled(enabled) => rpc_timeout(
+            timeout,
+            "set geo exclusion",
+            client.set_geo_exclusion_enabled(enabled),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::GeoExclusionSetListenPort(port) => rpc_timeout(
+            timeout,
+            "set geo exclusion port",
+            client.set_geo_exclusion_listen_port(port),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::GeoExclusionSetCountries(countries) => rpc_timeout(
+            timeout,
+            "set geo exclusion countries",
+            client.set_geo_exclusion_excluded_countries(countries),
         )
         .await
         .map(|()| CommandOutput::Unit),
@@ -1340,6 +1745,71 @@ mod tests {
         );
         assert_eq!(Command::SetLockdownMode(true).label(), "Set lockdown");
         assert_eq!(Command::SetAutoConnect(true).label(), "Set auto-connect");
+        assert_eq!(Command::SetEnableTwoHop(true).label(), "Set two-hop");
+        assert_eq!(Command::SetNetstack(true).label(), "Set netstack");
+        assert_eq!(Command::SetEnableCustomDns(true).label(), "Set custom DNS");
+        assert_eq!(Command::SetCustomDns(Vec::new()).label(), "Set DNS servers");
+        assert_eq!(
+            Command::SetMixnetTraffic(MixnetTrafficConfig::default()).label(),
+            "Set mixnet tuning"
+        );
+        assert_eq!(
+            Command::SetFrontingMode(FrontingMode::OnRetry).label(),
+            "Set fronting"
+        );
+        assert_eq!(
+            Command::SetTransportPreference(Some(BridgeTransport::Quic)).label(),
+            "Set bridge transport"
+        );
+        assert_eq!(
+            Command::SetEnableGeoLocation(true).label(),
+            "Set gateway geo-location"
+        );
+        assert_eq!(
+            Command::SetGatewayIndependence(true).label(),
+            "Set gateway independence"
+        );
+        assert_eq!(
+            Command::SetGatewayIndependenceNotifications(true).label(),
+            "Set gateway independence notifications"
+        );
+        assert_eq!(
+            Command::NetworkStatsSetEnabled(true).label(),
+            "Set network statistics"
+        );
+        assert_eq!(
+            Command::NetworkStatsAllowDisconnected(true).label(),
+            "Set statistics when disconnected"
+        );
+        assert_eq!(
+            Command::SplitTunnelSetEnabled(true).label(),
+            "Set split tunneling"
+        );
+        assert_eq!(
+            Command::SplitTunnelAddApp("C:\\app.exe".to_owned()).label(),
+            "Add split tunnel app"
+        );
+        assert_eq!(
+            Command::SplitTunnelRemoveApp("C:\\app.exe".to_owned()).label(),
+            "Remove split tunnel app"
+        );
+        assert_eq!(Command::SplitTunnelClear.label(), "Clear split tunnel apps");
+        assert_eq!(
+            Command::SplitTunnelSupported.label(),
+            "Check split tunnel support"
+        );
+        assert_eq!(
+            Command::GeoExclusionSetEnabled(true).label(),
+            "Set geo exclusion"
+        );
+        assert_eq!(
+            Command::GeoExclusionSetListenPort(1081).label(),
+            "Set geo exclusion port"
+        );
+        assert_eq!(
+            Command::GeoExclusionSetCountries(vec!["CN".to_owned()]).label(),
+            "Set geo exclusion countries"
+        );
         assert_eq!(
             Command::ListGateways(GatewayType::Wg).label(),
             "Load gateways"
@@ -1444,6 +1914,12 @@ mod tests {
         fail_account: bool,
         store_account_error: Option<String>,
         store_account_hang: bool,
+        /// Raw error returned by the next `set_transport_preference` call.
+        transport_preference_error: Option<String>,
+        /// Raw error returned by the next `set_custom_dns` call.
+        custom_dns_error: Option<String>,
+        /// Raw error returned by the next `set_mixnet_traffic_config` call.
+        mixnet_traffic_error: Option<String>,
         calls: Arc<Mutex<Vec<String>>>,
         block_next: Arc<AtomicBool>,
         started: Arc<Notify>,
@@ -1474,6 +1950,9 @@ mod tests {
                     fail_account: false,
                     store_account_error: None,
                     store_account_hang: false,
+                    transport_preference_error: None,
+                    custom_dns_error: None,
+                    mixnet_traffic_error: None,
                     calls: Arc::clone(&calls),
                     block_next: Arc::clone(&block),
                     started: Arc::clone(&started),
@@ -1606,6 +2085,122 @@ mod tests {
 
         async fn set_auto_connect(&mut self, _enable: bool) -> Result<(), String> {
             self.record("set_auto_connect").await;
+            Ok(())
+        }
+
+        async fn set_netstack(&mut self, _enable: bool) -> Result<(), String> {
+            self.record("set_netstack").await;
+            Ok(())
+        }
+
+        async fn set_enable_custom_dns(&mut self, _enable: bool) -> Result<(), String> {
+            self.record("set_enable_custom_dns").await;
+            Ok(())
+        }
+
+        async fn set_custom_dns(&mut self, _servers: Vec<DnsServer>) -> Result<(), String> {
+            self.record("set_custom_dns").await;
+            match self.custom_dns_error.clone() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        async fn set_mixnet_traffic_config(
+            &mut self,
+            _config: MixnetTrafficConfig,
+        ) -> Result<(), String> {
+            self.record("set_mixnet_traffic_config").await;
+            match self.mixnet_traffic_error.clone() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        async fn set_fronting_mode(&mut self, _mode: FrontingMode) -> Result<(), String> {
+            self.record("set_fronting_mode").await;
+            Ok(())
+        }
+
+        async fn set_transport_preference(
+            &mut self,
+            _preference: Option<BridgeTransport>,
+        ) -> Result<(), String> {
+            self.record("set_transport_preference").await;
+            match self.transport_preference_error.clone() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        async fn set_enable_geo_location(&mut self, _enable: bool) -> Result<(), String> {
+            self.record("set_enable_geo_location").await;
+            Ok(())
+        }
+
+        async fn set_enable_gateway_independence(&mut self, _enable: bool) -> Result<(), String> {
+            self.record("set_enable_gateway_independence").await;
+            Ok(())
+        }
+
+        async fn set_gateway_independence_notifications(
+            &mut self,
+            _enable: bool,
+        ) -> Result<(), String> {
+            self.record("set_gateway_independence_notifications").await;
+            Ok(())
+        }
+
+        async fn network_stats_set_enabled(&mut self, _enabled: bool) -> Result<(), String> {
+            self.record("network_stats_set_enabled").await;
+            Ok(())
+        }
+
+        async fn network_stats_allow_disconnected(&mut self, _allow: bool) -> Result<(), String> {
+            self.record("network_stats_allow_disconnected").await;
+            Ok(())
+        }
+
+        async fn is_split_tunnel_supported(&mut self) -> Result<bool, String> {
+            self.record("is_split_tunnel_supported").await;
+            Ok(true)
+        }
+
+        async fn set_enable_split_tunnel(&mut self, _enable: bool) -> Result<(), String> {
+            self.record("set_enable_split_tunnel").await;
+            Ok(())
+        }
+
+        async fn add_split_tunnel_app(&mut self, _app: SplitApp) -> Result<(), String> {
+            self.record("add_split_tunnel_app").await;
+            Ok(())
+        }
+
+        async fn remove_split_tunnel_app(&mut self, _app: SplitApp) -> Result<(), String> {
+            self.record("remove_split_tunnel_app").await;
+            Ok(())
+        }
+
+        async fn clear_split_tunnel_apps(&mut self) -> Result<(), String> {
+            self.record("clear_split_tunnel_apps").await;
+            Ok(())
+        }
+
+        async fn set_geo_exclusion_enabled(&mut self, _enabled: bool) -> Result<(), String> {
+            self.record("set_geo_exclusion_enabled").await;
+            Ok(())
+        }
+
+        async fn set_geo_exclusion_listen_port(&mut self, _port: u16) -> Result<(), String> {
+            self.record("set_geo_exclusion_listen_port").await;
+            Ok(())
+        }
+
+        async fn set_geo_exclusion_excluded_countries(
+            &mut self,
+            _countries: Vec<String>,
+        ) -> Result<(), String> {
+            self.record("set_geo_exclusion_excluded_countries").await;
             Ok(())
         }
 
@@ -2045,6 +2640,184 @@ mod tests {
                     "set_datacenter_exit",
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn wave5_settings_commands_map_to_expected_rpcs() {
+        test_runtime().block_on(async {
+            let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, calls, _, _, _) = FakeClient::new(ev_rx, false);
+            let timeout = Duration::from_millis(100);
+
+            for command in [
+                Command::SetEnableTwoHop(false),
+                Command::SetNetstack(true),
+                Command::SetEnableCustomDns(true),
+                Command::SetCustomDns(vec![plain_dns("1.1.1.1")]),
+                Command::SetMixnetTraffic(MixnetTrafficConfig::default()),
+                Command::SetFrontingMode(FrontingMode::Always),
+                Command::SetTransportPreference(Some(BridgeTransport::Quic)),
+                Command::SetTransportPreference(None),
+                Command::SetEnableGeoLocation(false),
+                Command::SetGatewayIndependence(true),
+                Command::SetGatewayIndependenceNotifications(true),
+                Command::NetworkStatsSetEnabled(true),
+                Command::NetworkStatsAllowDisconnected(false),
+                Command::SplitTunnelSetEnabled(true),
+                Command::SplitTunnelAddApp("C:\\a.exe".to_owned()),
+                Command::SplitTunnelRemoveApp("C:\\a.exe".to_owned()),
+                Command::SplitTunnelClear,
+                Command::SplitTunnelSupported,
+                Command::GeoExclusionSetEnabled(true),
+                Command::GeoExclusionSetListenPort(1081),
+                Command::GeoExclusionSetCountries(vec!["CN".to_owned()]),
+            ] {
+                let output = execute_command(&mut fake, command, timeout)
+                    .await
+                    .expect("wave 5 settings command");
+                assert!(matches!(
+                    output,
+                    CommandOutput::Unit | CommandOutput::Bool(true)
+                ));
+            }
+
+            assert_eq!(
+                &*calls.lock().unwrap(),
+                &[
+                    "set_enable_two_hop",
+                    "set_netstack",
+                    "set_enable_custom_dns",
+                    "set_custom_dns",
+                    "set_mixnet_traffic_config",
+                    "set_fronting_mode",
+                    "set_transport_preference",
+                    "set_transport_preference",
+                    "set_enable_geo_location",
+                    "set_enable_gateway_independence",
+                    "set_gateway_independence_notifications",
+                    "network_stats_set_enabled",
+                    "network_stats_allow_disconnected",
+                    "set_enable_split_tunnel",
+                    "add_split_tunnel_app",
+                    "remove_split_tunnel_app",
+                    "clear_split_tunnel_apps",
+                    "is_split_tunnel_supported",
+                    "set_geo_exclusion_enabled",
+                    "set_geo_exclusion_listen_port",
+                    "set_geo_exclusion_excluded_countries",
+                ]
+            );
+        });
+    }
+
+    fn plain_dns(address: &str) -> DnsServer {
+        DnsServer::Plain {
+            address: address.parse().expect("test IP"),
+            port: None,
+            ip_proto: nym_vpn_lib_types::PlainDnsProtocol::Udp,
+        }
+    }
+
+    #[test]
+    fn wave5_setting_errors_are_sanitized_to_fixed_codes() {
+        // Daemon transport rejection.
+        assert_eq!(
+            sanitize_setting_error("TLS/SSH bridge transports are disabled on this network"),
+            BRIDGE_TRANSPORT_DISABLED_CODE
+        );
+        // Daemon DNS validations (thiserror strings).
+        assert_eq!(
+            sanitize_setting_error("Too many DNS servers (6), at most 5 are supported"),
+            DNS_TOO_MANY_SERVERS_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("Empty server name is not supported (1.1.1.1)"),
+            DNS_EMPTY_SERVER_NAME_CODE
+        );
+        // Timeouts keep their existing code; unknown raw strings collapse.
+        assert_eq!(
+            sanitize_setting_error("Request timed out"),
+            REQUEST_TIMEOUT_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("raw transport detail with dummy phrase"),
+            SETTINGS_RPC_FAILED_CODE
+        );
+    }
+
+    #[test]
+    fn wave5_setting_errors_never_leak_raw_text_through_bridge() {
+        test_runtime().block_on(async {
+            let (emit, ui_rx, trace_log) = test_emitter_with_trace_log();
+            let (cmd_tx, mut cmd_rx) = unbounded_channel();
+            let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, _calls, _block, _started, _gate) = FakeClient::new(ev_rx, false);
+            fake.transport_preference_error = Some(
+                "TLS/SSH bridge transports are disabled on this network (dummy detail)".to_owned(),
+            );
+
+            let session = run_session(&emit, &mut cmd_rx, fake, Duration::from_millis(500));
+            tokio::pin!(session);
+            cmd_tx
+                .send(Outgoing {
+                    id: 1,
+                    command: Command::SetTransportPreference(Some(BridgeTransport::Tls)),
+                })
+                .unwrap();
+
+            let mut received = Vec::new();
+            drive_until(&mut session, || {
+                received.extend(ui_rx.try_iter());
+                received.iter().any(|event| {
+                    matches!(
+                        event,
+                        BridgeEvent::CommandResult {
+                            id: 1,
+                            result: Err(_),
+                            ..
+                        }
+                    )
+                })
+            })
+            .await;
+
+            let result = received
+                .iter()
+                .find_map(|event| match event {
+                    BridgeEvent::CommandResult {
+                        id: 1,
+                        result: Err(err),
+                        ..
+                    } => Some(err.clone()),
+                    _ => None,
+                })
+                .expect("transport failure result");
+            assert_eq!(result, BRIDGE_TRANSPORT_DISABLED_CODE);
+            for event in &received {
+                let debug = format!("{event:?}");
+                assert!(
+                    !debug.contains("dummy detail"),
+                    "raw daemon detail leaked into bridge event: {debug}"
+                );
+            }
+            let trace = trace_log.lock().unwrap().clone();
+            for line in &trace {
+                assert!(
+                    !line.contains("dummy detail"),
+                    "raw daemon detail leaked into bridge trace: {line}"
+                );
+            }
+            assert!(
+                trace
+                    .iter()
+                    .any(|line| line.contains(BRIDGE_TRANSPORT_DISABLED_CODE)),
+                "sanitized code should still be trace-visible: {trace:?}"
+            );
+
+            drop(ev_tx);
+            drop(cmd_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut session).await;
         });
     }
 

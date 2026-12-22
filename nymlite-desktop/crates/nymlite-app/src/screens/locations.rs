@@ -1757,10 +1757,10 @@ fn paint_locations_world(
     available_codes: &HashSet<String>,
 ) {
     let fit = view.fit(rect);
-    // Grid lines.
+    // Grid lines (shared graticule helpers: no equator, no prime meridian).
     let grid = Stroke::new(0.7_f32, theme::GRID);
-    for lat in [-30.0_f32, 0.0, 30.0, 60.0] {
-        let y = map::lat_to_y(lat);
+    for lat in map::graticule_lats() {
+        let y = map::lat_to_y(*lat);
         painter.add(egui::Shape::line_segment(
             [
                 fit.to_screen(pos2(0.0, y), view, rect),
@@ -1769,7 +1769,7 @@ fn paint_locations_world(
             grid,
         ));
     }
-    for lon in (-150..=150).step_by(30) {
+    for lon in map::graticule_lons() {
         let x = map::lon_to_x(lon as f32);
         painter.add(egui::Shape::line_segment(
             [

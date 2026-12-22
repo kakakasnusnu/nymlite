@@ -5,11 +5,13 @@ from the legacy Tauri app in `../nym-vpn-app`, which stays runnable (untouched)
 until the owner's manual sign-off.
 
 **Status: Cutover-ready — Phases 0–5 complete plus pre-cutover polish (Wave 4
-step 2).** The native shell now builds as **`NymLite.exe`** (owner naming
+step 2) and Wave 5.** The native shell now builds as **`NymLite.exe`** (owner
+naming
 decision; the Cargo package/lib target stays `nymlite-app`), with all Phases
-0–5 complete and the pre-cutover polish round merged. Final gate in this
-worktree: **169/169 unit tests green**, `cargo fmt --check` clean, release build
-produces `C:\ta-nymlite-w5\release\NymLite.exe` (8,911,872 bytes at the
+0–5 complete and the pre-cutover polish round merged. Wave 5 gate in this
+worktree: **187/187 unit tests green**, `cargo fmt --check` clean, release build
+produces `C:\ta-nymlite-w6\release\NymLite.exe`. Earlier cutover gate: release
+build `C:\ta-nymlite-w5\release\NymLite.exe` (8,911,872 bytes at the
 cutover review-fix commit), and both
 core uniffi checks are green. The shell talks to the system `nym-vpnd` service
 over its named-pipe gRPC interface, renders the full Connect screen (route map,
@@ -904,6 +906,103 @@ Rename-sensitive manual checks:
 9. **Icon / data dir** — Explorer, taskbar and Alt-Tab show the embedded
    multi-size NymLite icon; state and logs still live under
    `%APPDATA%\NymLite\` (`shell-state.ini`, `logs\nymlite.log`).
+
+## Wave 5: UI center-line fix, Settings centering, full settings surface
+
+### 1a. Map center lines removed
+- `map.rs` now exposes the shared pure graticule helpers `graticule_lats()`
+  (`[-30, 30, 60]`) and `graticule_lons()` (`-150..=150` step 30, excluding 0);
+  both map painters (`app.rs` `paint_grid`, `locations.rs`
+  `paint_locations_world`) consume them, so no painter draws latitude 0 or the
+  prime meridian any more. `lon_to_x(0) == MAP_WIDTH * 0.5`, so longitude 0 was
+  the second exact-center-crossing line and is excluded too.
+- `connect.rs` page glow was reworked from a hard-rimmed circle into a
+  two-ring gradient triangle fan (`paint_page_glow`).
+
+### 1b. Settings screen centering
+- `settings.rs::show()` and `render_unavailable()` now center the 820px grid
+  with the same math as the Connect card (`grid_offset_x(avail, width)`,
+  allocated via `UiBuilder::max_rect`) instead of the left-hugging
+  `allocate_ui_with_layout`; scrolling behaviour is unchanged.
+- `onboarding.rs` already used `centered_card` — no change needed.
+
+### 1c. Connect vs legacy parity
+Reviewed connect.rs against legacy `Connect.tsx`/`styles.css` (route card,
+route line, marker hit areas, error banner, mode segmented control, CTA,
+page glow). Everything matches except the page glow noted above; no other
+visual deltas were found.
+
+### 2. Bridge (Wave 5 commands)
+20 new commands via the existing `SessionClient`/`FakeClient`/`Command`/
+`label()`/`execute_command` pattern, 10s timeout:
+`SetEnableTwoHop`, `SetNetstack`, `SetEnableCustomDns`, `SetCustomDns`,
+`SetMixnetTraffic`, `SetFrontingMode`, `SetTransportPreference`,
+`SetEnableGeoLocation`, `SetGatewayIndependence`,
+`SetGatewayIndependenceNotifications`, `NetworkStatsSetEnabled`,
+`NetworkStatsAllowDisconnected`, `SplitTunnelSetEnabled`,
+`SplitTunnelAddApp`, `SplitTunnelRemoveApp`, `SplitTunnelClear`,
+`SplitTunnelSupported`, `GeoExclusionSetEnabled`,
+`GeoExclusionSetListenPort`, `GeoExclusionSetCountries`.
+- Wave 5 settings errors are sanitized in the bridge to fixed friendly codes
+  (`settings-rpc-failed`, `bridge-transport-disabled`, `dns-too-many-servers`,
+  `dns-empty-server-name`); raw daemon/transport text never crosses to traces,
+  events or notices. `friendly_error` maps the codes to fixed text.
+- Config events remain authoritative: `apply_config` bumps the config revision
+  and Settings drafts only auto-refresh while not dirty.
+
+### 3. Settings surface additions
+- Connection card: **Two-hop routing** toggle (WireGuard mode only; the toggle
+  is disabled with a note in Mixnet mode since the mixnet is always two-hop).
+- **Custom DNS** card: enable toggle, editable server rows (Plain / TLS /
+  HTTPS / QUIC, max 5, IP + optional port validation, server name required for
+  TLS/HTTPS/QUIC, HTTPS query path), applied as the ordered chain
+  `SetEnableCustomDns` → `SetCustomDns` (client-side mirror of the daemon's
+  `DnsServer::normalize`: port 0 → default, leading `/` on the query path).
+- **Privacy** card: network statistics, statistics-when-disconnected and
+  gateway geo-location filtering.
+- **Split tunneling** card: `is_split_tunnel_supported` is queried once per
+  session and the card is hidden unless supported; enabled toggle (direct) and
+  an app list applied as the ordered chain `SplitTunnelClear` +
+  `SplitTunnelAddApp` per path — the clear-then-re-add strategy is always
+  correct for arbitrary add/remove mixes without diffing against a stale
+  snapshot.
+- **Advanced** card (collapsed by default; collapsed = header only): netstack,
+  gateway independence (+ notifications), domain fronting segmented, bridge
+  transport segmented (`None` = automatic QUIC-first fallback), mixnet tuning
+  block (Mixnet mode only; poisson 0–200, average packet delay 0–200, message
+  sending delay 5–50 mirrored from the daemon validator, plus disable flags
+  and performance floors), and geo exclusion (enabled, service port, excluded
+  two-letter country codes) applied as the ordered chain
+  `GeoExclusionSetEnabled` → `GeoExclusionSetListenPort` →
+  `GeoExclusionSetCountries`.
+- `min_gateway_vpn_performance` is not exposed: there is no proto RPC for it.
+- All editor fields are optimistic with per-step rollback; failures keep the
+  screen draft for retry, and a successful chain lets the next authoritative
+  config event refresh the draft.
+
+### Wave 5 gate results
+| Check | Result |
+| --- | --- |
+| `cargo test` | 187 passed (up from 169; bridge Wave 5 RPC/sanitization, settings DNS/mixnet/geo/split helpers, graticule, centering, chain/rollback tests) |
+| `cargo fmt --check` | clean |
+| `cargo build --release` | `NymLite.exe` produced |
+
+### Wave 5 manual verification list
+1. Connect and Locations maps: no horizontal line at the equator or through
+   the map's exact centre; page glow looks soft-edged.
+2. Settings screen at narrow and wide window widths: the card column is
+   horizontally centered (previously left-hugging), and scrolling still works.
+3. Two-hop toggle off/on in WireGuard mode; disabled with note in Mixnet mode.
+4. Custom DNS: add up to 5 servers, invalid IP/port/SNI shows a friendly
+   validation error; Apply commits and the daemon config event refreshes the
+   rows; Revert discards edits; failure keeps the draft.
+5. Split tunneling card hidden when unsupported; when supported, add/remove
+   paths, Apply commits clear+re-add, enable toggle round-trips.
+6. Advanced card collapsed by default, opens on click; mixnet tuning only in
+   Mixnet mode; out-of-range tuning values rejected with friendly text; geo
+   exclusion port/countries validation.
+7. Toggle every Privacy row and confirm rollback text on failure (e.g. stop
+   the service before toggling) — notices show fixed friendly text only.
 
 ## Legacy retirement plan
 

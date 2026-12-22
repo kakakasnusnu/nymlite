@@ -1,6 +1,6 @@
 //! Application state, screen router, top bar and bridge action handling.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,8 +10,10 @@ use eframe::egui::{
     Vec2, pos2, vec2,
 };
 use nym_vpn_lib_types::{
-    AccountControllerState, BridgeMode, ExitPoint, Gateway, GatewayType, ParsedAccountLinks,
-    RecentGateways, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig,
+    AccountControllerState, BridgeMode, BridgeTransport, CustomDnsSettings, DnsServer, ExitPoint,
+    FrontingMode, Gateway, GatewayIndependence, GatewayType, GeoExclusionSettings,
+    MixnetTrafficConfig, NetworkStatisticsConfig, ParsedAccountLinks, RecentGateways, TunnelState,
+    TunnelType, VpnAccountSummary, VpnServiceConfig,
 };
 
 use crate::bridge::{
@@ -113,18 +115,80 @@ enum SettingField {
     BridgeMode,
     LockdownMode,
     AutoConnect,
+    TwoHop,
+    Netstack,
+    CustomDnsEnabled,
+    CustomDnsServers,
+    MixnetTraffic,
+    FrontingMode,
+    TransportPreference,
+    EnableGeoLocation,
+    GatewayIndependence,
+    GatewayIndependenceNotifications,
+    NetworkStatsEnabled,
+    NetworkStatsAllowDisconnected,
+    SplitTunnelEnabled,
+    SplitTunnelApps,
+    GeoExclusionEnabled,
+    GeoExclusionListenPort,
+    GeoExclusionCountries,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum SettingValue {
     Bool(bool),
     BridgeMode(BridgeMode),
+    FrontingMode(FrontingMode),
+    TransportPreference(Option<BridgeTransport>),
+    MixnetTraffic(MixnetTrafficConfig),
+    DnsServers(Vec<DnsServer>),
+    GatewayIndependence(GatewayIndependence),
+    NetworkStats(NetworkStatisticsConfig),
+    SplitApps(Vec<nym_vpn_lib_types::SplitApp>),
+    ListenPort(u16),
+    CountryList(Vec<String>),
 }
 
 /// One in-flight settings RPC with the value to restore if it fails.
 struct PendingSetting {
     field: SettingField,
     previous: SettingValue,
+}
+
+/// Kind of an ordered settings apply chain; drives which draft the Settings
+/// screen clears/marks clean when the chain finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainKind {
+    CustomDns,
+    Mixnet,
+    SplitTunnel,
+    GeoExclusion,
+}
+
+/// One step of an ordered settings apply chain.
+struct ChainStep {
+    field: SettingField,
+    previous: SettingValue,
+    command: Command,
+}
+
+/// An ordered chain of settings commands (custom DNS enable+servers, mixnet
+/// tuning, split tunnel clear+re-add, geo exclusion port+countries), mirroring
+/// the Locations apply chain: the next command is only sent after the previous
+/// one succeeds, the first failure aborts the chain and rolls back the failed
+/// step's optimistic value, and the in-screen draft is kept for retry. The
+/// in-flight `Command` itself is consumed by the bridge, so only its label is
+/// kept for error messages.
+struct PendingChain {
+    kind: ChainKind,
+    current_id: RequestId,
+    step_field: SettingField,
+    step_previous: SettingValue,
+    step_label: &'static str,
+    remaining: VecDeque<ChainStep>,
+    /// Authoritative config revision at chain start; rollback is skipped when
+    /// `apply_config` bumped the revision (a newer daemon config arrived).
+    config_revision: u64,
 }
 
 /// Phase 4 account/settings bookkeeping grouped into one `Default` struct to
@@ -144,14 +208,30 @@ pub struct AccountBookkeeping {
     pub forget_busy: bool,
     pending_forget: Option<RequestId>,
     pending_settings: HashMap<RequestId, PendingSetting>,
+    /// In-flight ordered settings chain (custom DNS / split tunnel / geo
+    /// exclusion); at most one runs at a time.
+    pending_chain: Option<PendingChain>,
+    /// Cached `is_split_tunnel_supported` (queried once per session).
+    pub split_tunnel_supported: Option<bool>,
+    split_tunnel_query_attempted: bool,
+    pending_split_tunnel_query: Option<RequestId>,
     pub settings_ui: SettingsUiState,
     pub onboarding: OnboardingState,
 }
 
 impl AccountBookkeeping {
     /// Clears in-flight bookkeeping after a daemon session ends/goes down.
-    fn reset_pending(&mut self) {
+    /// Returns the in-flight chain step so the caller can roll its optimistic
+    /// value back (committed steps stay applied until the authoritative
+    /// config arrives; the screen draft is kept like the Locations draft).
+    fn reset_pending(&mut self) -> Option<(SettingField, SettingValue)> {
         self.pending_settings.clear();
+        let aborted = self
+            .pending_chain
+            .take()
+            .map(|chain| (chain.step_field, chain.step_previous));
+        self.pending_split_tunnel_query = None;
+        self.split_tunnel_query_attempted = false;
         self.pending_account_refresh = None;
         self.pending_account_state = None;
         self.pending_account_id = None;
@@ -168,6 +248,7 @@ impl AccountBookkeeping {
         if self.account_links.is_none() {
             self.onboarding.links_requested = false;
         }
+        aborted
     }
 }
 
@@ -532,7 +613,9 @@ impl NymLiteApp {
         self.gateways_loading.clear();
         self.pending_recent = None;
         crate::screens::locations::reset_pending(self); // Phase 3 hook
-        self.account_ui.reset_pending();
+        if let Some((field, previous)) = self.account_ui.reset_pending() {
+            self.rollback_setting(field, previous);
+        }
     }
 
     fn cancel_refresh_state(&mut self) {
@@ -557,6 +640,15 @@ impl NymLiteApp {
             self.cancel_refresh_state();
             self.push_notice(NoticeKind::Danger, "Exit refresh timed out. Try again.");
         }
+    }
+
+    /// Kind of the in-flight ordered settings chain, if any (used by the
+    /// Settings screen to disable the matching Apply button).
+    pub fn pending_chain_kind(&self) -> Option<ChainKind> {
+        self.account_ui
+            .pending_chain
+            .as_ref()
+            .map(|chain| chain.kind)
     }
 
     pub(crate) fn config_revision(&self) -> u64 {
@@ -682,6 +774,27 @@ impl NymLiteApp {
             self.busy_connect = false;
             if let Err(err) = result {
                 self.tunnel_error = Some(friendly_error(command, &err));
+            }
+            return;
+        }
+        // Ordered settings chain (custom DNS / split tunnel apps / geo
+        // exclusion): a success sends the next step, a failure aborts the
+        // chain, rolls back the failed step's optimistic value (unless a
+        // newer authoritative config event arrived) and keeps the screen
+        // draft, like the Locations apply chain.
+        if self
+            .account_ui
+            .pending_chain
+            .as_ref()
+            .is_some_and(|chain| chain.current_id == id)
+        {
+            self.handle_chain_result(id, result);
+            return;
+        }
+        if self.account_ui.pending_split_tunnel_query == Some(id) {
+            self.account_ui.pending_split_tunnel_query = None;
+            if let Ok(CommandOutput::Bool(supported)) = result {
+                self.account_ui.split_tunnel_supported = Some(supported);
             }
             return;
         }
@@ -1171,6 +1284,379 @@ impl NymLiteApp {
         crate::screens::locations::set_exit_class(self, pref);
     }
 
+    // ── wave 5 settings actions ─────────────────────────────────────────────
+
+    /// Sends one settings command optimistically: `mutate` is applied to the
+    /// config snapshot immediately and `previous` is restored on failure. The
+    /// caller checks `current != desired` first so no duplicate RPCs are sent.
+    fn send_setting(
+        &mut self,
+        field: SettingField,
+        previous: SettingValue,
+        command: Command,
+        label: &'static str,
+        mutate: impl FnOnce(&mut VpnServiceConfig),
+    ) {
+        match self.bridge.as_ref().and_then(|bridge| bridge.send(command)) {
+            Some(id) => {
+                if let Some(config) = self.config.as_mut() {
+                    mutate(config);
+                }
+                self.account_ui
+                    .pending_settings
+                    .insert(id, PendingSetting { field, previous });
+            }
+            None => {
+                let text = friendly_error(label, "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
+        }
+    }
+
+    fn bool_setting(&mut self, field: SettingField, command: Command, label: &'static str) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let current = match field {
+            SettingField::Netstack => config.netstack,
+            SettingField::TwoHop => config.enable_two_hop,
+            SettingField::EnableGeoLocation => {
+                config
+                    .gateway_selection_algorithm_config
+                    .enable_geo_location
+            }
+            SettingField::GatewayIndependence => config.gateway_independence.active(),
+            SettingField::GatewayIndependenceNotifications => {
+                config.gateway_independence.enable_notifications
+            }
+            SettingField::NetworkStatsEnabled => config.network_stats.enabled,
+            SettingField::NetworkStatsAllowDisconnected => config.network_stats.allow_disconnected,
+            SettingField::SplitTunnelEnabled => config.split_tunnel.enabled,
+            SettingField::GeoExclusionEnabled => config.geo_exclusion.enabled,
+            SettingField::CustomDnsEnabled => config.custom_dns.enabled,
+            _ => return,
+        };
+        let desired = match &command {
+            Command::SetEnableTwoHop(value)
+            | Command::SetNetstack(value)
+            | Command::SetEnableGeoLocation(value)
+            | Command::SetGatewayIndependence(value)
+            | Command::SetGatewayIndependenceNotifications(value)
+            | Command::NetworkStatsSetEnabled(value)
+            | Command::NetworkStatsAllowDisconnected(value)
+            | Command::SplitTunnelSetEnabled(value)
+            | Command::GeoExclusionSetEnabled(value)
+            | Command::SetEnableCustomDns(value) => *value,
+            _ => return,
+        };
+        if current == desired {
+            return;
+        }
+        let previous = match field {
+            SettingField::GatewayIndependence | SettingField::GatewayIndependenceNotifications => {
+                SettingValue::GatewayIndependence(config.gateway_independence.clone())
+            }
+            SettingField::NetworkStatsEnabled | SettingField::NetworkStatsAllowDisconnected => {
+                SettingValue::NetworkStats(config.network_stats.clone())
+            }
+            _ => SettingValue::Bool(current),
+        };
+        self.send_setting(field, previous, command, label, |config| match field {
+            SettingField::TwoHop => config.enable_two_hop = desired,
+            SettingField::Netstack => config.netstack = desired,
+            SettingField::EnableGeoLocation => {
+                config
+                    .gateway_selection_algorithm_config
+                    .enable_geo_location = desired
+            }
+            SettingField::GatewayIndependence => config.gateway_independence.set_enabled(desired),
+            SettingField::GatewayIndependenceNotifications => {
+                config.gateway_independence.enable_notifications = desired
+            }
+            SettingField::NetworkStatsEnabled => config.network_stats.enabled = desired,
+            SettingField::NetworkStatsAllowDisconnected => {
+                config.network_stats.allow_disconnected = desired
+            }
+            SettingField::SplitTunnelEnabled => config.split_tunnel.enabled = desired,
+            SettingField::GeoExclusionEnabled => config.geo_exclusion.enabled = desired,
+            SettingField::CustomDnsEnabled => config.custom_dns.enabled = desired,
+            _ => {}
+        });
+    }
+
+    pub fn set_netstack(&mut self, enabled: bool) {
+        self.bool_setting(
+            SettingField::Netstack,
+            Command::SetNetstack(enabled),
+            "Set netstack",
+        );
+    }
+
+    /// Two-hop routing is a WireGuard-mode choice; in mixnet mode the tunnel is
+    /// always two-hop (the Settings screen disables the toggle there).
+    pub fn set_two_hop(&mut self, enabled: bool) {
+        self.bool_setting(
+            SettingField::TwoHop,
+            Command::SetEnableTwoHop(enabled),
+            "Set two-hop",
+        );
+    }
+
+    /// Applies mixnet traffic tuning as a one-step chain so the Settings draft
+    /// is cleared on the authoritative success and restored on failure, like
+    /// the other editors. The daemon validates the ranges (`invalid_argument`
+    /// on bad values) and the bridge remaps that error to a fixed code.
+    pub fn apply_mixnet_traffic(&mut self, mixnet_traffic: MixnetTrafficConfig) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if config.mixnet_traffic == mixnet_traffic {
+            return;
+        }
+        let previous = config.mixnet_traffic.clone();
+        self.start_chain(
+            ChainKind::Mixnet,
+            vec![ChainStep {
+                field: SettingField::MixnetTraffic,
+                previous: SettingValue::MixnetTraffic(previous),
+                command: Command::SetMixnetTraffic(mixnet_traffic),
+            }],
+        );
+    }
+
+    pub fn set_fronting_mode(&mut self, mode: FrontingMode) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if config.fronting_mode == mode {
+            return;
+        }
+        self.send_setting(
+            SettingField::FrontingMode,
+            SettingValue::FrontingMode(config.fronting_mode),
+            Command::SetFrontingMode(mode),
+            "Set fronting",
+            |config| config.fronting_mode = mode,
+        );
+    }
+
+    /// `None` keeps the daemon's automatic transport preference
+    /// (QUIC-first-then-fallback); a value pins one transport.
+    pub fn set_transport_preference(&mut self, preference: Option<BridgeTransport>) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if config.transport_preference == preference {
+            return;
+        }
+        self.send_setting(
+            SettingField::TransportPreference,
+            SettingValue::TransportPreference(config.transport_preference),
+            Command::SetTransportPreference(preference),
+            "Set bridge transport",
+            |config| config.transport_preference = preference,
+        );
+    }
+
+    pub fn set_enable_geo_location(&mut self, enabled: bool) {
+        self.bool_setting(
+            SettingField::EnableGeoLocation,
+            Command::SetEnableGeoLocation(enabled),
+            "Set gateway geo-location",
+        );
+    }
+
+    /// `set_enable_gateway_independence` sets all three independence flags at
+    /// once (`GatewayIndependence::set_enabled`), so the optimistic write and
+    /// the rollback restore the whole sub-struct.
+    pub fn set_gateway_independence(&mut self, enabled: bool) {
+        self.bool_setting(
+            SettingField::GatewayIndependence,
+            Command::SetGatewayIndependence(enabled),
+            "Set gateway independence",
+        );
+    }
+
+    pub fn set_gateway_independence_notifications(&mut self, enabled: bool) {
+        self.bool_setting(
+            SettingField::GatewayIndependenceNotifications,
+            Command::SetGatewayIndependenceNotifications(enabled),
+            "Set gateway independence notifications",
+        );
+    }
+
+    pub fn set_network_stats_enabled(&mut self, enabled: bool) {
+        self.bool_setting(
+            SettingField::NetworkStatsEnabled,
+            Command::NetworkStatsSetEnabled(enabled),
+            "Set network statistics",
+        );
+    }
+
+    pub fn set_network_stats_allow_disconnected(&mut self, allow: bool) {
+        self.bool_setting(
+            SettingField::NetworkStatsAllowDisconnected,
+            Command::NetworkStatsAllowDisconnected(allow),
+            "Set statistics when disconnected",
+        );
+    }
+
+    pub fn set_split_tunnel_enabled(&mut self, enabled: bool) {
+        self.bool_setting(
+            SettingField::SplitTunnelEnabled,
+            Command::SplitTunnelSetEnabled(enabled),
+            "Set split tunneling",
+        );
+    }
+
+    /// Queries `is_split_tunnel_supported` once per session (cached); the
+    /// Settings screen hides the Split tunneling card until it answers `true`.
+    pub fn ensure_split_tunnel_supported(&mut self) {
+        if self.account_ui.split_tunnel_supported.is_some()
+            || self.account_ui.split_tunnel_query_attempted
+            || self.account_ui.pending_split_tunnel_query.is_some()
+        {
+            return;
+        }
+        let Some(id) = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::SplitTunnelSupported))
+        else {
+            return;
+        };
+        self.account_ui.split_tunnel_query_attempted = true;
+        self.account_ui.pending_split_tunnel_query = Some(id);
+    }
+
+    /// Starts an ordered settings apply chain. The first command is sent now
+    /// with its optimistic config write; follow-ups are sent one at a time
+    /// from `handle_command_result` and the first failure aborts the chain.
+    fn start_chain(&mut self, kind: ChainKind, steps: Vec<ChainStep>) {
+        if self.account_ui.pending_chain.is_some() {
+            self.push_notice(NoticeKind::Warn, "Wait for the current change to finish.");
+            return;
+        }
+        let mut steps = VecDeque::from(steps);
+        let Some(first) = steps.pop_front() else {
+            return;
+        };
+        let ChainStep {
+            field,
+            previous,
+            command,
+        } = first;
+        let label = command.label();
+        // Optimistic write lands before the command is queued; if the bridge
+        // is unavailable the step's `previous` value is rolled back below.
+        if let Some(config) = self.config.as_mut() {
+            optimistic_write_for_command(config, field, &command);
+        }
+        let Some(id) = self.bridge.as_ref().and_then(|bridge| bridge.send(command)) else {
+            self.rollback_setting(field, previous);
+            let text = friendly_error(label, "Bridge unavailable");
+            self.push_notice(NoticeKind::Danger, text);
+            self.mark_bridge_down("The VPN service bridge is not running.");
+            return;
+        };
+        let config_revision = self.config_revision();
+        self.account_ui.pending_chain = Some(PendingChain {
+            kind,
+            current_id: id,
+            step_field: field,
+            step_previous: previous,
+            step_label: label,
+            remaining: steps,
+            config_revision,
+        });
+    }
+
+    /// Applies custom DNS as an ordered chain: `SetEnableCustomDns` first,
+    /// then `SetCustomDns`, aborting on the first failure and keeping the
+    /// screen draft for retry.
+    pub fn apply_custom_dns(&mut self, settings: CustomDnsSettings) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if config.custom_dns == settings {
+            return;
+        }
+        let previous = config.custom_dns.clone();
+        let steps = vec![
+            ChainStep {
+                field: SettingField::CustomDnsEnabled,
+                previous: SettingValue::Bool(previous.enabled),
+                command: Command::SetEnableCustomDns(settings.enabled),
+            },
+            ChainStep {
+                field: SettingField::CustomDnsServers,
+                previous: SettingValue::DnsServers(previous.dns_servers),
+                command: Command::SetCustomDns(settings.dns_servers),
+            },
+        ];
+        self.start_chain(ChainKind::CustomDns, steps);
+    }
+
+    /// Applies the split tunnel app list as `clear` + re-add of the full
+    /// desired list — the simplest strategy that is always correct for any
+    /// add/remove mix (no per-item diffing against a stale snapshot). The
+    /// daemon treats a clear with no adds as an empty exclusion list.
+    pub fn apply_split_tunnel_apps(&mut self, apps: Vec<nym_vpn_lib_types::SplitApp>) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if config.split_tunnel.apps == apps {
+            return;
+        }
+        let previous = config.split_tunnel.apps.clone();
+        let mut steps = vec![ChainStep {
+            field: SettingField::SplitTunnelApps,
+            previous: SettingValue::SplitApps(previous),
+            command: Command::SplitTunnelClear,
+        }];
+        let mut evolving: Vec<nym_vpn_lib_types::SplitApp> = Vec::new();
+        for app in apps {
+            steps.push(ChainStep {
+                field: SettingField::SplitTunnelApps,
+                previous: SettingValue::SplitApps(evolving.clone()),
+                command: Command::SplitTunnelAddApp(app.path.clone()),
+            });
+            evolving.push(app);
+        }
+        self.start_chain(ChainKind::SplitTunnel, steps);
+    }
+
+    /// Applies the geo exclusion block as an ordered chain: enable flag,
+    /// listen port, then excluded country codes.
+    pub fn apply_geo_exclusion(&mut self, settings: GeoExclusionSettings) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if config.geo_exclusion == settings {
+            return;
+        }
+        let previous = config.geo_exclusion.clone();
+        let steps = vec![
+            ChainStep {
+                field: SettingField::GeoExclusionEnabled,
+                previous: SettingValue::Bool(previous.enabled),
+                command: Command::GeoExclusionSetEnabled(settings.enabled),
+            },
+            ChainStep {
+                field: SettingField::GeoExclusionListenPort,
+                previous: SettingValue::ListenPort(previous.listen_port),
+                command: Command::GeoExclusionSetListenPort(settings.listen_port),
+            },
+            ChainStep {
+                field: SettingField::GeoExclusionCountries,
+                previous: SettingValue::CountryList(previous.excluded_countries),
+                command: Command::GeoExclusionSetCountries(settings.excluded_countries),
+            },
+        ];
+        self.start_chain(ChainKind::GeoExclusion, steps);
+    }
+
     fn rollback_setting(&mut self, field: SettingField, previous: SettingValue) {
         match (field, previous) {
             (SettingField::AllowLan, SettingValue::Bool(value)) => {
@@ -1208,11 +1694,150 @@ impl NymLiteApp {
                     config.bridge_mode = value;
                 }
             }
+            (SettingField::TwoHop, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.enable_two_hop = value;
+                }
+            }
+            (SettingField::Netstack, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.netstack = value;
+                }
+            }
+            (SettingField::CustomDnsEnabled, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.custom_dns.enabled = value;
+                }
+            }
+            (SettingField::CustomDnsServers, SettingValue::DnsServers(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.custom_dns.dns_servers = value;
+                }
+            }
+            (SettingField::MixnetTraffic, SettingValue::MixnetTraffic(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.mixnet_traffic = value;
+                }
+            }
+            (SettingField::FrontingMode, SettingValue::FrontingMode(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.fronting_mode = value;
+                }
+            }
+            (SettingField::TransportPreference, SettingValue::TransportPreference(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.transport_preference = value;
+                }
+            }
+            (SettingField::EnableGeoLocation, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config
+                        .gateway_selection_algorithm_config
+                        .enable_geo_location = value;
+                }
+            }
+            (SettingField::GatewayIndependence, SettingValue::GatewayIndependence(value))
+            | (
+                SettingField::GatewayIndependenceNotifications,
+                SettingValue::GatewayIndependence(value),
+            ) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.gateway_independence = value;
+                }
+            }
+            (SettingField::NetworkStatsEnabled, SettingValue::NetworkStats(value))
+            | (SettingField::NetworkStatsAllowDisconnected, SettingValue::NetworkStats(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.network_stats = value;
+                }
+            }
+            (SettingField::SplitTunnelEnabled, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.split_tunnel.enabled = value;
+                }
+            }
+            (SettingField::SplitTunnelApps, SettingValue::SplitApps(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.split_tunnel.apps = value;
+                }
+            }
+            (SettingField::GeoExclusionEnabled, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.geo_exclusion.enabled = value;
+                }
+            }
+            (SettingField::GeoExclusionListenPort, SettingValue::ListenPort(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.geo_exclusion.listen_port = value;
+                }
+            }
+            (SettingField::GeoExclusionCountries, SettingValue::CountryList(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.geo_exclusion.excluded_countries = value;
+                }
+            }
             _ => {}
         }
     }
 
     // ── account actions (Phase 4) ───────────────────────────────────────────
+
+    /// Advances (or aborts) an ordered settings chain after one step's
+    /// `CommandResult`.
+    fn handle_chain_result(&mut self, id: RequestId, result: Result<CommandOutput, String>) {
+        let mut chain = self
+            .account_ui
+            .pending_chain
+            .take()
+            .expect("pending chain exists when its step result arrives");
+        debug_assert_eq!(chain.current_id, id);
+        match result {
+            Ok(_) => {
+                if let Some(next) = chain.remaining.pop_front() {
+                    let label = next.command.label();
+                    // Optimistic write for this step lands before the command
+                    // is queued; rollback on failure restores `previous`.
+                    if let Some(config) = self.config.as_mut() {
+                        optimistic_write_for_command(config, next.field, &next.command);
+                    }
+                    match self
+                        .bridge
+                        .as_ref()
+                        .and_then(|bridge| bridge.send(next.command))
+                    {
+                        Some(next_id) => {
+                            chain.current_id = next_id;
+                            chain.step_field = next.field;
+                            chain.step_previous = next.previous;
+                            chain.step_label = label;
+                            self.account_ui.pending_chain = Some(chain);
+                        }
+                        None => {
+                            // The bridge is gone mid-chain: roll the unsent
+                            // step's optimistic value back and keep the draft.
+                            self.rollback_setting(next.field, next.previous);
+                            let text = friendly_error(label, "Bridge unavailable");
+                            self.push_notice(NoticeKind::Danger, text);
+                            self.mark_bridge_down("The VPN service bridge is not running.");
+                        }
+                    }
+                } else {
+                    // Chain finished successfully: let the Settings screen
+                    // mark its draft clean (config events stay authoritative).
+                    crate::screens::settings::finish_chain(self, chain.kind);
+                }
+            }
+            Err(err) => {
+                let superseded = self.config_revision() != chain.config_revision;
+                if !superseded {
+                    self.rollback_setting(chain.step_field, chain.step_previous);
+                }
+                let text = friendly_error(chain.step_label, &err);
+                self.push_notice(NoticeKind::Danger, text);
+                // The draft is kept so the user can retry or cancel.
+            }
+        }
+    }
 
     fn request_account_details(&mut self) {
         if !matches!(self.daemon, Some(DaemonState::Ok(_))) {
@@ -2022,6 +2647,36 @@ fn same_view(a: MapView, b: MapView) -> bool {
     (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01 && (a.width - b.width).abs() < 0.01
 }
 
+/// Applies the optimistic config write for a settings chain step the moment
+/// its command is sent. Only chain commands reach here.
+fn optimistic_write_for_command(
+    config: &mut VpnServiceConfig,
+    field: SettingField,
+    command: &Command,
+) {
+    match command {
+        Command::SetEnableCustomDns(value) => config.custom_dns.enabled = *value,
+        Command::SetCustomDns(servers) => config.custom_dns.dns_servers = servers.clone(),
+        Command::SetMixnetTraffic(cfg) => config.mixnet_traffic = cfg.clone(),
+        Command::SplitTunnelClear => config.split_tunnel.apps = Vec::new(),
+        Command::SplitTunnelAddApp(path) => config
+            .split_tunnel
+            .apps
+            .push(nym_vpn_lib_types::SplitApp::new(path.clone())),
+        Command::SplitTunnelRemoveApp(path) => {
+            config.split_tunnel.apps.retain(|app| app.path != *path)
+        }
+        Command::GeoExclusionSetEnabled(value) => config.geo_exclusion.enabled = *value,
+        Command::GeoExclusionSetListenPort(port) => config.geo_exclusion.listen_port = *port,
+        Command::GeoExclusionSetCountries(countries) => {
+            config.geo_exclusion.excluded_countries = countries.clone()
+        }
+        _ => {
+            let _ = field;
+        }
+    }
+}
+
 /// Cheap session entropy for Refresh/region picks (legacy used `Math.random`).
 pub(crate) fn random_fraction() -> f32 {
     let nanos = SystemTime::now()
@@ -2060,17 +2715,33 @@ pub(crate) fn friendly_error(command: &str, err: &str) -> String {
     if trimmed.is_empty() {
         return format!("{command} failed.");
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("service offline")
-        || lower.contains("not reachable")
-        || lower.contains("transport")
-    {
-        return "The VPN service is not reachable.".to_owned();
+    // Fixed bridge codes from the Wave 5 settings sanitization map to fixed
+    // friendly text; raw daemon details are never echoed for these commands.
+    match trimmed {
+        crate::bridge::BRIDGE_TRANSPORT_DISABLED_CODE => {
+            "This bridge transport is not available on this network.".to_owned()
+        }
+        crate::bridge::DNS_TOO_MANY_SERVERS_CODE => {
+            "Custom DNS supports at most 5 servers.".to_owned()
+        }
+        crate::bridge::DNS_EMPTY_SERVER_NAME_CODE => {
+            "DNS over TLS, HTTPS and QUIC needs a server name (SNI).".to_owned()
+        }
+        crate::bridge::SETTINGS_RPC_FAILED_CODE => format!("{command} failed."),
+        _ => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("service offline")
+                || lower.contains("not reachable")
+                || lower.contains("transport")
+            {
+                return "The VPN service is not reachable.".to_owned();
+            }
+            if lower.contains("authentication") || lower.contains("auth denied") {
+                return "The VPN service refused the connection.".to_owned();
+            }
+            format!("{command} failed: {trimmed}")
+        }
     }
-    if lower.contains("authentication") || lower.contains("auth denied") {
-        return "The VPN service refused the connection.".to_owned();
-    }
-    format!("{command} failed: {trimmed}")
 }
 
 impl eframe::App for NymLiteApp {
@@ -2207,8 +2878,8 @@ fn base_mesh(world: &World) -> egui::Mesh {
 fn paint_grid(painter: &egui::Painter, view: &MapView, fit: MapFit, rect: Rect) {
     let stroke = Stroke::new(0.7_f32, theme::GRID);
 
-    for lat in [-30.0_f32, 0.0, 30.0, 60.0] {
-        let y = map::lat_to_y(lat);
+    for lat in map::graticule_lats() {
+        let y = map::lat_to_y(*lat);
         painter.add(Shape::line_segment(
             [
                 fit.to_screen(pos2(0.0, y), *view, rect),
@@ -2218,7 +2889,7 @@ fn paint_grid(painter: &egui::Painter, view: &MapView, fit: MapFit, rect: Rect) 
         ));
     }
 
-    for lon in (-150..=150).step_by(30) {
+    for lon in map::graticule_lons() {
         let x = map::lon_to_x(lon as f32);
         painter.add(Shape::line_segment(
             [
@@ -2886,7 +3557,7 @@ pub(crate) mod tests {
 
         // Nothing is queued (and the guard stays false) while offline.
         app.daemon = Some(DaemonState::Down("offline".to_owned()));
-        app.account_ui.reset_pending();
+        let _ = app.account_ui.reset_pending();
         app.ensure_account_details();
         assert!(!app.account_ui.account_details_requested);
         assert!(commands.try_recv().is_err());
@@ -3037,5 +3708,202 @@ pub(crate) mod tests {
             .unwrap();
         app.pump_bridge();
         assert_eq!(app.exit_class_pref, ExitClass::Residential);
+    }
+
+    #[test]
+    fn wave5_bool_settings_drive_daemon_and_rollback() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+
+        // Two-hop defaults to on: turning it off must reach the daemon.
+        app.set_two_hop(false);
+        app.set_netstack(true);
+        // Independence defaults to active: turning it off must reach the daemon.
+        app.set_gateway_independence(false);
+        app.set_network_stats_allow_disconnected(true);
+        app.set_split_tunnel_enabled(true);
+        app.set_transport_preference(Some(BridgeTransport::Tls));
+        app.set_fronting_mode(FrontingMode::Always);
+
+        for label in [
+            "Set two-hop",
+            "Set netstack",
+            "Set gateway independence",
+            "Set statistics when disconnected",
+            "Set split tunneling",
+            "Set bridge transport",
+            "Set fronting",
+        ] {
+            let outgoing = commands.try_recv().expect("setting command queued");
+            assert_eq!(outgoing.command.label(), label, "unexpected command");
+            app.handle_command_result(outgoing.id, label, Ok(CommandOutput::Unit));
+        }
+
+        let config = app.config.as_ref().unwrap();
+        assert!(!config.enable_two_hop);
+        assert!(config.netstack);
+        assert!(!config.gateway_independence.active());
+        assert!(config.network_stats.allow_disconnected);
+        assert!(config.split_tunnel.enabled);
+        assert_eq!(config.transport_preference, Some(BridgeTransport::Tls));
+        assert_eq!(config.fronting_mode, FrontingMode::Always);
+
+        // Failure rolls the last change back.
+        let id = {
+            app.set_transport_preference(None);
+            let outgoing = commands.try_recv().expect("rollback target queued");
+            outgoing.id
+        };
+        app.handle_command_result(
+            id,
+            "Set bridge transport",
+            Err(crate::bridge::BRIDGE_TRANSPORT_DISABLED_CODE.to_owned()),
+        );
+        assert_eq!(
+            app.config.as_ref().unwrap().transport_preference,
+            Some(BridgeTransport::Tls)
+        );
+    }
+
+    #[test]
+    fn split_tunnel_apply_chain_clears_then_readds() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+
+        // Start with two apps configured.
+        let mut config = VpnServiceConfig::default();
+        config.split_tunnel.enabled = true;
+        config
+            .split_tunnel
+            .apps
+            .push(nym_vpn_lib_types::SplitApp::new("C:\\keep.exe".to_owned()));
+        config
+            .split_tunnel
+            .apps
+            .push(nym_vpn_lib_types::SplitApp::new("C:\\drop.exe".to_owned()));
+        events_replay_config(&mut app, config);
+        // apply_config pre-loads gateways for the mode; drain that traffic.
+        while commands.try_recv().is_ok() {}
+
+        // Desired list: only C:\\add.exe — implemented as clear + re-add.
+        app.apply_split_tunnel_apps(vec![nym_vpn_lib_types::SplitApp::new(
+            "C:\\add.exe".to_owned(),
+        )]);
+
+        let clear = commands.try_recv().expect("SplitTunnelClear queued");
+        assert!(matches!(clear.command, Command::SplitTunnelClear));
+        // Optimistic write already cleared the local list.
+        assert!(app.config.as_ref().unwrap().split_tunnel.apps.is_empty());
+
+        // Success advances to the re-add step.
+        app.handle_command_result(clear.id, "Clear split tunnel apps", Ok(CommandOutput::Unit));
+        let add = commands.try_recv().expect("SplitTunnelAddApp queued");
+        assert!(
+            matches!(add.command, Command::SplitTunnelAddApp(ref path) if path == "C:\\add.exe")
+        );
+
+        // Failure of the add step rolls it back (no config event in between).
+        app.handle_command_result(
+            add.id,
+            "Add split tunnel app",
+            Err(crate::bridge::SETTINGS_RPC_FAILED_CODE.to_owned()),
+        );
+        assert!(app.config.as_ref().unwrap().split_tunnel.apps.is_empty());
+        assert!(app.account_ui.pending_chain.is_none());
+
+        // Fresh full chain succeeds end to end.
+        app.apply_split_tunnel_apps(vec![
+            nym_vpn_lib_types::SplitApp::new("C:\\a.exe".to_owned()),
+            nym_vpn_lib_types::SplitApp::new("C:\\b.exe".to_owned()),
+        ]);
+        let clear = commands.try_recv().expect("SplitTunnelClear queued");
+        app.handle_command_result(clear.id, "Clear split tunnel apps", Ok(CommandOutput::Unit));
+        let add_a = commands.try_recv().expect("first add queued");
+        app.handle_command_result(add_a.id, "Add split tunnel app", Ok(CommandOutput::Unit));
+        let add_b = commands.try_recv().expect("second add queued");
+        app.handle_command_result(add_b.id, "Add split tunnel app", Ok(CommandOutput::Unit));
+        assert!(app.account_ui.pending_chain.is_none());
+        assert_eq!(
+            app.config
+                .as_ref()
+                .unwrap()
+                .split_tunnel
+                .apps
+                .iter()
+                .map(|app| app.path.clone())
+                .collect::<Vec<_>>(),
+            vec!["C:\\a.exe".to_owned(), "C:\\b.exe".to_owned()]
+        );
+    }
+
+    #[test]
+    fn custom_dns_chain_applies_enable_then_servers() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let servers = vec![DnsServer::Plain {
+            address: "1.1.1.1".parse().unwrap(),
+            port: Some(53),
+            ip_proto: nym_vpn_lib_types::PlainDnsProtocol::Udp,
+        }];
+        app.apply_custom_dns(CustomDnsSettings {
+            enabled: true,
+            dns_servers: servers.clone(),
+        });
+        let enable = commands.try_recv().expect("SetEnableCustomDns queued");
+        assert!(matches!(enable.command, Command::SetEnableCustomDns(true)));
+        assert!(app.config.as_ref().unwrap().custom_dns.enabled);
+        app.handle_command_result(enable.id, "Set custom DNS", Ok(CommandOutput::Unit));
+        let set = commands.try_recv().expect("SetCustomDns queued");
+        assert!(matches!(set.command, Command::SetCustomDns(ref got) if got == &servers));
+        assert_eq!(app.config.as_ref().unwrap().custom_dns.dns_servers, servers);
+        app.handle_command_result(set.id, "Set DNS servers", Ok(CommandOutput::Unit));
+        assert!(app.account_ui.pending_chain.is_none());
+    }
+
+    #[test]
+    fn mixnet_traffic_chain_maps_valid_values_and_rolls_back_failures() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let traffic = MixnetTrafficConfig {
+            poisson_parameter_for_loop_cover_stream: Some(200),
+            average_packet_delay: Some(0),
+            message_sending_average_delay: Some(50),
+            disable_poisson_rate: false,
+            disable_background_cover_traffic: false,
+            min_mixnode_performance: Some(70),
+            min_gateway_mixnet_performance: None,
+        };
+        app.apply_mixnet_traffic(traffic.clone());
+        let set = commands.try_recv().expect("SetMixnetTraffic queued");
+        assert!(matches!(set.command, Command::SetMixnetTraffic(ref got) if got == &traffic));
+        assert_eq!(app.config.as_ref().unwrap().mixnet_traffic, traffic);
+
+        // The daemon rejects the value; the optimistic write is restored.
+        app.handle_command_result(
+            set.id,
+            "Set mixnet tuning",
+            Err(crate::bridge::SETTINGS_RPC_FAILED_CODE.to_owned()),
+        );
+        assert_eq!(
+            app.config.as_ref().unwrap().mixnet_traffic,
+            MixnetTrafficConfig::default()
+        );
+
+        // A success marks the screen draft clean via finish_chain.
+        app.apply_mixnet_traffic(traffic);
+        let set = commands.try_recv().expect("SetMixnetTraffic queued");
+        app.account_ui.settings_ui.mixnet_draft = Some(crate::screens::settings::MixnetDraft {
+            poisson: "999".to_owned(),
+            ..Default::default()
+        });
+        app.handle_command_result(set.id, "Set mixnet tuning", Ok(CommandOutput::Unit));
+        let draft = app
+            .account_ui
+            .settings_ui
+            .mixnet_draft
+            .as_ref()
+            .expect("draft exists");
+        assert!(!draft.dirty);
+    }
+
+    /// Feeds `config` to the app as an authoritative daemon config event.
+    fn events_replay_config(app: &mut NymLiteApp, config: VpnServiceConfig) {
+        app.apply_config(Box::new(config));
     }
 }

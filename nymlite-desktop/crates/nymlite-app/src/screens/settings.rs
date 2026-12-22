@@ -1,28 +1,45 @@
 //! Settings screen, ported from `nym-vpn-app/src/screens/Settings.tsx`.
 //!
-//! Every control drives the daemon through the Phase 2 command bridge; the UI
-//! applies legacy optimistic updates and rolls back on RPC failure. The screen
-//! composes the widget kit (cards, toggles, segmented controls, small buttons,
-//! badges, tooltips) and preserves the legacy three-card layout:
+//! Every control drives the daemon through the command bridge; the UI applies
+//! legacy optimistic updates and rolls back on RPC failure (Wave 5 editors run
+//! as ordered apply chains with per-step rollback). The screen composes the
+//! widget kit (cards, toggles, segmented controls, small buttons, badges,
+//! tooltips) and preserves the legacy centered 820px card layout:
 //!
-//! - Connection: VPN mode, default exit class, Allow LAN, Enable IPv6, ad
-//!   blocking, conflict detection and bridge mode.
+//! - Connection: VPN mode, two-hop routing (WireGuard only), default exit
+//!   class, Allow LAN, Enable IPv6, ad blocking, conflict detection, bridge
+//!   mode.
 //! - Startup: Launch with Windows (HKCU Run, shell), Connect on startup
 //!   (daemon `auto_connect`) and Lockdown (daemon-enforced `lockdown_mode`).
+//! - Custom DNS: enable toggle plus an editable server list (max 5) applied
+//!   as one ordered chain.
+//! - Privacy: network statistics, stats-when-disconnected and gateway
+//!   geo-location filtering.
+//! - Split tunneling (hidden until the service reports support): enabled
+//!   toggle and an app list applied as clear + re-add.
+//! - Advanced (collapsed by default): netstack, gateway independence,
+//!   domain fronting, bridge transport, mixnet tuning (Mixnet mode only) and
+//!   geo exclusion.
 //! - Account: status badge, Refresh, Account ID + Copy, Traffic, Forget device.
 //! - About: app version, daemon version/network and the GPLv3 blurb.
+//!
+//! `min_gateway_vpn_performance` has no proto RPC and is intentionally not
+//! exposed.
 
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2,
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    Ui, UiBuilder, pos2, vec2,
 };
 use nym_vpn_lib_types::{
-    AccountControllerErrorStateReason, AccountControllerState, BridgeMode, ExitPoint,
-    NymVpnSubscriptionKind, NymVpnSubscriptionStatus, VpnAccountSummary, VpnServiceConfig,
+    AccountControllerErrorStateReason, AccountControllerState, BridgeMode, BridgeTransport,
+    CustomDnsSettings, DnsServer, ExitPoint, FrontingMode, GeoExclusionSettings,
+    MixnetTrafficConfig, NymVpnSubscriptionKind, NymVpnSubscriptionStatus, SplitApp,
+    VpnAccountSummary, VpnServiceConfig,
 };
 
-use crate::app::{NoticeKind, NymLiteApp};
+use crate::app::{ChainKind, NoticeKind, NymLiteApp};
 use crate::bridge::{DaemonState, ExitClass};
 use crate::icons::{Icon, paint_icon};
 use crate::nodes::{self, VpnMode};
@@ -31,7 +48,7 @@ use crate::widgets::{
     self,
     badges::{self, BadgeTone, BannerKind},
     buttons::{self, ButtonStyle},
-    segmented, toggles, tooltips,
+    inputs, segmented, toggles, tooltips,
 };
 
 const GRID_MAX_WIDTH: f32 = 820.0;
@@ -41,12 +58,245 @@ const COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 const VPN_MODE_OPTIONS: [&str; 2] = ["WireGuard", "Mixnet"];
 const EXIT_CLASS_OPTIONS: [&str; 3] = ["Any", "Residential", "Datacenter"];
 const BRIDGE_MODE_OPTIONS: [&str; 3] = ["Off", "Auto", "On"];
+const FRONTING_OPTIONS: [&str; 3] = ["Off", "On retry", "Always"];
+const TRANSPORT_OPTIONS: [&str; 4] = ["Automatic", "QUIC", "TLS", "SSH"];
+const DNS_TYPE_OPTIONS: [&str; 4] = ["Plain", "TLS", "HTTPS", "QUIC"];
 
-/// Ephemeral Settings-only UI state (confirmation step, transient copy label).
+/// Maximum custom DNS servers, enforced by the daemon (`TooManyServers`).
+pub const MAX_DNS_SERVERS: usize = 5;
+
+/// DNS server kind exposed in the editor. The daemon's `Http3` variant is not
+/// reachable from this screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DnsKind {
+    #[default]
+    Plain,
+    Tls,
+    Https,
+    Quic,
+}
+
+impl DnsKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "Plain",
+            Self::Tls => "TLS",
+            Self::Https => "HTTPS",
+            Self::Quic => "QUIC",
+        }
+    }
+
+    fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::Tls,
+            2 => Self::Https,
+            3 => Self::Quic,
+            _ => Self::Plain,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Plain => 0,
+            Self::Tls => 1,
+            Self::Https => 2,
+            Self::Quic => 3,
+        }
+    }
+
+    /// TLS, HTTPS and QUIC servers require a server name (SNI).
+    fn needs_server_name(self) -> bool {
+        !matches!(self, Self::Plain)
+    }
+
+    /// Only HTTPS servers accept an optional query path (defaults to
+    /// `/dns-query`).
+    fn uses_query_path(self) -> bool {
+        matches!(self, Self::Https)
+    }
+}
+
+/// One editable custom DNS server row (text draft; parsed on Apply).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DnsRowDraft {
+    pub kind: DnsKind,
+    pub address: String,
+    pub port: String,
+    pub server_name: String,
+    pub query_path: String,
+}
+
+impl DnsRowDraft {
+    /// Display draft for a daemon `DnsServer`.
+    fn from_server(server: &DnsServer) -> Self {
+        let (kind, address, port, server_name, query_path) = match server {
+            DnsServer::Plain {
+                address,
+                port,
+                ip_proto: _,
+            } => (DnsKind::Plain, *address, *port, None, None),
+            DnsServer::Tls {
+                address,
+                port,
+                server_name,
+            }
+            | DnsServer::Quic {
+                address,
+                port,
+                server_name,
+            } => {
+                let kind = if matches!(server, DnsServer::Tls { .. }) {
+                    DnsKind::Tls
+                } else {
+                    DnsKind::Quic
+                };
+                (kind, *address, *port, Some(server_name.clone()), None)
+            }
+            DnsServer::Https {
+                address,
+                port,
+                server_name,
+                query_path,
+            } => (
+                DnsKind::Https,
+                *address,
+                *port,
+                Some(server_name.clone()),
+                query_path.clone(),
+            ),
+            DnsServer::Http3 {
+                address,
+                port,
+                server_name,
+                query_path,
+            } => (
+                DnsKind::Https,
+                *address,
+                *port,
+                Some(server_name.clone()),
+                query_path.clone(),
+            ),
+        };
+        Self {
+            kind,
+            address: address.to_string(),
+            port: port.map(|port| port.to_string()).unwrap_or_default(),
+            server_name: server_name.unwrap_or_default(),
+            query_path: query_path.unwrap_or_default(),
+        }
+    }
+
+    /// Validates the row text and builds the daemon `DnsServer`. `label` is
+    /// used in friendly validation errors ("Server 2: ...").
+    fn build(&self, label: &str) -> Result<DnsServer, String> {
+        let address = self.address.trim();
+        let parsed = address
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| format!("{label}: enter a valid IP address."))?;
+        let port = parse_optional_port(&self.port, label)?;
+        let server = match self.kind {
+            DnsKind::Plain => DnsServer::Plain {
+                address: parsed,
+                port,
+                ip_proto: nym_vpn_lib_types::PlainDnsProtocol::Udp,
+            },
+            DnsKind::Tls => DnsServer::Tls {
+                address: parsed,
+                port,
+                server_name: self.required_server_name(label)?,
+            },
+            DnsKind::Https => DnsServer::Https {
+                address: parsed,
+                port,
+                server_name: self.required_server_name(label)?,
+                query_path: {
+                    let path = self.query_path.trim();
+                    (!path.is_empty()).then(|| path.to_owned())
+                },
+            },
+            DnsKind::Quic => DnsServer::Quic {
+                address: parsed,
+                port,
+                server_name: self.required_server_name(label)?,
+            },
+        };
+        let mut server = server;
+        // Client-side mirror of the daemon normalization (port 0 -> default,
+        // query path gets its leading `/`).
+        server.normalize();
+        Ok(server)
+    }
+
+    fn required_server_name(&self, label: &str) -> Result<String, String> {
+        let name = self.server_name.trim();
+        if name.is_empty() {
+            return Err(format!(
+                "{label}: DNS over TLS, HTTPS and QUIC needs a server name (SNI)."
+            ));
+        }
+        Ok(name.to_owned())
+    }
+}
+
+/// Draft state of the custom DNS server editor.
+#[derive(Debug, Default)]
+pub struct DnsDraft {
+    pub enabled: bool,
+    pub rows: Vec<DnsRowDraft>,
+    pub(crate) dirty: bool,
+    pub(crate) revision: u64,
+}
+
+/// Draft state of the mixnet tuning block (numeric fields kept as text and
+/// parsed on Apply so partial input never triggers a send).
+#[derive(Debug, Clone, Default)]
+pub struct MixnetDraft {
+    pub poisson: String,
+    pub avg_packet_delay: String,
+    pub message_delay: String,
+    pub disable_poisson_rate: bool,
+    pub disable_cover_traffic: bool,
+    pub min_mixnode: String,
+    pub min_gateway: String,
+    pub(crate) dirty: bool,
+    pub(crate) revision: u64,
+}
+
+/// Draft state of the split tunnel app list.
+#[derive(Debug, Clone, Default)]
+pub struct SplitDraft {
+    pub apps: Vec<String>,
+    /// Input buffer for the "add app path" field.
+    pub new_app: String,
+    pub(crate) dirty: bool,
+    pub(crate) revision: u64,
+}
+
+/// Draft state of the geo exclusion block.
+#[derive(Debug, Clone, Default)]
+pub struct GeoDraft {
+    pub enabled: bool,
+    pub port: String,
+    pub countries: String,
+    pub(crate) dirty: bool,
+    pub(crate) revision: u64,
+}
+
+/// Ephemeral Settings-only UI state (confirmation step, transient copy label,
+/// screen drafts for the DNS / mixnet / split tunnel / geo exclusion editors).
 pub struct SettingsUiState {
     pub confirm_forget: bool,
     pub copy_label: &'static str,
     pub copy_until: Option<Instant>,
+    pub advanced_open: bool,
+    pub dns_draft: Option<DnsDraft>,
+    pub dns_error: Option<String>,
+    pub mixnet_draft: Option<MixnetDraft>,
+    pub mixnet_error: Option<String>,
+    pub split_draft: Option<SplitDraft>,
+    pub split_error: Option<String>,
+    pub geo_draft: Option<GeoDraft>,
+    pub geo_error: Option<String>,
 }
 
 impl Default for SettingsUiState {
@@ -55,7 +305,158 @@ impl Default for SettingsUiState {
             confirm_forget: false,
             copy_label: "Copy",
             copy_until: None,
+            advanced_open: false,
+            dns_draft: None,
+            dns_error: None,
+            mixnet_draft: None,
+            mixnet_error: None,
+            split_draft: None,
+            split_error: None,
+            geo_draft: None,
+            geo_error: None,
         }
+    }
+}
+
+/// Bookkeeping shared by all screen drafts: while a draft is dirty it keeps
+/// the user's in-progress edits across authoritative config events; a clean
+/// draft is rebuilt whenever the config revision moves.
+trait Draft {
+    fn dirty(&self) -> bool;
+    fn revision(&self) -> u64;
+}
+
+macro_rules! impl_draft {
+    ($($t:ty),*) => {
+        $(impl Draft for $t {
+            fn dirty(&self) -> bool {
+                self.dirty
+            }
+
+            fn revision(&self) -> u64 {
+                self.revision
+            }
+        })*
+    };
+}
+
+impl_draft!(DnsDraft, MixnetDraft, SplitDraft, GeoDraft);
+
+/// Rebuilds a draft slot when it is missing or clean-but-stale (authoritative
+/// config events win; dirty drafts keep the user's edits for retry).
+fn refresh_draft<D: Draft>(slot: &mut Option<D>, revision: u64, rebuild: impl FnOnce() -> D) {
+    let stale = match slot {
+        None => true,
+        Some(draft) => !draft.dirty() && draft.revision() != revision,
+    };
+    if stale {
+        *slot = Some(rebuild());
+    }
+}
+
+/// Rebuilds all screen drafts from `config` (non-dirty ones only).
+pub(crate) fn sync_drafts(app: &mut NymLiteApp, config: &VpnServiceConfig, revision: u64) {
+    let ui = &mut app.account_ui.settings_ui;
+    refresh_draft(&mut ui.dns_draft, revision, || {
+        dns_draft_from_config(config, revision)
+    });
+    refresh_draft(&mut ui.mixnet_draft, revision, || {
+        mixnet_draft_from_config(config, revision)
+    });
+    refresh_draft(&mut ui.split_draft, revision, || {
+        split_draft_from_config(config, revision)
+    });
+    refresh_draft(&mut ui.geo_draft, revision, || {
+        geo_draft_from_config(config, revision)
+    });
+}
+
+/// Marks the matching screen draft clean after its ordered apply chain
+/// finished successfully; the next config event refreshes it.
+pub(crate) fn finish_chain(app: &mut NymLiteApp, kind: ChainKind) {
+    let ui = &mut app.account_ui.settings_ui;
+    match kind {
+        ChainKind::CustomDns => {
+            if let Some(draft) = &mut ui.dns_draft {
+                draft.dirty = false;
+            }
+            ui.dns_error = None;
+        }
+        ChainKind::Mixnet => {
+            if let Some(draft) = &mut ui.mixnet_draft {
+                draft.dirty = false;
+            }
+            ui.mixnet_error = None;
+        }
+        ChainKind::SplitTunnel => {
+            if let Some(draft) = &mut ui.split_draft {
+                draft.dirty = false;
+            }
+            ui.split_error = None;
+        }
+        ChainKind::GeoExclusion => {
+            if let Some(draft) = &mut ui.geo_draft {
+                draft.dirty = false;
+            }
+            ui.geo_error = None;
+        }
+    }
+}
+
+fn dns_draft_from_config(config: &VpnServiceConfig, revision: u64) -> DnsDraft {
+    DnsDraft {
+        enabled: config.custom_dns.enabled,
+        rows: config
+            .custom_dns
+            .dns_servers
+            .iter()
+            .map(DnsRowDraft::from_server)
+            .collect(),
+        dirty: false,
+        revision,
+    }
+}
+
+fn mixnet_draft_from_config(config: &VpnServiceConfig, revision: u64) -> MixnetDraft {
+    let traffic = &config.mixnet_traffic;
+    MixnetDraft {
+        poisson: opt_to_text(traffic.poisson_parameter_for_loop_cover_stream),
+        avg_packet_delay: opt_to_text(traffic.average_packet_delay),
+        message_delay: opt_to_text(traffic.message_sending_average_delay),
+        disable_poisson_rate: traffic.disable_poisson_rate,
+        disable_cover_traffic: traffic.disable_background_cover_traffic,
+        min_mixnode: opt_to_text(traffic.min_mixnode_performance),
+        min_gateway: opt_to_text(traffic.min_gateway_mixnet_performance),
+        dirty: false,
+        revision,
+    }
+}
+
+fn opt_to_text(value: Option<impl std::fmt::Display>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn split_draft_from_config(config: &VpnServiceConfig, revision: u64) -> SplitDraft {
+    SplitDraft {
+        apps: config
+            .split_tunnel
+            .apps
+            .iter()
+            .map(|app| app.path.clone())
+            .collect(),
+        new_app: String::new(),
+        dirty: false,
+        revision,
+    }
+}
+
+fn geo_draft_from_config(config: &VpnServiceConfig, revision: u64) -> GeoDraft {
+    GeoDraft {
+        enabled: config.geo_exclusion.enabled,
+        port: config.geo_exclusion.listen_port.to_string(),
+        countries: config.geo_exclusion.excluded_countries.join(", "),
+        dirty: false,
+        revision,
     }
 }
 
@@ -72,6 +473,15 @@ struct Snapshot {
     copy_label: &'static str,
     daemon: Option<DaemonState>,
     launch_with_windows: bool,
+    /// Collapsed-by-default Advanced card state.
+    advanced_open: bool,
+    /// Cached `is_split_tunnel_supported` (`None` while unknown).
+    split_supported: Option<bool>,
+    /// Kind of the in-flight ordered apply chain, if any (disables the
+    /// matching Apply button).
+    chain: Option<ChainKind>,
+    /// Current authoritative config revision (draft freshness).
+    config_revision: u64,
 }
 
 enum Action {
@@ -85,6 +495,29 @@ enum Action {
     SetLockdownMode(bool),
     SetAutoConnect(bool),
     SetLaunchWithWindows(bool),
+    SetTwoHop(bool),
+    SetNetstack(bool),
+    SetGeoLocationFilter(bool),
+    SetGatewayIndependence(bool),
+    SetIndependenceNotifications(bool),
+    SetNetworkStats(bool),
+    SetStatsDisconnected(bool),
+    SetSplitTunnelEnabled(bool),
+    SetFronting(FrontingMode),
+    SetTransportPref(Option<BridgeTransport>),
+    ToggleAdvanced,
+    AddDnsRow,
+    RemoveDnsRow(usize),
+    ApplyDns(CustomDnsSettings),
+    RevertDns,
+    ApplyMixnet(MixnetTrafficConfig),
+    RevertMixnet,
+    AddSplitApp,
+    RemoveSplitApp(usize),
+    ApplySplit(Vec<SplitApp>),
+    RevertSplit,
+    ApplyGeo(GeoExclusionSettings),
+    RevertGeo,
     RefreshAccount,
     CopyAccountId(String),
     StartForget,
@@ -94,6 +527,7 @@ enum Action {
 
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
     app.ensure_account_details();
+    app.ensure_split_tunnel_supported();
 
     if let Some(until) = app.account_ui.settings_ui.copy_until
         && Instant::now() >= until
@@ -107,6 +541,10 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
         return;
     };
 
+    // Authoritative config events refresh non-dirty drafts before rendering.
+    let config_revision = app.config_revision();
+    sync_drafts(app, &config, config_revision);
+
     let snapshot = Snapshot {
         config,
         account_state: app.account.clone(),
@@ -119,6 +557,10 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
         copy_label: app.account_ui.settings_ui.copy_label,
         daemon: app.daemon.clone(),
         launch_with_windows: crate::shell::launch_on_startup(),
+        advanced_open: app.account_ui.settings_ui.advanced_open,
+        split_supported: app.account_ui.split_tunnel_supported,
+        chain: app.pending_chain_kind(),
+        config_revision,
     };
     let mut actions: Vec<Action> = Vec::new();
 
@@ -130,18 +572,41 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
         )
         .show(ctx, |ui| {
             widget_scroll(ui, |ui| {
-                let grid_w = ui.available_width().min(GRID_MAX_WIDTH);
-                ui.allocate_ui_with_layout(vec2(grid_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(grid_w);
-                    page_head(ui);
-                    connection_card(ui, grid_w, &snapshot, &mut actions);
-                    ui.add_space(18.0);
-                    startup_card(ui, grid_w, &snapshot, &mut actions);
-                    ui.add_space(18.0);
-                    account_card(ui, grid_w, &snapshot, &mut actions);
-                    ui.add_space(18.0);
-                    about_card(ui, grid_w, &snapshot);
-                });
+                // Centered 820px column (legacy `.container` margin auto).
+                let avail_w = ui.available_width();
+                let grid_w = avail_w.min(GRID_MAX_WIDTH);
+                let offset_x = grid_offset_x(avail_w, grid_w);
+                let grid_rect = Rect::from_min_size(
+                    pos2(ui.cursor().left() + offset_x, ui.cursor().top()),
+                    vec2(grid_w, ui.available_height()),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(grid_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_width(grid_w);
+                        let ui_state = &mut app.account_ui.settings_ui;
+                        page_head(ui);
+                        connection_card(ui, grid_w, &snapshot, &mut actions);
+                        ui.add_space(18.0);
+                        startup_card(ui, grid_w, &snapshot, &mut actions);
+                        ui.add_space(18.0);
+                        dns_card(ui, grid_w, &snapshot, ui_state, &mut actions);
+                        ui.add_space(18.0);
+                        privacy_card(ui, grid_w, &snapshot, &mut actions);
+                        if snapshot.split_supported == Some(true) {
+                            ui.add_space(18.0);
+                            split_tunnel_card(ui, grid_w, &snapshot, ui_state, &mut actions);
+                        }
+                        ui.add_space(18.0);
+                        advanced_card(ui, grid_w, &snapshot, ui_state, &mut actions);
+                        ui.add_space(18.0);
+                        account_card(ui, grid_w, &snapshot, &mut actions);
+                        ui.add_space(18.0);
+                        about_card(ui, grid_w, &snapshot);
+                    },
+                );
             });
         });
 
@@ -160,6 +625,75 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                 if let Err(err) = crate::shell::set_launch_on_startup(value) {
                     app.push_notice(NoticeKind::Danger, err);
                 }
+            }
+            Action::SetTwoHop(value) => app.set_two_hop(value),
+            Action::SetNetstack(value) => app.set_netstack(value),
+            Action::SetGeoLocationFilter(value) => app.set_enable_geo_location(value),
+            Action::SetGatewayIndependence(value) => app.set_gateway_independence(value),
+            Action::SetIndependenceNotifications(value) => {
+                app.set_gateway_independence_notifications(value)
+            }
+            Action::SetNetworkStats(value) => app.set_network_stats_enabled(value),
+            Action::SetStatsDisconnected(value) => app.set_network_stats_allow_disconnected(value),
+            Action::SetSplitTunnelEnabled(value) => app.set_split_tunnel_enabled(value),
+            Action::SetFronting(mode) => app.set_fronting_mode(mode),
+            Action::SetTransportPref(pref) => app.set_transport_preference(pref),
+            Action::ToggleAdvanced => {
+                app.account_ui.settings_ui.advanced_open = !snapshot.advanced_open;
+            }
+            Action::AddDnsRow => {
+                if let Some(draft) = &mut app.account_ui.settings_ui.dns_draft
+                    && draft.rows.len() < MAX_DNS_SERVERS
+                {
+                    draft.rows.push(DnsRowDraft::default());
+                    draft.dirty = true;
+                }
+            }
+            Action::RemoveDnsRow(index) => {
+                if let Some(draft) = &mut app.account_ui.settings_ui.dns_draft {
+                    draft.rows.remove(index);
+                    draft.dirty = true;
+                }
+            }
+            Action::ApplyDns(settings) => app.apply_custom_dns(settings),
+            Action::RevertDns => {
+                let ui = &mut app.account_ui.settings_ui;
+                ui.dns_draft = Some(dns_draft_from_config(&snapshot.config, config_revision));
+                ui.dns_error = None;
+            }
+            Action::ApplyMixnet(traffic) => app.apply_mixnet_traffic(traffic),
+            Action::RevertMixnet => {
+                let ui = &mut app.account_ui.settings_ui;
+                ui.mixnet_draft = Some(mixnet_draft_from_config(&snapshot.config, config_revision));
+                ui.mixnet_error = None;
+            }
+            Action::AddSplitApp => {
+                if let Some(draft) = &mut app.account_ui.settings_ui.split_draft {
+                    let path = draft.new_app.trim().to_owned();
+                    if !path.is_empty() && !draft.apps.iter().any(|existing| existing == &path) {
+                        draft.apps.push(path);
+                        draft.dirty = true;
+                    }
+                    draft.new_app = String::new();
+                }
+            }
+            Action::RemoveSplitApp(index) => {
+                if let Some(draft) = &mut app.account_ui.settings_ui.split_draft {
+                    draft.apps.remove(index);
+                    draft.dirty = true;
+                }
+            }
+            Action::ApplySplit(apps) => app.apply_split_tunnel_apps(apps),
+            Action::RevertSplit => {
+                let ui = &mut app.account_ui.settings_ui;
+                ui.split_draft = Some(split_draft_from_config(&snapshot.config, config_revision));
+                ui.split_error = None;
+            }
+            Action::ApplyGeo(settings) => app.apply_geo_exclusion(settings),
+            Action::RevertGeo => {
+                let ui = &mut app.account_ui.settings_ui;
+                ui.geo_draft = Some(geo_draft_from_config(&snapshot.config, config_revision));
+                ui.geo_error = None;
             }
             Action::RefreshAccount => app.refresh_account(),
             Action::CopyAccountId(text) => {
@@ -193,18 +727,30 @@ fn render_unavailable(ctx: &egui::Context) {
         )
         .show(ctx, |ui| {
             widget_scroll(ui, |ui| {
-                let grid_w = ui.available_width().min(GRID_MAX_WIDTH);
-                ui.allocate_ui_with_layout(vec2(grid_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(grid_w);
-                    page_head(ui);
-                    badges::banner(
-                        ui,
-                        BannerKind::Warn,
-                        Icon::Alert,
-                        None,
-                        "Settings are unavailable until the VPN service is reachable.",
-                    );
-                });
+                // Same centered 820px column as the populated screen.
+                let avail_w = ui.available_width();
+                let grid_w = avail_w.min(GRID_MAX_WIDTH);
+                let offset_x = grid_offset_x(avail_w, grid_w);
+                let grid_rect = Rect::from_min_size(
+                    pos2(ui.cursor().left() + offset_x, ui.cursor().top()),
+                    vec2(grid_w, ui.available_height()),
+                );
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(grid_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| {
+                        ui.set_width(grid_w);
+                        page_head(ui);
+                        badges::banner(
+                            ui,
+                            BannerKind::Warn,
+                            Icon::Alert,
+                            None,
+                            "Settings are unavailable until the VPN service is reachable.",
+                        );
+                    },
+                );
             });
         });
 }
@@ -405,6 +951,37 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
                         actions.push(Action::SetMode(picked));
                     }
                 }
+            },
+        );
+
+        // Two-hop routing (WireGuard only; the mixnet is always two-hop)
+        let mode_is_wg = mode == VpnMode::Wg;
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Two-hop routing");
+                if mode_is_wg {
+                    row_desc(
+                        ui,
+                        "Route WireGuard traffic through a second Nym hop for extra cover.",
+                    );
+                } else {
+                    row_desc(ui, "The mixnet always routes through two hops.");
+                }
+            },
+            |ui| {
+                ui.add_enabled_ui(mode_is_wg, |ui| {
+                    if let Some(value) = toggle_control(
+                        ui,
+                        config.enable_two_hop,
+                        "Two-hop routing",
+                        "Route WireGuard traffic through a second Nym hop for extra cover.",
+                    ) {
+                        actions.push(Action::SetTwoHop(value));
+                    }
+                });
             },
         );
 
@@ -661,6 +1238,814 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
     });
 }
 
+/// Separator + padded block with one content closure (editor rows mutate a
+/// single draft, so unlike `row` they need only one closure).
+fn block(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    let content_w = (width - CARD_PAD_X * 2.0).max(0.0);
+    Frame::NONE
+        .inner_margin(Margin {
+            left: CARD_PAD_X as i8,
+            right: CARD_PAD_X as i8,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(content_w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let (line_rect, _) = ui.allocate_exact_size(vec2(content_w, 1.0), Sense::hover());
+            ui.painter().line_segment(
+                [line_rect.left_center(), line_rect.right_center()],
+                Stroke::new(1.0_f32, theme::LINE),
+            );
+            Frame::NONE
+                .inner_margin(Margin::symmetric(0, 13))
+                .show(ui, add);
+        });
+}
+
+/// Editor row: text/desc on the left, one input control on the right.
+fn field_row(
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    desc: &str,
+    control_w: f32,
+    add_control: impl FnOnce(&mut Ui),
+) {
+    block(ui, width, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            let content_w = (width - CARD_PAD_X * 2.0).max(0.0);
+            let text_w = (content_w - control_w - 16.0).max(80.0);
+            ui.allocate_ui_with_layout(vec2(text_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(text_w);
+                row_label(ui, title);
+                row_desc(ui, desc);
+            });
+            ui.allocate_ui_with_layout(
+                vec2(control_w, 0.0),
+                Layout::top_down(Align::Center),
+                |ui| {
+                    add_control(ui);
+                },
+            );
+        });
+    });
+}
+
+/// Right-aligned Apply / Revert controls for an editor. `on_apply` validates
+/// and returns the action to push (or sets an error and returns `None`).
+#[allow(clippy::too_many_arguments)]
+fn apply_row(
+    ui: &mut Ui,
+    width: f32,
+    error: Option<&str>,
+    dirty: bool,
+    busy: bool,
+    apply_label: &'static str,
+    revert: Action,
+    on_apply: impl FnOnce() -> Option<Action>,
+    actions: &mut Vec<Action>,
+) {
+    block(ui, width, |ui| {
+        if let Some(text) = error {
+            ui.label(RichText::new(text).size(12.5).color(theme::DANGER));
+            ui.add_space(8.0);
+        }
+        let revert_w = small_btn_width(ui, "Revert");
+        let apply_w = small_btn_width(ui, apply_label);
+        let group_w = revert_w + 6.0 + apply_w;
+        let avail = ui.available_width().max(group_w);
+        let (rect, _) = ui.allocate_exact_size(vec2(avail, 26.0), Sense::hover());
+        let group_rect = Rect::from_min_size(
+            pos2(rect.right() - group_w, rect.top()),
+            vec2(group_w, 26.0),
+        );
+        inputs::child_ui_at(ui, group_rect, Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if buttons::small_button(ui, "Revert", ButtonStyle::Ghost).clicked() {
+                actions.push(revert);
+            }
+            let mut clicked = false;
+            ui.add_enabled_ui(dirty && !busy, |ui| {
+                if buttons::small_button(ui, apply_label, ButtonStyle::Primary).clicked() {
+                    clicked = true;
+                }
+            });
+            if clicked && let Some(action) = on_apply() {
+                actions.push(action);
+            }
+        });
+    });
+}
+
+/// Collapsed/expanded chevron for the Advanced card header.
+fn paint_chevron(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, expanded: bool) {
+    let scale = size / 24.0;
+    let raw = [(9.0_f32, 5.0_f32), (16.0, 12.0), (9.0, 19.0)];
+    let rotate = |(x, y): (f32, f32)| -> Pos2 {
+        let dx = (x - 12.0) * scale;
+        let dy = (y - 12.0) * scale;
+        if expanded {
+            // Rotate 90° clockwise (ChevronRight -> ChevronDown).
+            pos2(center.x - dy, center.y + dx)
+        } else {
+            pos2(center.x + dx, center.y + dy)
+        }
+    };
+    let points: Vec<Pos2> = raw.iter().map(|&p| rotate(p)).collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.8 * scale, color)));
+}
+
+/// Custom DNS card: enable toggle plus an editable server list (max 5) that
+/// is applied as one ordered chain (enable first, then the server list).
+fn dns_card(
+    ui: &mut Ui,
+    width: f32,
+    snapshot: &Snapshot,
+    ui_state: &mut SettingsUiState,
+    actions: &mut Vec<Action>,
+) {
+    card(ui, "Custom DNS", width, |ui| {
+        let Some(draft) = ui_state.dns_draft.as_mut() else {
+            return;
+        };
+        let busy = snapshot.chain == Some(ChainKind::CustomDns);
+
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Custom DNS");
+                row_desc(
+                    ui,
+                    "Use your own resolvers while connected (at most 5 servers). \
+                     DNS over TLS, HTTPS and QUIC needs a server name.",
+                );
+            },
+            |ui| {
+                let current = draft.enabled;
+                if let Some(value) = toggle_control(
+                    ui,
+                    current,
+                    "Custom DNS",
+                    "Use your own resolvers while connected.",
+                ) {
+                    draft.enabled = value;
+                    draft.dirty = true;
+                }
+            },
+        );
+
+        for index in 0..draft.rows.len() {
+            let kind_salt = format!("settings-dns-kind-{index}");
+            block(ui, width, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let row_draft = &mut draft.rows[index];
+                    if let Some(kind_index) = segmented_control(
+                        ui,
+                        &kind_salt,
+                        &DNS_TYPE_OPTIONS,
+                        row_draft.kind.index(),
+                        false,
+                        "Server type",
+                    ) && kind_index != row_draft.kind.index()
+                    {
+                        row_draft.kind = DnsKind::from_index(kind_index);
+                        draft.dirty = true;
+                    }
+                    let address =
+                        inputs::text_input(ui, &mut row_draft.address, "IP address", 130.0);
+                    if address.changed() {
+                        draft.dirty = true;
+                    }
+                    let port = inputs::text_input(ui, &mut row_draft.port, "Port", 58.0);
+                    if port.changed() {
+                        draft.dirty = true;
+                    }
+                    if row_draft.kind.needs_server_name() {
+                        let name = inputs::text_input(
+                            ui,
+                            &mut row_draft.server_name,
+                            "Server name",
+                            110.0,
+                        );
+                        if name.changed() {
+                            draft.dirty = true;
+                        }
+                    }
+                    if row_draft.kind.uses_query_path() {
+                        let path = inputs::text_input(ui, &mut row_draft.query_path, "Path", 90.0);
+                        if path.changed() {
+                            draft.dirty = true;
+                        }
+                    }
+                    let remove = buttons::small_button(ui, "Remove", ButtonStyle::Ghost);
+                    if remove.clicked() {
+                        actions.push(Action::RemoveDnsRow(index));
+                    }
+                });
+            });
+        }
+
+        block(ui, width, |ui| {
+            let mut clicked = false;
+            ui.add_enabled_ui(draft.rows.len() < MAX_DNS_SERVERS, |ui| {
+                if buttons::small_button(ui, "Add server", ButtonStyle::Secondary).clicked() {
+                    clicked = true;
+                }
+            });
+            if clicked {
+                actions.push(Action::AddDnsRow);
+            }
+        });
+
+        let dns_error = ui_state.dns_error.clone();
+        apply_row(
+            ui,
+            width,
+            dns_error.as_deref(),
+            draft.dirty,
+            busy,
+            "Apply DNS",
+            Action::RevertDns,
+            || match build_dns_settings(draft) {
+                Ok(settings) => Some(Action::ApplyDns(settings)),
+                Err(text) => {
+                    ui_state.dns_error = Some(text);
+                    None
+                }
+            },
+            actions,
+        );
+    });
+}
+
+/// Privacy card: network statistics sharing and gateway-location filtering.
+fn privacy_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<Action>) {
+    let config = &snapshot.config;
+    card(ui, "Privacy", width, |ui| {
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Network statistics");
+                row_desc(
+                    ui,
+                    "Send anonymous usage statistics to help improve the network.",
+                );
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    config.network_stats.enabled,
+                    "Network statistics",
+                    "Send anonymous usage statistics to help improve the network.",
+                ) {
+                    actions.push(Action::SetNetworkStats(value));
+                }
+            },
+        );
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Statistics when disconnected");
+                row_desc(ui, "Keep sending anonymous statistics while disconnected.");
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    config.network_stats.allow_disconnected,
+                    "Statistics when disconnected",
+                    "Keep sending anonymous statistics while disconnected.",
+                ) {
+                    actions.push(Action::SetStatsDisconnected(value));
+                }
+            },
+        );
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Gateway geo-location filter");
+                row_desc(
+                    ui,
+                    "Use your country for gateway location filtering. Turn off if you \
+                     do not want to share your country.",
+                );
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    config
+                        .gateway_selection_algorithm_config
+                        .enable_geo_location,
+                    "Gateway geo-location filter",
+                    "Use your country for gateway location filtering.",
+                ) {
+                    actions.push(Action::SetGeoLocationFilter(value));
+                }
+            },
+        );
+    });
+}
+
+/// Split tunneling card (hidden until the service reports support).
+fn split_tunnel_card(
+    ui: &mut Ui,
+    width: f32,
+    snapshot: &Snapshot,
+    ui_state: &mut SettingsUiState,
+    actions: &mut Vec<Action>,
+) {
+    let config = &snapshot.config;
+    card(ui, "Split tunneling", width, |ui| {
+        let Some(draft) = ui_state.split_draft.as_mut() else {
+            return;
+        };
+        let busy = snapshot.chain == Some(ChainKind::SplitTunnel);
+
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Split tunneling");
+                row_desc(ui, "Let listed applications bypass the VPN tunnel.");
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    config.split_tunnel.enabled,
+                    "Split tunneling",
+                    "Let listed applications bypass the VPN tunnel.",
+                ) {
+                    actions.push(Action::SetSplitTunnelEnabled(value));
+                }
+            },
+        );
+
+        for index in 0..draft.apps.len() {
+            let path = draft.apps[index].clone();
+            block(ui, width, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&path)
+                                .size(12.5)
+                                .monospace()
+                                .color(theme::TEXT_2),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    let remove = buttons::small_button(ui, "Remove", ButtonStyle::Ghost);
+                    if remove.clicked() {
+                        actions.push(Action::RemoveSplitApp(index));
+                    }
+                });
+            });
+        }
+
+        let input_w = 190.0_f32;
+        let add_w = small_btn_width(ui, "Add app");
+        field_row(
+            ui,
+            width,
+            "Add application",
+            "Full path to an executable that should bypass the tunnel.",
+            input_w + 8.0 + add_w,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let input = inputs::text_input(
+                        ui,
+                        &mut draft.new_app,
+                        "C:\\path\\to\\app.exe",
+                        input_w,
+                    );
+                    if input.changed() {
+                        draft.dirty = true;
+                    }
+                    if buttons::small_button(ui, "Add app", ButtonStyle::Secondary).clicked() {
+                        actions.push(Action::AddSplitApp);
+                    }
+                });
+            },
+        );
+
+        let split_error = ui_state.split_error.clone();
+        apply_row(
+            ui,
+            width,
+            split_error.as_deref(),
+            draft.dirty,
+            busy,
+            "Apply list",
+            Action::RevertSplit,
+            || match build_split_apps(draft) {
+                Ok(apps) => Some(Action::ApplySplit(apps)),
+                Err(text) => {
+                    ui_state.split_error = Some(text);
+                    None
+                }
+            },
+            actions,
+        );
+    });
+}
+
+/// Collapsed-by-default Advanced card: netstack, gateway independence,
+/// censorship fronting and bridge transport, mixnet tuning (Mixnet mode only)
+/// and geo exclusion.
+fn advanced_card(
+    ui: &mut Ui,
+    width: f32,
+    snapshot: &Snapshot,
+    ui_state: &mut SettingsUiState,
+    actions: &mut Vec<Action>,
+) {
+    let config = &snapshot.config;
+    card(ui, "Advanced", width, |ui| {
+        let content_w = (width - CARD_PAD_X * 2.0).max(0.0);
+        let (header_rect, header_resp) =
+            ui.allocate_exact_size(vec2(content_w, 30.0), Sense::click());
+        let painter = ui.painter();
+        paint_chevron(
+            painter,
+            pos2(header_rect.left() + 8.0, header_rect.center().y),
+            16.0,
+            theme::TEXT_DIM,
+            snapshot.advanced_open,
+        );
+        painter.text(
+            pos2(header_rect.left() + 24.0, header_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Advanced network settings",
+            theme::font(13.5),
+            theme::TEXT,
+        );
+        if header_resp.clicked() {
+            actions.push(Action::ToggleAdvanced);
+        }
+
+        if !snapshot.advanced_open {
+            return;
+        }
+
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Netstack");
+                row_desc(ui, "Handle network traffic in userspace (netstack).");
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    config.netstack,
+                    "Netstack",
+                    "Handle network traffic in userspace.",
+                ) {
+                    actions.push(Action::SetNetstack(value));
+                }
+            },
+        );
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Gateway independence");
+                row_desc(
+                    ui,
+                    "Prefer entry and exit gateways from different families, networks \
+                     and subnets.",
+                );
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    config.gateway_independence.active(),
+                    "Gateway independence",
+                    "Prefer entry and exit gateways from different families, networks and subnets.",
+                ) {
+                    actions.push(Action::SetGatewayIndependence(value));
+                }
+            },
+        );
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Independence notifications");
+                row_desc(
+                    ui,
+                    "Notify when gateways share a family, network or subnet.",
+                );
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    config.gateway_independence.enable_notifications,
+                    "Independence notifications",
+                    "Notify when gateways share a family, network or subnet.",
+                ) {
+                    actions.push(Action::SetIndependenceNotifications(value));
+                }
+            },
+        );
+
+        let ctrl_w = segmented_width(ui, &FRONTING_OPTIONS);
+        row(
+            ui,
+            width,
+            ctrl_w,
+            |ui| {
+                row_label(ui, "Domain fronting");
+                row_desc(
+                    ui,
+                    "Camouflage entry traffic as HTTPS when bridges are used.",
+                );
+            },
+            |ui| {
+                if let Some(index) = segmented_control(
+                    ui,
+                    "settings-fronting",
+                    &FRONTING_OPTIONS,
+                    fronting_index(config.fronting_mode),
+                    false,
+                    "Camouflage entry traffic as HTTPS when bridges are used.",
+                ) {
+                    let picked = fronting_from_index(index);
+                    if picked != config.fronting_mode {
+                        actions.push(Action::SetFronting(picked));
+                    }
+                }
+            },
+        );
+
+        let ctrl_w = segmented_width(ui, &TRANSPORT_OPTIONS);
+        row(
+            ui,
+            width,
+            ctrl_w,
+            |ui| {
+                row_label(ui, "Bridge transport");
+                row_desc(
+                    ui,
+                    "Pin bridge connections to one transport; Automatic keeps the \
+                     QUIC-first fallback order.",
+                );
+            },
+            |ui| {
+                if let Some(index) = segmented_control(
+                    ui,
+                    "settings-transport",
+                    &TRANSPORT_OPTIONS,
+                    transport_index(config.transport_preference),
+                    false,
+                    "Pin bridge connections to one transport.",
+                ) {
+                    let picked = transport_from_index(index);
+                    if picked != config.transport_preference {
+                        actions.push(Action::SetTransportPref(picked));
+                    }
+                }
+            },
+        );
+
+        if VpnMode::from_config(config) == VpnMode::Mixnet {
+            mixnet_editor(
+                ui,
+                width,
+                snapshot.chain == Some(ChainKind::Mixnet),
+                ui_state,
+                actions,
+            );
+        }
+
+        geo_editor(
+            ui,
+            width,
+            snapshot.chain == Some(ChainKind::GeoExclusion),
+            ui_state,
+            actions,
+        );
+    });
+}
+
+/// Mixnet tuning editor (Advanced > Mixnet mode only): packet timing and
+/// performance floors. Numeric fields stay text until Apply parses them, so
+/// partial input never triggers a send.
+fn mixnet_editor(
+    ui: &mut Ui,
+    width: f32,
+    busy: bool,
+    ui_state: &mut SettingsUiState,
+    actions: &mut Vec<Action>,
+) {
+    let Some(draft) = ui_state.mixnet_draft.as_mut() else {
+        return;
+    };
+
+    field_row(
+        ui,
+        width,
+        "Loop cover packets",
+        "Packets per minute for loop cover traffic (0–200, empty = default).",
+        90.0,
+        |ui| {
+            let input = inputs::text_input(ui, &mut draft.poisson, "Default", 90.0);
+            if input.changed() {
+                draft.dirty = true;
+            }
+        },
+    );
+    field_row(
+        ui,
+        width,
+        "Average packet delay",
+        "Extra delay per packet in ms (0–200, empty = default).",
+        90.0,
+        |ui| {
+            let input = inputs::text_input(ui, &mut draft.avg_packet_delay, "Default", 90.0);
+            if input.changed() {
+                draft.dirty = true;
+            }
+        },
+    );
+    field_row(
+        ui,
+        width,
+        "Message sending delay",
+        "Average mixing delay in ms (5–50, empty = default).",
+        90.0,
+        |ui| {
+            let input = inputs::text_input(ui, &mut draft.message_delay, "Default", 90.0);
+            if input.changed() {
+                draft.dirty = true;
+            }
+        },
+    );
+    field_row(
+        ui,
+        width,
+        "Disable Poisson process",
+        "Stop the Poisson-rate loop cover stream.",
+        40.0,
+        |ui| {
+            let mut value = draft.disable_poisson_rate;
+            if toggles::toggle(ui, &mut value).changed() {
+                draft.disable_poisson_rate = value;
+                draft.dirty = true;
+            }
+        },
+    );
+    field_row(
+        ui,
+        width,
+        "Disable cover traffic",
+        "Stop background cover traffic.",
+        40.0,
+        |ui| {
+            let mut value = draft.disable_cover_traffic;
+            if toggles::toggle(ui, &mut value).changed() {
+                draft.disable_cover_traffic = value;
+                draft.dirty = true;
+            }
+        },
+    );
+    field_row(
+        ui,
+        width,
+        "Minimum mixnode performance",
+        "0–100, empty = no floor.",
+        90.0,
+        |ui| {
+            let input = inputs::text_input(ui, &mut draft.min_mixnode, "No floor", 90.0);
+            if input.changed() {
+                draft.dirty = true;
+            }
+        },
+    );
+    field_row(
+        ui,
+        width,
+        "Minimum gateway performance",
+        "0–100, empty = no floor.",
+        90.0,
+        |ui| {
+            let input = inputs::text_input(ui, &mut draft.min_gateway, "No floor", 90.0);
+            if input.changed() {
+                draft.dirty = true;
+            }
+        },
+    );
+
+    let mixnet_error = ui_state.mixnet_error.clone();
+    apply_row(
+        ui,
+        width,
+        mixnet_error.as_deref(),
+        draft.dirty,
+        busy,
+        "Apply tuning",
+        Action::RevertMixnet,
+        || match build_mixnet_config(draft) {
+            Ok(traffic) => Some(Action::ApplyMixnet(traffic)),
+            Err(text) => {
+                ui_state.mixnet_error = Some(text);
+                None
+            }
+        },
+        actions,
+    );
+}
+
+/// Geo exclusion editor (Advanced): exclude countries from gateway selection
+/// via a local exclusion service port.
+fn geo_editor(
+    ui: &mut Ui,
+    width: f32,
+    busy: bool,
+    ui_state: &mut SettingsUiState,
+    actions: &mut Vec<Action>,
+) {
+    let Some(draft) = ui_state.geo_draft.as_mut() else {
+        return;
+    };
+
+    field_row(
+        ui,
+        width,
+        "Geo exclusion",
+        "Exclude gateways from listed countries.",
+        40.0,
+        |ui| {
+            let mut value = draft.enabled;
+            if toggles::toggle(ui, &mut value).changed() {
+                draft.enabled = value;
+                draft.dirty = true;
+            }
+        },
+    );
+    field_row(
+        ui,
+        width,
+        "Exclusion service port",
+        "Local SOCKS5 listen port for the exclusion service.",
+        90.0,
+        |ui| {
+            let input = inputs::text_input(ui, &mut draft.port, "Port", 90.0);
+            if input.changed() {
+                draft.dirty = true;
+            }
+        },
+    );
+    field_row(
+        ui,
+        width,
+        "Excluded countries",
+        "Two-letter country codes, comma separated (e.g. US, DE).",
+        180.0,
+        |ui| {
+            let input = inputs::text_input(ui, &mut draft.countries, "US, DE", 180.0);
+            if input.changed() {
+                draft.dirty = true;
+            }
+        },
+    );
+
+    let geo_error = ui_state.geo_error.clone();
+    apply_row(
+        ui,
+        width,
+        geo_error.as_deref(),
+        draft.dirty,
+        busy,
+        "Apply exclusion",
+        Action::RevertGeo,
+        || match build_geo_settings(draft) {
+            Ok(settings) => Some(Action::ApplyGeo(settings)),
+            Err(text) => {
+                ui_state.geo_error = Some(text);
+                None
+            }
+        },
+        actions,
+    );
+}
+
 fn account_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<Action>) {
     card(ui, "Account", width, |ui| {
         // Status
@@ -858,6 +2243,199 @@ fn kv_row(ui: &mut Ui, label: &str, value: &str) {
 }
 
 // ── pure formatting helpers ─────────────────────────────────────────────────
+
+/// Horizontal offset that centers a `width` column inside `avail_w`
+/// (legacy `.container { margin: 0 auto }`); 0 when the column fills or
+/// overflows the available width.
+fn grid_offset_x(avail_w: f32, width: f32) -> f32 {
+    ((avail_w - width) * 0.5).max(0.0)
+}
+
+/// Parses an optional port number: empty (or 0) means "default port".
+fn parse_optional_port(text: &str, label: &str) -> Result<Option<u16>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let port = trimmed
+        .parse::<u16>()
+        .map_err(|_| format!("{label}: enter a port number between 0 and 65535."))?;
+    Ok((port != 0).then_some(port))
+}
+
+/// Parses a required port number (geo exclusion service port; 0 = automatic).
+fn parse_required_port(text: &str, label: &str) -> Result<u16, String> {
+    text.trim()
+        .parse::<u16>()
+        .map_err(|_| format!("{label}: enter a port number between 0 and 65535."))
+}
+
+/// Parses an optional number in `min..=max` (empty = default).
+fn parse_opt_u32_range(text: &str, label: &str, min: u32, max: u32) -> Result<Option<u32>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value = trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("{label}: enter a number between {min} and {max}."))?;
+    if (min..=max).contains(&value) {
+        Ok(Some(value))
+    } else {
+        Err(format!("{label}: enter a number between {min} and {max}."))
+    }
+}
+
+/// Parses an optional gateway performance floor (0–100, empty = no floor).
+fn parse_opt_performance(text: &str, label: &str) -> Result<Option<u8>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value = trimmed
+        .parse::<u8>()
+        .map_err(|_| format!("{label}: enter a number between 0 and 100."))?;
+    if value <= 100 {
+        Ok(Some(value))
+    } else {
+        Err(format!("{label}: enter a number between 0 and 100."))
+    }
+}
+
+/// Parses a comma/space separated list of two-letter ISO country codes.
+fn parse_country_codes(text: &str) -> Result<Vec<String>, String> {
+    let mut codes: Vec<String> = Vec::new();
+    for part in text.split([',', ' ', ';']) {
+        let code = part.trim().to_ascii_uppercase();
+        if code.is_empty() {
+            continue;
+        }
+        let valid = code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic());
+        if !valid {
+            return Err(format!("\"{code}\" is not a two-letter country code."));
+        }
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    Ok(codes)
+}
+
+/// Builds the daemon custom DNS settings from the draft, validating every row
+/// (`Server N: ...` friendly errors) and deduplicating.
+fn build_dns_settings(draft: &DnsDraft) -> Result<CustomDnsSettings, String> {
+    if draft.rows.len() > MAX_DNS_SERVERS {
+        return Err(format!(
+            "Custom DNS supports at most {MAX_DNS_SERVERS} servers."
+        ));
+    }
+    let mut servers = Vec::new();
+    for (index, row) in draft.rows.iter().enumerate() {
+        let label = format!("Server {}", index + 1);
+        let server = row.build(&label)?;
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    Ok(CustomDnsSettings {
+        enabled: draft.enabled,
+        dns_servers: servers,
+    })
+}
+
+/// Builds the mixnet traffic config from the draft, applying the daemon's
+/// validation ranges client-side (poisson/avg packet delay 0–200, message
+/// sending delay 5–50); out-of-range values are rejected before sending.
+fn build_mixnet_config(draft: &MixnetDraft) -> Result<MixnetTrafficConfig, String> {
+    Ok(MixnetTrafficConfig {
+        poisson_parameter_for_loop_cover_stream: parse_opt_u32_range(
+            &draft.poisson,
+            "Loop cover packets",
+            0,
+            200,
+        )?,
+        average_packet_delay: parse_opt_u32_range(
+            &draft.avg_packet_delay,
+            "Average packet delay",
+            0,
+            200,
+        )?,
+        message_sending_average_delay: parse_opt_u32_range(
+            &draft.message_delay,
+            "Message sending delay",
+            5,
+            50,
+        )?,
+        disable_poisson_rate: draft.disable_poisson_rate,
+        disable_background_cover_traffic: draft.disable_cover_traffic,
+        min_mixnode_performance: parse_opt_performance(
+            &draft.min_mixnode,
+            "Minimum mixnode performance",
+        )?,
+        min_gateway_mixnet_performance: parse_opt_performance(
+            &draft.min_gateway,
+            "Minimum gateway performance",
+        )?,
+    })
+}
+
+/// Builds the split tunnel app list from the draft (dedup, no empty paths).
+fn build_split_apps(draft: &SplitDraft) -> Result<Vec<SplitApp>, String> {
+    let mut apps = Vec::new();
+    for path in &draft.apps {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("Remove empty app paths before applying.".to_owned());
+        }
+        if !apps.iter().any(|app: &SplitApp| app.path == trimmed) {
+            apps.push(SplitApp::new(trimmed.to_owned()));
+        }
+    }
+    Ok(apps)
+}
+
+/// Builds the geo exclusion settings from the draft (port + country codes).
+fn build_geo_settings(draft: &GeoDraft) -> Result<GeoExclusionSettings, String> {
+    Ok(GeoExclusionSettings {
+        enabled: draft.enabled,
+        listen_port: parse_required_port(&draft.port, "Exclusion service port")?,
+        excluded_countries: parse_country_codes(&draft.countries)?,
+    })
+}
+
+fn fronting_index(mode: FrontingMode) -> usize {
+    match mode {
+        FrontingMode::Off => 0,
+        FrontingMode::OnRetry => 1,
+        FrontingMode::Always => 2,
+    }
+}
+
+fn fronting_from_index(index: usize) -> FrontingMode {
+    match index {
+        1 => FrontingMode::OnRetry,
+        2 => FrontingMode::Always,
+        _ => FrontingMode::Off,
+    }
+}
+
+fn transport_index(preference: Option<BridgeTransport>) -> usize {
+    match preference {
+        None => 0,
+        Some(BridgeTransport::Quic) => 1,
+        Some(BridgeTransport::Tls) => 2,
+        Some(BridgeTransport::Ssh) => 3,
+    }
+}
+
+fn transport_from_index(index: usize) -> Option<BridgeTransport> {
+    match index {
+        1 => Some(BridgeTransport::Quic),
+        2 => Some(BridgeTransport::Tls),
+        3 => Some(BridgeTransport::Ssh),
+        _ => None,
+    }
+}
 
 fn exit_class_index(pref: ExitClass) -> usize {
     match pref {
@@ -1230,5 +2808,318 @@ mod tests {
             "not connected"
         );
         assert_eq!(daemon_text(None), "not connected");
+    }
+
+    #[test]
+    fn grid_offset_centers_the_column() {
+        assert_eq!(grid_offset_x(1200.0, 820.0), 190.0);
+        assert_eq!(grid_offset_x(821.0, 820.0), 0.5);
+        assert_eq!(grid_offset_x(820.0, 820.0), 0.0);
+        // Narrower than the grid: no negative offset (left-hugging fallback).
+        assert_eq!(grid_offset_x(400.0, 820.0), 0.0);
+    }
+
+    #[test]
+    fn optional_port_parsing_matches_daemon_normalization() {
+        assert_eq!(parse_optional_port("", "Port"), Ok(None));
+        assert_eq!(parse_optional_port("  ", "Port"), Ok(None));
+        assert_eq!(parse_optional_port("0", "Port"), Ok(None));
+        assert_eq!(parse_optional_port("53", "Port"), Ok(Some(53)));
+        assert!(parse_optional_port("abc", "Port").is_err());
+        assert!(parse_optional_port("70000", "Port").is_err());
+        assert_eq!(parse_required_port("5900", "Port"), Ok(5900));
+        assert_eq!(parse_required_port("0", "Port"), Ok(0));
+        assert!(parse_required_port("", "Port").is_err());
+    }
+
+    #[test]
+    fn dns_rows_map_every_server_kind() {
+        let plain = DnsServer::Plain {
+            address: "1.1.1.1".parse().unwrap(),
+            port: Some(53),
+            ip_proto: nym_vpn_lib_types::PlainDnsProtocol::Udp,
+        };
+        let row = DnsRowDraft::from_server(&plain);
+        assert_eq!(row.kind, DnsKind::Plain);
+        assert_eq!(row.address, "1.1.1.1");
+        assert_eq!(row.port, "53");
+        assert_eq!(row.server_name, "");
+        assert!(!row.kind.needs_server_name());
+        assert_eq!(row.build("Server 1").unwrap(), plain);
+
+        let tls = DnsServer::Tls {
+            address: "9.9.9.9".parse().unwrap(),
+            port: None,
+            server_name: "dns.example".to_owned(),
+        };
+        let row = DnsRowDraft::from_server(&tls);
+        assert_eq!(row.kind, DnsKind::Tls);
+        assert_eq!(row.port, "");
+        assert_eq!(row.server_name, "dns.example");
+        assert_eq!(row.build("Server 1").unwrap(), tls);
+
+        let https = DnsServer::Https {
+            address: "8.8.8.8".parse().unwrap(),
+            port: Some(443),
+            server_name: "dns.google".to_owned(),
+            query_path: Some("query".to_owned()),
+        };
+        let row = DnsRowDraft::from_server(&https);
+        assert_eq!(row.kind, DnsKind::Https);
+        assert!(row.kind.uses_query_path());
+        // The draft keeps the raw path; build normalizes it to "/query".
+        assert_eq!(row.query_path, "query");
+        let built = row.build("Server 1").unwrap();
+        assert_eq!(
+            built,
+            DnsServer::Https {
+                address: "8.8.8.8".parse().unwrap(),
+                port: Some(443),
+                server_name: "dns.google".to_owned(),
+                query_path: Some("/query".to_owned()),
+            }
+        );
+
+        let quic = DnsServer::Quic {
+            address: "1.0.0.1".parse().unwrap(),
+            port: Some(853),
+            server_name: "dns.example".to_owned(),
+        };
+        let row = DnsRowDraft::from_server(&quic);
+        assert_eq!(row.kind, DnsKind::Quic);
+        assert_eq!(row.build("Server 1").unwrap(), quic);
+
+        // Http3 is display-only and maps onto the HTTPS editor row.
+        let http3 = DnsServer::Http3 {
+            address: "2.2.2.2".parse().unwrap(),
+            port: None,
+            server_name: "dns.example".to_owned(),
+            query_path: None,
+        };
+        let row = DnsRowDraft::from_server(&http3);
+        assert_eq!(row.kind, DnsKind::Https);
+        assert_eq!(row.address, "2.2.2.2");
+        assert_eq!(row.server_name, "dns.example");
+    }
+
+    #[test]
+    fn dns_rows_validate_addresses_ports_and_server_names() {
+        let mut row = DnsRowDraft {
+            kind: DnsKind::Plain,
+            address: "not-an-ip".to_owned(),
+            port: String::new(),
+            server_name: String::new(),
+            query_path: String::new(),
+        };
+        assert_eq!(
+            row.build("Server 1").unwrap_err(),
+            "Server 1: enter a valid IP address."
+        );
+
+        row.address = "1.1.1.1".to_owned();
+        row.port = "70000".to_owned();
+        assert_eq!(
+            row.build("Server 1").unwrap_err(),
+            "Server 1: enter a port number between 0 and 65535."
+        );
+
+        row.port = String::new();
+        row.kind = DnsKind::Tls;
+        row.server_name = "  ".to_owned();
+        assert_eq!(
+            row.build("Server 1").unwrap_err(),
+            "Server 1: DNS over TLS, HTTPS and QUIC needs a server name (SNI)."
+        );
+
+        row.server_name = "dns.example".to_owned();
+        assert!(row.build("Server 1").is_ok());
+    }
+
+    #[test]
+    fn build_dns_settings_rejects_more_than_five_rows_and_dedupes() {
+        let draft = DnsDraft {
+            enabled: true,
+            rows: (0..6)
+                .map(|i| DnsRowDraft {
+                    kind: DnsKind::Plain,
+                    address: format!("10.0.0.{i}"),
+                    ..DnsRowDraft::default()
+                })
+                .collect(),
+            ..DnsDraft::default()
+        };
+        assert_eq!(
+            build_dns_settings(&draft).unwrap_err(),
+            format!("Custom DNS supports at most {MAX_DNS_SERVERS} servers.")
+        );
+
+        let mut draft = draft;
+        draft.rows.truncate(4);
+        draft.rows.push(DnsRowDraft {
+            address: "10.0.0.3".to_owned(),
+            ..DnsRowDraft::default()
+        });
+        let settings = build_dns_settings(&draft).unwrap();
+        assert!(settings.enabled);
+        assert_eq!(settings.dns_servers.len(), 4);
+    }
+
+    #[test]
+    fn mixnet_ranges_mirror_daemon_validation() {
+        // Pass-through: in-range values map to the daemon config, empty means
+        // "keep the daemon default" (None).
+        let draft = MixnetDraft {
+            poisson: "0".to_owned(),
+            avg_packet_delay: "200".to_owned(),
+            message_delay: "50".to_owned(),
+            min_mixnode: "70".to_owned(),
+            min_gateway: String::new(),
+            ..MixnetDraft::default()
+        };
+        let config = build_mixnet_config(&draft).unwrap();
+        assert_eq!(config.poisson_parameter_for_loop_cover_stream, Some(0));
+        assert_eq!(config.average_packet_delay, Some(200));
+        assert_eq!(config.message_sending_average_delay, Some(50));
+        assert_eq!(config.min_mixnode_performance, Some(70));
+        assert_eq!(config.min_gateway_mixnet_performance, None);
+
+        // Out of range: rejected client-side with the daemon's own bounds.
+        for (field, value) in [
+            ("poisson", "201"),
+            ("avg_packet_delay", "201"),
+            ("message_delay", "51"),
+        ] {
+            let mut draft = MixnetDraft::default();
+            match field {
+                "poisson" => draft.poisson = value.to_owned(),
+                "avg_packet_delay" => draft.avg_packet_delay = value.to_owned(),
+                _ => draft.message_delay = value.to_owned(),
+            }
+            let err = build_mixnet_config(&draft).unwrap_err();
+            assert!(err.contains("enter a number between"), "{err}");
+        }
+        // Message sending delay accepts its full 5–50 window.
+        let mut draft = MixnetDraft::default();
+        draft.message_delay = "5".to_owned();
+        assert_eq!(
+            build_mixnet_config(&draft)
+                .unwrap()
+                .message_sending_average_delay,
+            Some(5)
+        );
+
+        // Performance floors are 0–100.
+        let mut draft = MixnetDraft::default();
+        draft.min_mixnode = "101".to_owned();
+        assert!(build_mixnet_config(&draft).is_err());
+        draft.min_mixnode = "100".to_owned();
+        assert!(build_mixnet_config(&draft).is_ok());
+    }
+
+    #[test]
+    fn country_code_parsing_uppercases_and_dedupes() {
+        assert_eq!(
+            parse_country_codes("us, de ,  US").unwrap(),
+            vec!["US".to_owned(), "DE".to_owned()]
+        );
+        assert_eq!(parse_country_codes("").unwrap(), Vec::<String>::new());
+        assert!(parse_country_codes("USA").is_err());
+        assert!(parse_country_codes("1A").is_err());
+    }
+
+    #[test]
+    fn build_geo_and_split_drafts_validate() {
+        let geo = GeoDraft {
+            enabled: true,
+            port: "1080".to_owned(),
+            countries: "us de".to_owned(),
+            ..GeoDraft::default()
+        };
+        let settings = build_geo_settings(&geo).unwrap();
+        assert!(settings.enabled);
+        assert_eq!(settings.listen_port, 1080);
+        assert_eq!(
+            settings.excluded_countries,
+            vec!["US".to_owned(), "DE".to_owned()]
+        );
+
+        let bad = GeoDraft {
+            port: "none".to_owned(),
+            ..geo.clone()
+        };
+        assert!(build_geo_settings(&bad).is_err());
+
+        let split = SplitDraft {
+            apps: vec![" C:\\app.exe ".to_owned(), "C:\\app.exe".to_owned()],
+            ..SplitDraft::default()
+        };
+        let apps = build_split_apps(&split).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].path, "C:\\app.exe");
+    }
+
+    #[test]
+    fn fronting_and_transport_mappings_round_trip() {
+        for (index, mode) in [
+            (0, FrontingMode::Off),
+            (1, FrontingMode::OnRetry),
+            (2, FrontingMode::Always),
+        ] {
+            assert_eq!(fronting_index(mode), index);
+            assert_eq!(fronting_from_index(index), mode);
+        }
+        for (index, pref) in [
+            (0, None),
+            (1, Some(BridgeTransport::Quic)),
+            (2, Some(BridgeTransport::Tls)),
+            (3, Some(BridgeTransport::Ssh)),
+        ] {
+            assert_eq!(transport_index(pref), index);
+            assert_eq!(transport_from_index(index), pref);
+        }
+    }
+
+    #[test]
+    fn draft_sync_rebuilds_clean_stale_drafts_and_keeps_dirty_ones() {
+        let mut config = VpnServiceConfig::default();
+        config.custom_dns.enabled = true;
+        let (mut app, _commands, _events) =
+            crate::app::tests::test_app(VpnServiceConfig::default());
+        sync_drafts(&mut app, &config, 0);
+        assert!(
+            app.account_ui
+                .settings_ui
+                .dns_draft
+                .as_ref()
+                .unwrap()
+                .enabled
+        );
+
+        // Config event with new revision: clean draft refreshes.
+        config.custom_dns.enabled = false;
+        sync_drafts(&mut app, &config, 1);
+        assert!(
+            !app.account_ui
+                .settings_ui
+                .dns_draft
+                .as_ref()
+                .unwrap()
+                .enabled
+        );
+
+        // Dirty draft keeps user edits across config events.
+        let draft = app.account_ui.settings_ui.dns_draft.as_mut().unwrap();
+        draft.dirty = true;
+        draft.enabled = true;
+        config.custom_dns.enabled = false;
+        sync_drafts(&mut app, &config, 2);
+        assert!(
+            app.account_ui
+                .settings_ui
+                .dns_draft
+                .as_ref()
+                .unwrap()
+                .enabled
+        );
     }
 }
