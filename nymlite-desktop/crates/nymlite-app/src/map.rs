@@ -163,6 +163,45 @@ impl MapFit {
     }
 }
 
+/// Build a cropped view that frames the given points (entry/exit markers).
+/// Mirrors `viewForPoints` in the legacy `src/lib/map.ts`: max zoom ~2.8x
+/// (`MIN_VIEW_WIDTH = 360`) with 180/130 map units of padding.
+pub fn view_for_points(points: &[Pos2]) -> MapView {
+    if points.is_empty() {
+        return MapView::full();
+    }
+    const MIN_VIEW_WIDTH: f32 = 360.0;
+    const PAD_X: f32 = 180.0;
+    const PAD_Y: f32 = 130.0;
+
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in points {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    let needed_width = MIN_VIEW_WIDTH
+        .max(span_x + PAD_X)
+        .max((span_y + PAD_Y) * map_aspect());
+    let width = needed_width.min(MAP_WIDTH);
+    let height = width / map_aspect();
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    MapView {
+        x: (cx - width * 0.5).clamp(0.0, MAP_WIDTH - width),
+        y: (cy - height * 0.5).clamp(0.0, map_height() - height),
+        width,
+        height,
+    }
+}
+
 /// A cropped view framing `bbox`, with a little breathing room.
 pub fn view_for_bbox(bbox: Rect) -> MapView {
     let pad = bbox.size() * 0.35 + Vec2::splat(24.0);
@@ -342,6 +381,21 @@ mod tests {
         assert!(view.width >= MIN_ZOOM_WIDTH);
         assert!(view.x >= 0.0);
         assert!(view.y + view.height <= map_height() + 1e-3);
+    }
+
+    #[test]
+    fn view_for_points_frames_route() {
+        assert_eq!(view_for_points(&[]), MapView::full());
+        let single = view_for_points(&[project(48.85, 2.35)]);
+        assert!((single.width - 360.0).abs() < 1e-3);
+
+        let us = project(39.0, -98.0);
+        let fr = project(48.85, 2.35);
+        let both = view_for_points(&[us, fr]);
+        assert!(both.width >= 360.0 && both.width <= MAP_WIDTH);
+        assert!((both.width / both.height - map_aspect()).abs() < 1e-3);
+        assert!(both.x >= 0.0 && both.x + both.width <= MAP_WIDTH + 1e-3);
+        assert!(both.y >= 0.0 && both.y + both.height <= map_height() + 1e-3);
     }
 
     #[test]

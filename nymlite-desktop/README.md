@@ -4,10 +4,12 @@ Rust + egui rewrite of the NymLite desktop client. This workspace is separate
 from the legacy Tauri app in `../nym-vpn-app`, which stays runnable until the
 native shell reaches feature parity.
 
-**Status: Phase 1 (daemon bridge) complete.** The shell talks to the system
-`nym-vpnd` service over its named-pipe gRPC interface and shows live
-daemon/tunnel status on the top bar. The map stage and list remain the Phase 0
-spike surface until the Connect/Locations screens are built.
+**Status: Phase 2 (module split, command bridge, widget kit, Connect screen)
+complete.** The shell talks to the system `nym-vpnd` service over its
+named-pipe gRPC interface, renders the full Connect screen (route map, route
+cards, timer, mode toggle, live status) and sends UI commands (connect,
+disconnect, mode, node/config operations) to the daemon over the bridge
+command channel. Locations/Settings/Onboarding are Phase 2 placeholders.
 
 ## Layout
 
@@ -16,15 +18,28 @@ crates/nymlite-app/
   Cargo.toml
   build.rs                    bakes VPND_COMPAT_REQ from vpnd_compat.toml
   vpnd_compat.toml            required daemon version (>=2026.18.1)
-  src/main.rs                 eframe app: top bar + status, map stage, list
-  src/bridge.rs               background Tokio thread -> nym-vpnd RPC client
+  src/main.rs                 thin entry point / module declarations
+  src/app.rs                  app state, screen router, top bar, bridge actions,
+                              diagnostics (--bench / --idle / --trace)
+  src/bridge.rs               background Tokio thread <-> nym-vpnd RPC client,
+                              command channel + events
   src/status.rs               daemon/tunnel status mapping + tooltip text
+  src/nodes.rs                node/tunnel/route helpers, exit rotation, tests
+  src/flags.rs                baked country flag atlas
+  src/icons.rs                vector icon set
   src/map.rs                  Web Mercator projection, viewport clamp/zoom/pan/
                               fit/animate, country triangulation + hit-testing
   src/theme.rs                NymLite dark palette (from nym-vpn-app/styles.css)
+  src/screens/                connect.rs (full) + locations/settings/onboarding
+                              placeholders
+  src/widgets/                reusable widget kit (badges, buttons, inputs,
+                              lists, popovers, segmented, toggles, tooltips)
   src/assets/mod.rs
   src/assets/world_countries.rs   generated; 174 countries, 9,897 points
+  src/assets/flags_atlas.png      generated 64x64-tile flag atlas
+  src/assets/flags_gen.rs         generated atlas metadata + PNG bytes
 tools/gen-world-rs.mjs        regenerate world_countries.rs from the TS asset
+tools/gen-flags.py            regenerate flags_atlas.png / flags_gen.rs
 ```
 
 The generated map asset comes from Natural Earth 110m admin-0 countries
@@ -204,6 +219,63 @@ transcript in `trackb-gate.log`, 73/73 checks passed, `GATE_OK`):
 | Connect from cold-start block, no cached endpoints | reaches `Connected` in ~11 s (default DNS allowed by connecting policy); clearnet works, exit IP 185.246.188.219; disconnect blocks again; `lockdown set off` unblocks (301 in 100 ms) |
 | Final state after gate | service Running (new binary), `Disconnected`, lockdown off, config `false`, clearnet open |
 
+## Phase 2 gate results: module split, command bridge, widget kit, Connect
+
+Bridge command channel: the UI sends `bridge::Command`s (connect, disconnect,
+mode, entry/exit/class, LAN, IPv6, ad-blocking, conflict detection, bridge
+mode, lockdown, auto-connect, gateway/recent lists, account refresh) over an
+unbounded Tokio channel; the single `nym-vpnd-bridge` thread executes each
+against its own `RpcClient` and returns `BridgeEvent::CommandResult { id,
+command, result }`. No RPC runs on the UI thread. Offline commands are answered
+with `Service offline` while the 2 s reconnect / Retry loop continues.
+
+Connect screen (`src/screens/connect.rs`): route map framed on the entry/exit
+markers (`view_for_points`, 240 ms camera ease), dashed gradient route arc
+(flow animation while connected), overlapping-marker nudge, clickable entry/exit
+pins and route cards with flags, class/Pinned/only badges, error banner, live
+state dot/subtitle/timer (`hh:mm:ss` / `mm:ss` from normalized
+`connectedAt`), Connect/Disconnect CTA with spinner, and WireGuard/Mixnet
+segmented control. Top-bar Refresh implements legacy `refreshExit`: random
+eligible country, skips current and countries used within 24 h, restores the
+saved exit-class flags then sets the country exit, with a spinner and matching
+notices. Repaints: 1 Hz timer only while connected on the visible Connect
+screen; ~20 fps only for pulsing states/in-flight spinners; otherwise zero
+steady repaints.
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | 31/31 passed (bridge 5, map 5, nodes 12, status 8, flags 1) |
+| `cargo fmt --check` | clean |
+| `cargo build --release` | clean; `C:\ta-nymlite-w1\release\nymlite-desktop.exe` 7,905,792 bytes |
+| Idle (`--idle 8 --trace`, daemon attached, disconnected) | 46 updates, all startup + one-time 240 ms map framing; 0 further repaints until close; 0 ms CPU over 3 s after startup; 96.6 MB working set |
+| Unit coverage | projection/framing, markers/routes/class badges, tunnel labels/dots/actions, duration/relative-time formatting, exit rotation skip/cooldown/random, status semantics, flag atlas decode, bridge queue/labels/retry |
+
+Build/run in this worktree used `CARGO_TARGET_DIR='C:\ta-nymlite-w1'` from
+`nymlite-desktop/`.
+
+### Phase 2 manual checks (UI, no screenshots)
+
+- Connect screen opens with the map framed to the configured entry/exit route;
+  the dashed arc connects the entry (green) and exit (violet) pins; overlapping
+  markers nudge apart; clicking a pin or route card opens Locations with that hop.
+- Route cards show country flags, "Entry/Exit", "Change", city/gateway detail,
+  and Pinned / Residential / Datacenter / "only" badges where applicable.
+- State head shows dot tone/pulse, label, subtitle and (only while connected)
+  clock timer in `mm:ss` / `h:mm:ss`; error state shows the danger banner with
+  "Could not establish the tunnel." and legacy error text.
+- Connect/Disconnect button changes start/stop style, label, spinner and
+  disabled rules while commands are in flight; connecting/disconnecting/offline
+  status dots pulse.
+- WireGuard/Mixnet segmented toggle updates the daemon mode, reloads gateways
+  for the new mode and swaps route summaries; the active mode highlights.
+- Top bar left Refresh spins and changes to "Changing…", picks a fresh exit
+  country (never current or used within 24 h), shows the success notice, and
+  restores the class-filter flags; repeated clicks cycle through eligible
+  countries until the cooldown warning appears.
+- Top bar right status pill/tooltip and Retry work; while connected the timer
+  ticks once per second only on the visible Connect screen, and any other screen
+  or disconnected state idles at 0% CPU.
+
 ## Manual check list
 
 Phase 0 map checks:
@@ -237,11 +309,8 @@ Phase 1 bridge checks (still open):
 
 ## Next phase
 
-Phase 1b (Track B), lockdown mode in `nym-vpnd` with the `set_lockdown_mode`
-RPC and `nym-vpnc lockdown get|set on|off` escape hatch, is complete and
-verified live (see "Phase 1b (Track B) gate results" above). Next is Phase 2:
-the Connect and Locations screens on top of the same bridge (`selectNode`,
-class filters, US region shorthands, random-gateway regions), followed by
-Settings, Onboarding, startup with Windows, and auto-connect. The native UI's
-bridge does not expose lockdown yet; the Settings screen and bridge will gain
-it alongside the other settings.
+Phase 2 (module split, widget kit, command bridge, Connect screen) is complete
+(see "Phase 2 gate results" above); this commit is the shared base for parallel
+Phase 3 (Locations) and Phase 4 (Settings + Onboarding) work. The bridge already
+exposes the settings/lockdown/auto-connect commands; Phase 4 adds account RPCs
+and the real Settings/Onboarding screens.

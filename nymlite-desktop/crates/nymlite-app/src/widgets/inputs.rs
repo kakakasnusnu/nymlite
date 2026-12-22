@@ -1,0 +1,117 @@
+//! Text input / search field ported from `.input` and `.search`.
+
+use eframe::egui::{
+    Align, CornerRadius, Frame, Layout, Margin, Pos2, Response, Sense, Stroke, StrokeKind,
+    TextEdit, Ui, UiBuilder, vec2,
+};
+
+use crate::icons::{Icon, paint_icon};
+use crate::theme;
+
+fn input_frame<R>(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    left_pad: i8,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (Response, R) {
+    let size = vec2(width, height);
+    let inner = ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(size);
+        ui.set_max_size(size);
+        Frame::NONE
+            .fill(theme::BG_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, theme::LINE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin {
+                left: left_pad,
+                right: 12,
+                top: 6,
+                bottom: 6,
+            })
+            .show(ui, add)
+            .inner
+    });
+    (inner.response, inner.inner)
+}
+
+/// `.input` single-line text field (36 px tall).
+pub fn text_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
+    let (response, inner) = input_frame(ui, width, 36.0, 12, |ui| {
+        ui.add(
+            TextEdit::singleline(value)
+                .frame(false)
+                .hint_text(hint)
+                .desired_width((width - 24.0).max(20.0))
+                .font(theme::font(theme::FONT_BODY)),
+        )
+    });
+    let _ = inner;
+    response
+}
+
+/// `.search` field: `.input` with the magnifier icon over the left padding.
+pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
+    let (response, edit) = input_frame(ui, width, 36.0, 36, |ui| {
+        ui.add(
+            TextEdit::singleline(value)
+                .frame(false)
+                .hint_text(hint)
+                .desired_width((width - 48.0).max(20.0))
+                .font(theme::font(theme::FONT_BODY)),
+        )
+    });
+    let rect = response.rect;
+    paint_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 20.0, rect.center().y),
+        16.0,
+        Icon::Search,
+        theme::TEXT_DIM,
+        1.8,
+    );
+    if ui.is_enabled() {
+        response.on_hover_cursor(eframe::egui::CursorIcon::Text)
+    } else {
+        let _ = edit;
+        response
+    }
+}
+
+/// `textarea.input`: multiline field (caller supplies the height).
+pub fn text_area(ui: &mut Ui, value: &mut String, hint: &str, width: f32, height: f32) -> Response {
+    let (response, _) = input_frame(ui, width, height, 12, |ui| {
+        ui.add(
+            TextEdit::multiline(value)
+                .frame(false)
+                .hint_text(hint)
+                .desired_width((width - 24.0).max(20.0))
+                .desired_rows(4)
+                .font(theme::font(theme::FONT_BODY)),
+        )
+    });
+    response
+}
+
+/// Small helper for popovers/overlays: allocates an isolated child Ui.
+pub fn child_ui_at<R>(
+    ui: &mut Ui,
+    rect: eframe::egui::Rect,
+    layout: Layout,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(layout), add)
+        .inner
+}
+
+/// Paints a focus ring around `rect` (legacy `:focus-visible` 2px accent).
+pub fn paint_focus_ring(painter: &eframe::egui::Painter, rect: eframe::egui::Rect) {
+    painter.rect_stroke(
+        rect.expand(2.0),
+        CornerRadius::same(8),
+        Stroke::new(2.0_f32, theme::ACCENT),
+        StrokeKind::Outside,
+    );
+    let _ = vec2(0.0, 0.0);
+    let _ = Sense::hover();
+}

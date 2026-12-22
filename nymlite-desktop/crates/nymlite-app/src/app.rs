@@ -1,0 +1,1558 @@
+//! Application state, screen router, top bar and bridge action handling.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
+    Vec2, pos2, vec2,
+};
+use nym_vpn_lib_types::{
+    AccountControllerState, ExitPoint, Gateway, GatewayType, RecentGateways, TunnelState,
+    TunnelType, VpnServiceConfig,
+};
+
+use crate::bridge::{
+    Bridge, BridgeEvent, Command, CommandOutput, DaemonState, ExitClass, RequestId,
+};
+use crate::flags::FlagAtlas;
+use crate::icons::Icon;
+use crate::map::{self, MapFit, MapView, World, map_height, view_for_bbox};
+use crate::nodes::{self, Hop, VpnMode};
+use crate::status::{self, StatusInfo, Tone};
+use crate::theme;
+use crate::widgets::badges::{self, DotTone};
+use crate::widgets::buttons::{self, ButtonStyle};
+use crate::widgets::tooltips;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Connect,
+    Locations,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Warn,
+    Danger,
+}
+
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimTarget {
+    Main,
+    Connect,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Anim {
+    pub from: MapView,
+    pub to: MapView,
+    pub start: f64,
+    pub duration: f64,
+    pub target: AnimTarget,
+}
+
+pub struct Bench {
+    pub duration: f64,
+    pub start: f64,
+    pub last_report: f64,
+    pub pan_dir: f32,
+    pub frames: Vec<f32>,
+}
+
+impl Bench {
+    fn report(label: &str, frames: &[f32]) {
+        if frames.is_empty() {
+            return;
+        }
+        let mut sorted = frames.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let sum: f32 = frames.iter().sum();
+        let avg = sum / frames.len() as f32;
+        let p95 = sorted[((frames.len() - 1) as f32 * 0.95) as usize];
+        let max = *sorted.last().unwrap();
+        println!(
+            "[bench] {label}: frames={} avg={avg:.2}ms p95={p95:.2}ms max={max:.2}ms fps={:.1}",
+            frames.len(),
+            1000.0 / avg.max(0.001)
+        );
+    }
+}
+
+/// Identifies the route markers currently drawn on the Connect map so the map
+/// returns to automatic framing when the route changes.
+pub type RouteKey = (Option<(f64, f64, bool)>, Option<(f64, f64, bool)>);
+
+/// In-flight top-bar Refresh: restores class flags, then selects a country
+/// exit, reporting a single notice once both bridge commands finish.
+struct PendingRefresh {
+    class_id: RequestId,
+    exit_id: RequestId,
+    previous_exit: ExitPoint,
+    previous_residential: bool,
+    previous_datacenter: bool,
+    code: String,
+    name: String,
+    class_done: bool,
+    exit_done: bool,
+    error: Option<String>,
+}
+
+pub struct NymLiteApp {
+    // Rendering / diagnostics
+    pub world: World,
+    pub mesh: egui::Mesh,
+    pub flags: Option<FlagAtlas>,
+    pub view: MapView,
+    pub connect_view: Option<MapView>,
+    pub connect_route_key: Option<RouteKey>,
+    pub anim: Option<Anim>,
+    pub hovered: Option<usize>,
+    pub selected: Option<usize>,
+    pub frame_ms: f32,
+    pub updates: Arc<AtomicU64>,
+    pub created: Instant,
+    pub trace_updates: bool,
+    pub animate_forever: bool,
+    pub bench: Option<Bench>,
+    pub diagnostics: bool,
+
+    // Router
+    pub screen: Screen,
+    pub locations_hop: Hop,
+
+    // Daemon bridge and live daemon state
+    pub bridge: Option<Bridge>,
+    pub trace: bool,
+    pub daemon: Option<DaemonState>,
+    pub tunnel: Option<TunnelState>,
+    pub config: Option<Box<VpnServiceConfig>>,
+    pub account: Option<AccountControllerState>,
+    pub status: StatusInfo,
+    last_status: Option<StatusInfo>,
+    pub tunnel_error: Option<String>,
+    pub busy_connect: bool,
+    pub pending_connect: Option<RequestId>,
+    pending_disconnect: Option<RequestId>,
+    pending_modes: HashMap<RequestId, bool>,
+    pub refresh_busy: bool,
+    pending_refresh: Option<PendingRefresh>,
+    refresh_after_gateways: bool,
+    /// Lowercase exit country code -> last used Unix ms (24h rotation).
+    exit_history: HashMap<String, i64>,
+
+    // Gateways for the route map and node summaries
+    pub exit_class_pref: ExitClass,
+    pub gateways: HashMap<GatewayType, Vec<Gateway>>,
+    pub gateways_loading: HashSet<GatewayType>,
+    pub gateways_error: HashMap<GatewayType, String>,
+    pending_gateways: HashMap<RequestId, GatewayType>,
+    pub recent: Option<(TunnelType, RecentGateways)>,
+    pending_recent: Option<(RequestId, TunnelType)>,
+
+    // Toasts
+    pub notice: Option<Notice>,
+}
+
+impl NymLiteApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let world = World::load();
+        let mesh = base_mesh(&world);
+        println!(
+            "[app] world: {} countries, {} vertices, {} triangles",
+            world.countries.len(),
+            world.vertex_count,
+            world.triangle_count
+        );
+        let flags = Some(FlagAtlas::load(&cc.egui_ctx));
+
+        let args: Vec<String> = std::env::args().collect();
+        let updates = Arc::new(AtomicU64::new(0));
+        let bench_seconds = args.iter().position(|arg| arg == "--bench").map(|i| {
+            args.get(i + 1)
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(6.0)
+        });
+        if bench_seconds.is_some() {
+            println!("[bench] starting");
+        }
+
+        let trace_updates = args.iter().any(|arg| arg == "--idle");
+        if let Some(i) = args.iter().position(|arg| arg == "--idle") {
+            let seconds = args
+                .get(i + 1)
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(6.0);
+            let updates = updates.clone();
+            let ctx = cc.egui_ctx.clone();
+            let spawned = Instant::now();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs_f64(seconds));
+                let count = updates.load(Ordering::Relaxed);
+                println!(
+                    "[idle] updates={count} over {seconds:.1}s (after spawn {:.0}ms)",
+                    spawned.elapsed().as_secs_f64() * 1000.0
+                );
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            });
+        }
+
+        let trace = args.iter().any(|arg| arg == "--trace")
+            || std::env::var("NYMLITE_TRACE").is_ok_and(|v| !v.is_empty() && v != "0");
+        let diagnostics = trace_updates || trace || bench_seconds.is_some();
+        let bridge = Bridge::spawn(cc.egui_ctx.clone(), trace);
+        let status = status::status_info(None, None, None);
+
+        Self {
+            world,
+            mesh,
+            flags,
+            view: if bench_seconds.is_some() {
+                MapView::full().zoom_at(2.8, 0.5, 0.5)
+            } else {
+                MapView::full()
+            },
+            connect_view: None,
+            connect_route_key: None,
+            anim: None,
+            hovered: None,
+            selected: None,
+            frame_ms: 0.0,
+            updates,
+            created: Instant::now(),
+            trace_updates,
+            animate_forever: false,
+            bench: bench_seconds.map(|duration| Bench {
+                duration,
+                start: 0.0,
+                last_report: 0.0,
+                pan_dir: 1.0,
+                frames: Vec::with_capacity(1024),
+            }),
+            diagnostics,
+            screen: Screen::Connect,
+            locations_hop: Hop::Exit,
+            bridge: Some(bridge),
+            trace,
+            daemon: None,
+            tunnel: None,
+            config: None,
+            account: None,
+            status,
+            last_status: None,
+            tunnel_error: None,
+            busy_connect: false,
+            pending_connect: None,
+            pending_disconnect: None,
+            pending_modes: HashMap::new(),
+            refresh_busy: false,
+            pending_refresh: None,
+            refresh_after_gateways: false,
+            exit_history: HashMap::new(),
+            exit_class_pref: ExitClass::Any,
+            gateways: HashMap::new(),
+            gateways_loading: HashSet::new(),
+            gateways_error: HashMap::new(),
+            pending_gateways: HashMap::new(),
+            recent: None,
+            pending_recent: None,
+            notice: None,
+        }
+    }
+
+    // ── state helpers ───────────────────────────────────────────────────────
+
+    pub fn now_ms() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    pub fn mode(&self) -> VpnMode {
+        self.config
+            .as_ref()
+            .map(|config| VpnMode::from_config(config))
+            .unwrap_or(VpnMode::Wg)
+    }
+
+    pub fn gateways_for(&self, gw_type: GatewayType) -> &[Gateway] {
+        self.gateways
+            .get(&gw_type)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn recent_for(&self, tunnel_type: TunnelType) -> Option<&RecentGateways> {
+        self.recent
+            .as_ref()
+            .filter(|(ty, _)| *ty == tunnel_type)
+            .map(|(_, recent)| recent)
+    }
+
+    pub fn push_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    pub fn open_locations(&mut self, hop: Hop) {
+        self.locations_hop = hop;
+        self.screen = Screen::Locations;
+    }
+
+    // ── bridge plumbing ─────────────────────────────────────────────────────
+
+    /// Applies everything the bridge thread has delivered since the last
+    /// frame; each daemon event queued one repaint, so nothing is polled.
+    fn pump_bridge(&mut self) {
+        let events: Vec<BridgeEvent> = self
+            .bridge
+            .as_ref()
+            .map(|bridge| bridge.events().collect())
+            .unwrap_or_default();
+
+        for event in events {
+            match event {
+                BridgeEvent::Daemon(state) => {
+                    if self.trace {
+                        println!("[ui] daemon state: {state:?}");
+                    }
+                    self.daemon = Some(state);
+                }
+                BridgeEvent::Config(config) => {
+                    if self.trace {
+                        println!(
+                            "[ui] config: entry={:?} exit={:?} enable_two_hop={} residential_exit={} datacenter_exit={}",
+                            config.entry_point,
+                            config.exit_point,
+                            config.enable_two_hop,
+                            config.residential_exit,
+                            config.datacenter_exit
+                        );
+                    }
+                    self.apply_config(config);
+                }
+                BridgeEvent::TunnelState(state) => {
+                    if self.trace {
+                        println!("[ui] tunnel state: {state}");
+                    }
+                    let connected_exit = if matches!(state, TunnelState::Connected { .. })
+                        && self.config.is_some()
+                    {
+                        nodes::live_gateways(Some(&state))
+                            .exit
+                            .and_then(|info| info.country_code.clone())
+                    } else {
+                        None
+                    };
+                    self.tunnel = Some(state);
+                    self.tunnel_error = None;
+                    if let Some(code) = connected_exit {
+                        self.record_exit(&code);
+                    }
+                }
+                BridgeEvent::AccountState(state) => {
+                    if self.trace {
+                        println!("[ui] account state: {state:?}");
+                    }
+                    self.account = Some(state);
+                }
+                BridgeEvent::CommandResult {
+                    id,
+                    command,
+                    result,
+                } => {
+                    if self.trace {
+                        match &result {
+                            Ok(_) => println!("[ui] command #{id} {command} ok"),
+                            Err(err) => println!("[ui] command #{id} {command} error: {err}"),
+                        }
+                    }
+                    self.handle_command_result(id, command, result);
+                }
+            }
+        }
+    }
+
+    fn apply_config(&mut self, config: Box<VpnServiceConfig>) {
+        let mode = VpnMode::from_config(&config);
+        if nodes::exit_uses_class_filter(&config.exit_point) {
+            self.exit_class_pref = nodes::exit_class_from_config(&config);
+        }
+        self.config = Some(config);
+        self.ensure_gateways_for_mode(mode);
+        self.ensure_recent(mode);
+    }
+
+    fn ensure_gateways_for_mode(&mut self, mode: VpnMode) {
+        for gw_type in mode.gateway_types() {
+            if self.gateways.contains_key(&gw_type) || self.gateways_loading.contains(&gw_type) {
+                continue;
+            }
+            self.gateways_loading.insert(gw_type);
+            let id = self
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.send(Command::ListGateways(gw_type)));
+            match id {
+                Some(id) => {
+                    self.pending_gateways.insert(id, gw_type);
+                    self.gateways_error.remove(&gw_type);
+                }
+                None => {
+                    self.gateways_loading.remove(&gw_type);
+                    self.gateways_error
+                        .insert(gw_type, "Bridge unavailable".to_owned());
+                }
+            }
+        }
+    }
+
+    fn ensure_recent(&mut self, mode: VpnMode) {
+        let tunnel_type = mode.tunnel_type();
+        if self
+            .recent
+            .as_ref()
+            .is_some_and(|(ty, _)| *ty == tunnel_type)
+        {
+            return;
+        }
+        if self
+            .pending_recent
+            .as_ref()
+            .is_some_and(|(_, ty)| *ty == tunnel_type)
+        {
+            return;
+        }
+        let id = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::GetRecentGateways(tunnel_type)));
+        if let Some(id) = id {
+            self.pending_recent = Some((id, tunnel_type));
+        }
+    }
+
+    fn handle_command_result(
+        &mut self,
+        id: RequestId,
+        command: &'static str,
+        result: Result<CommandOutput, String>,
+    ) {
+        if self.pending_connect == Some(id) {
+            self.pending_connect = None;
+            self.busy_connect = false;
+            if let Err(err) = result {
+                self.tunnel_error = Some(friendly_error(command, &err));
+            }
+            return;
+        }
+        if self.pending_disconnect == Some(id) {
+            self.pending_disconnect = None;
+            self.busy_connect = false;
+            if let Err(err) = result {
+                let text = friendly_error(command, &err);
+                self.push_notice(NoticeKind::Danger, text);
+            }
+            return;
+        }
+        if let Some(previous_two_hop) = self.pending_modes.remove(&id) {
+            if let Err(err) = result {
+                if let Some(config) = self.config.as_mut() {
+                    config.enable_two_hop = previous_two_hop;
+                }
+                let text = friendly_error(command, &err);
+                self.push_notice(NoticeKind::Danger, text);
+            }
+            return;
+        }
+        if let Some(pending) = self.pending_refresh.as_mut() {
+            let is_class = pending.class_id == id;
+            let is_exit = pending.exit_id == id;
+            if is_class || is_exit {
+                if is_class {
+                    pending.class_done = true;
+                } else {
+                    pending.exit_done = true;
+                }
+                if let Err(err) = &result
+                    && pending.error.is_none()
+                {
+                    pending.error = Some(friendly_error(command, err));
+                }
+                let finished = pending.class_done && pending.exit_done;
+                if finished {
+                    let pending = self
+                        .pending_refresh
+                        .take()
+                        .expect("pending refresh exists while finishing");
+                    self.refresh_busy = false;
+                    if let Some(error) = pending.error {
+                        if let Some(config) = self.config.as_mut() {
+                            config.exit_point = pending.previous_exit;
+                            config.residential_exit = pending.previous_residential;
+                            config.datacenter_exit = pending.previous_datacenter;
+                        }
+                        self.push_notice(NoticeKind::Danger, error);
+                    } else {
+                        self.record_exit(&pending.code);
+                        self.push_notice(
+                            NoticeKind::Info,
+                            format!(
+                                "Exit changed to {}. It won't be picked again for 24h.",
+                                pending.name
+                            ),
+                        );
+                    }
+                }
+                return;
+            }
+        }
+        if let Some(gw_type) = self.pending_gateways.remove(&id) {
+            self.gateways_loading.remove(&gw_type);
+            let mut loaded = false;
+            match result {
+                Ok(CommandOutput::Gateways { gateways, .. }) if !gateways.is_empty() => {
+                    self.gateways_error.remove(&gw_type);
+                    self.gateways.insert(gw_type, gateways);
+                    loaded = true;
+                }
+                Ok(_) => {
+                    self.gateways_error.insert(
+                        gw_type,
+                        "Exit locations are not available yet. Try again in a moment.".to_owned(),
+                    );
+                }
+                Err(err) => {
+                    self.gateways_error
+                        .insert(gw_type, friendly_error(command, &err));
+                }
+            }
+            if loaded {
+                self.record_connected_exit();
+            }
+            let exit_type = self
+                .config
+                .as_ref()
+                .map(|config| VpnMode::from_config(config).gateway_type(Hop::Exit));
+            if self.refresh_after_gateways && exit_type == Some(gw_type) {
+                self.refresh_after_gateways = false;
+                self.refresh_busy = false;
+                if loaded {
+                    self.refresh_exit();
+                } else {
+                    self.push_notice(
+                        NoticeKind::Danger,
+                        "Exit locations are not available yet. Try again in a moment.",
+                    );
+                }
+            }
+            return;
+        }
+        if let Some((pending_id, tunnel_type)) = self.pending_recent
+            && pending_id == id
+        {
+            self.pending_recent = None;
+            if let Ok(CommandOutput::RecentGateways {
+                tunnel_type: ty,
+                recent,
+            }) = result
+                && ty == tunnel_type
+            {
+                self.recent = Some((ty, recent));
+            }
+            return;
+        }
+        if let Err(err) = result {
+            let text = friendly_error(command, &err);
+            self.push_notice(NoticeKind::Danger, text);
+        }
+    }
+
+    fn refresh_status(&mut self) {
+        self.status = status::status_info(
+            self.daemon.as_ref(),
+            self.tunnel.as_ref(),
+            self.tunnel_error.as_deref(),
+        );
+        if self.trace && self.last_status.as_ref() != Some(&self.status) {
+            println!("[ui] status: {}", self.status.tooltip());
+            self.last_status = Some(self.status.clone());
+        }
+    }
+
+    // ── actions (UI thread -> command channel) ──────────────────────────────
+
+    pub fn connect(&mut self) {
+        if self.busy_connect {
+            return;
+        }
+        let id = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::Connect));
+        match id {
+            Some(id) => {
+                self.busy_connect = true;
+                self.tunnel_error = None;
+                self.pending_connect = Some(id);
+            }
+            None => {
+                self.tunnel_error = Some("The VPN service bridge is not running.".to_owned());
+            }
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        if self.busy_connect {
+            return;
+        }
+        let id = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::Disconnect));
+        match id {
+            Some(id) => {
+                self.busy_connect = true;
+                self.pending_disconnect = Some(id);
+            }
+            None => self.push_notice(NoticeKind::Danger, "The VPN service bridge is not running."),
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: VpnMode) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if VpnMode::from_config(config) == mode {
+            return;
+        }
+        let previous_two_hop = config.enable_two_hop;
+        let id = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::SetMode(mode.tunnel_type())));
+        match id {
+            Some(id) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.enable_two_hop = mode == VpnMode::Wg;
+                }
+                self.pending_modes.insert(id, previous_two_hop);
+                self.ensure_gateways_for_mode(mode);
+                self.ensure_recent(mode);
+            }
+            None => {
+                let text = friendly_error("Change mode", "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+            }
+        }
+    }
+
+    pub fn retry_bridge(&self) {
+        if let Some(bridge) = &self.bridge {
+            bridge.retry();
+        }
+    }
+
+    fn record_exit(&mut self, code: &str) {
+        nodes::record_exit_location(&mut self.exit_history, code, Self::now_ms());
+    }
+
+    /// Records the live exit country once both the tunnel state and the
+    /// gateway list are available (legacy `exitCountryFromTunnel`).
+    fn record_connected_exit(&mut self) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let mode = VpnMode::from_config(config);
+        let Some(TunnelState::Connected { connection_data }) = self.tunnel.as_ref() else {
+            return;
+        };
+        let exit_type = mode.gateway_type(Hop::Exit);
+        let code = self
+            .gateways
+            .get(&exit_type)
+            .and_then(|list| nodes::find_gateway(list, &connection_data.exit_gateway.id))
+            .and_then(nodes::gateway_country_code)
+            .map(str::to_owned)
+            .or_else(|| connection_data.exit_gateway.country_code.clone());
+        if let Some(code) = code {
+            self.record_exit(&code);
+        }
+    }
+
+    /// Top-bar Refresh: picks a random eligible exit country that is neither
+    /// the current exit nor used within the last 24h (like legacy
+    /// `refreshExit` / `pickFreshExitLocation`), restores the saved exit-class
+    /// flags and sets the country exit. All daemon work stays on the bridge
+    /// thread; the config is updated optimistically and restored on failure.
+    pub fn refresh_exit(&mut self) {
+        if self.refresh_busy {
+            return;
+        }
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let mode = VpnMode::from_config(config);
+        let exit_type = mode.gateway_type(Hop::Exit);
+        let pref = self.exit_class_pref;
+
+        if self.gateways_for(exit_type).is_empty() {
+            self.refresh_busy = true;
+            self.refresh_after_gateways = true;
+            self.ensure_gateways_for_mode(mode);
+            if self.gateways_error.contains_key(&exit_type)
+                && !self.gateways_loading.contains(&exit_type)
+            {
+                self.refresh_after_gateways = false;
+                self.refresh_busy = false;
+                self.push_notice(
+                    NoticeKind::Danger,
+                    "Exit locations are not available yet. Try again in a moment.",
+                );
+            }
+            return;
+        }
+
+        let candidates = nodes::refresh_exit_candidates(self.gateways_for(exit_type), pref);
+        if candidates.is_empty() {
+            let text = if pref.is_any() {
+                "No exit locations are available.".to_owned()
+            } else {
+                format!(
+                    "No {} exit locations are available.",
+                    pref.label().to_ascii_lowercase()
+                )
+            };
+            self.push_notice(NoticeKind::Warn, text);
+            return;
+        }
+
+        let current_code = {
+            let config = self.config.as_ref().expect("config checked above");
+            let mut code =
+                nodes::resolve_exit(&config.exit_point, self.gateways_for(exit_type)).country_code;
+            if code.is_none() {
+                code = nodes::live_gateways(self.tunnel.as_ref())
+                    .exit
+                    .and_then(|info| info.country_code.clone());
+            }
+            code
+        };
+        let now_ms = Self::now_ms();
+        nodes::prune_exit_history(&mut self.exit_history, now_ms);
+        let pick = nodes::pick_fresh_exit_location(
+            &candidates,
+            current_code.as_deref(),
+            &self.exit_history,
+            now_ms,
+            random_fraction(),
+        );
+        let code = match pick {
+            nodes::ExitPick::Fresh { code } => code,
+            nodes::ExitPick::NoFresh { retry_in_ms } => {
+                let text = match retry_in_ms {
+                    Some(ms) => format!(
+                        "Every eligible exit location was used within the last 24h. A fresh one is available in {}.",
+                        nodes::format_relative_time(ms)
+                    ),
+                    None => "No other eligible exit locations are available.".to_owned(),
+                };
+                self.push_notice(NoticeKind::Warn, text);
+                return;
+            }
+        };
+
+        let name = nodes::country_name(&code);
+        let Some((previous_exit, previous_residential, previous_datacenter)) =
+            self.config.as_ref().map(|config| {
+                (
+                    config.exit_point.clone(),
+                    config.residential_exit,
+                    config.datacenter_exit,
+                )
+            })
+        else {
+            return;
+        };
+        let (residential, datacenter) = match pref {
+            ExitClass::Any => (false, false),
+            ExitClass::Residential => (true, false),
+            ExitClass::Datacenter => (false, true),
+        };
+        let country = ExitPoint::Country {
+            two_letter_iso_country_code: code.clone(),
+        };
+        if let Some(config) = self.config.as_mut() {
+            config.exit_point = country.clone();
+            config.residential_exit = residential;
+            config.datacenter_exit = datacenter;
+        }
+        // Legacy `selectNode` for a filtered exit restores the saved class
+        // preference first, then sets the country node, in that order.
+        let ids = self.bridge.as_ref().and_then(|bridge| {
+            let class_id = bridge.send(Command::SetExitClass(pref))?;
+            let exit_id = bridge.send(Command::SetExitPoint(country));
+            Some((class_id, exit_id))
+        });
+        match ids {
+            Some((class_id, Some(exit_id))) => {
+                self.pending_refresh = Some(PendingRefresh {
+                    class_id,
+                    exit_id,
+                    previous_exit,
+                    previous_residential,
+                    previous_datacenter,
+                    code,
+                    name,
+                    class_done: false,
+                    exit_done: false,
+                    error: None,
+                });
+                self.refresh_busy = true;
+            }
+            _ => {
+                if let Some(config) = self.config.as_mut() {
+                    config.exit_point = previous_exit;
+                    config.residential_exit = previous_residential;
+                    config.datacenter_exit = previous_datacenter;
+                }
+                let text = friendly_error("Set exit", "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+            }
+        }
+    }
+
+    // ── map animation ───────────────────────────────────────────────────────
+
+    pub fn animate_main_to(&mut self, target: MapView, now: f64) {
+        let target = target.clamp();
+        if same_view(self.view, target) {
+            self.view = target;
+            if matches!(
+                self.anim,
+                Some(Anim {
+                    target: AnimTarget::Main,
+                    ..
+                })
+            ) {
+                self.anim = None;
+            }
+            return;
+        }
+        self.anim = Some(Anim {
+            from: self.view,
+            to: target,
+            start: now,
+            duration: 0.24,
+            target: AnimTarget::Main,
+        });
+    }
+
+    pub fn animate_connect_to(&mut self, from: MapView, target: MapView, now: f64) {
+        let from = from.clamp();
+        let target = target.clamp();
+        if same_view(from, target) {
+            self.connect_view = Some(target);
+            if matches!(
+                self.anim,
+                Some(Anim {
+                    target: AnimTarget::Connect,
+                    ..
+                })
+            ) {
+                self.anim = None;
+            }
+            return;
+        }
+        self.connect_view = Some(from);
+        self.anim = Some(Anim {
+            from,
+            to: target,
+            start: now,
+            duration: 0.24,
+            target: AnimTarget::Connect,
+        });
+    }
+
+    pub fn reset_connect_view(&mut self) {
+        self.connect_view = None;
+        if matches!(
+            self.anim,
+            Some(Anim {
+                target: AnimTarget::Connect,
+                ..
+            })
+        ) {
+            self.anim = None;
+        }
+    }
+
+    fn step_animation(&mut self, now: f64) {
+        let Some(anim) = self.anim else { return };
+        let t = (((now - anim.start) / anim.duration).clamp(0.0, 1.0)) as f32;
+        let k = 1.0 - (1.0 - t).powi(3);
+        let view = MapView {
+            x: anim.from.x + (anim.to.x - anim.from.x) * k,
+            y: anim.from.y + (anim.to.y - anim.from.y) * k,
+            width: anim.from.width + (anim.to.width - anim.from.width) * k,
+            height: anim.from.height + (anim.to.height - anim.from.height) * k,
+        }
+        .clamp();
+        match anim.target {
+            AnimTarget::Main => self.view = view,
+            AnimTarget::Connect => self.connect_view = Some(view),
+        }
+        if t >= 1.0 {
+            self.anim = None;
+        }
+    }
+
+    // ── top bar ─────────────────────────────────────────────────────────────
+
+    pub fn top_bar(&mut self, ctx: &egui::Context, now: f64) {
+        let retry_available = matches!(
+            self.daemon,
+            Some(DaemonState::Down(_) | DaemonState::AuthDenied)
+        );
+        let connected = matches!(self.tunnel, Some(TunnelState::Connected { .. }));
+        let mut retry_clicked = false;
+        let mut refresh_clicked = false;
+        let mut picked_screen = None;
+
+        egui::TopBottomPanel::top("top")
+            .exact_height(theme::TOP_BAR_HEIGHT)
+            .frame(egui::Frame::NONE.fill(theme::BG_ELEVATED))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter().clone();
+                painter.line_segment(
+                    [rect.left_bottom(), rect.right_bottom()],
+                    Stroke::new(1.0_f32, theme::LINE),
+                );
+
+                // Left: Refresh (fresh exit location).
+                let refresh_size = buttons::refresh_button_size(ui, self.refresh_busy);
+                let refresh_rect = Rect::from_center_size(
+                    pos2(rect.left() + 20.0 + refresh_size.x * 0.5, rect.center().y),
+                    refresh_size,
+                );
+                let refresh_resp =
+                    buttons::refresh_button_at(ui, refresh_rect, self.refresh_busy, now);
+                let refresh_resp = tooltips::attach_tooltip(
+                    refresh_resp,
+                    "Change to a fresh exit location - none used in the last 24 hours is picked again",
+                );
+                if refresh_resp.clicked() {
+                    refresh_clicked = true;
+                }
+
+                // Center: navigation pill.
+                let tabs = [
+                    (Screen::Connect, "Connect", Icon::Power),
+                    (Screen::Locations, "Locations", Icon::Globe),
+                    (Screen::Settings, "Settings", Icon::Gear),
+                ];
+                let sizes: Vec<Vec2> = tabs
+                    .iter()
+                    .map(|(screen, label, _)| {
+                        buttons::nav_button_size(
+                            ui,
+                            label,
+                            *screen == Screen::Connect && connected,
+                        )
+                    })
+                    .collect();
+                let nav_gap = 2.0;
+                let nav_pad = 4.0;
+                let inner_w: f32 =
+                    sizes.iter().map(|size| size.x).sum::<f32>() + nav_gap * (tabs.len() - 1) as f32;
+                let nav_rect = Rect::from_center_size(
+                    pos2(rect.center().x, rect.center().y),
+                    vec2(inner_w + nav_pad * 2.0, 42.0),
+                );
+                painter.rect_filled(
+                    nav_rect,
+                    CornerRadius::same(21),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+                );
+                painter.rect_stroke(
+                    nav_rect,
+                    CornerRadius::same(21),
+                    Stroke::new(1.0_f32, theme::LINE),
+                    StrokeKind::Inside,
+                );
+
+                let mut x = nav_rect.left() + nav_pad;
+                for (i, (screen, label, icon)) in tabs.iter().enumerate() {
+                    let btn_rect =
+                        Rect::from_min_size(pos2(x, nav_rect.top() + nav_pad), sizes[i]);
+                    let live_dot = *screen == Screen::Connect && connected;
+                    let response = buttons::nav_button_at(
+                        ui,
+                        btn_rect,
+                        label,
+                        *icon,
+                        self.screen == *screen,
+                        live_dot,
+                    );
+                    if response.clicked() {
+                        picked_screen = Some(*screen);
+                    }
+                    x += sizes[i].x + nav_gap;
+                }
+
+                // Right: live status pill.
+                let status = self.status.clone();
+                let dot_tone = match status.tone {
+                    Tone::Ok => DotTone::Ok,
+                    Tone::Warn => DotTone::Warn,
+                    Tone::Err => DotTone::Err,
+                };
+                let label_galley = painter.layout_no_wrap(
+                    status.label.to_owned(),
+                    theme::font(theme::FONT_SM),
+                    theme::TEXT_DIM,
+                );
+                let retry_galley = retry_available.then(|| {
+                    painter.layout_no_wrap(
+                        "Retry".to_owned(),
+                        theme::font(theme::FONT_SM),
+                        theme::ACCENT_STRONG,
+                    )
+                });
+                let dot_w = 14.0;
+                let gap = 8.0;
+                let retry_w = retry_galley
+                    .as_ref()
+                    .map(|galley| galley.size().x + 8.0)
+                    .unwrap_or(0.0);
+                let group_w = dot_w + gap + label_galley.size().x + retry_w;
+                let start_x = (rect.right() - 20.0 - group_w).max(nav_rect.right() + 12.0);
+                let center_y = rect.center().y;
+                let group_rect = Rect::from_min_max(
+                    pos2(start_x - 4.0, center_y - 14.0),
+                    pos2(start_x + group_w + 4.0, center_y + 14.0),
+                );
+                badges::paint_dot(
+                    &painter,
+                    pos2(start_x + 7.0, center_y),
+                    dot_tone,
+                    status.pulse,
+                    now,
+                );
+                let label_x = start_x + dot_w + gap;
+                painter.galley(
+                    pos2(label_x, center_y - label_galley.size().y * 0.5),
+                    label_galley.clone(),
+                    theme::TEXT_DIM,
+                );
+                if let Some(retry_galley) = retry_galley {
+                    let retry_x = label_x + label_galley.size().x + 8.0;
+                    let retry_rect = Rect::from_center_size(
+                        pos2(retry_x + retry_galley.size().x * 0.5, center_y),
+                        retry_galley.size() + vec2(8.0, 10.0),
+                    );
+                    let retry_resp = ui.interact(
+                        retry_rect,
+                        egui::Id::new("top-retry"),
+                        Sense::click(),
+                    );
+                    painter.galley(
+                        pos2(retry_x, center_y - retry_galley.size().y * 0.5),
+                        retry_galley,
+                        theme::ACCENT_STRONG,
+                    );
+                    if retry_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if retry_resp.clicked() {
+                        retry_clicked = true;
+                    }
+                }
+                let group_resp = ui.interact(
+                    group_rect,
+                    egui::Id::new("top-status"),
+                    Sense::hover(),
+                );
+                group_resp.on_hover_ui(|ui| {
+                    tooltips::tooltip_body(ui, Some(status.label), &status.detail);
+                });
+            });
+
+        if let Some(screen) = picked_screen {
+            self.screen = screen;
+        }
+        if retry_clicked {
+            self.retry_bridge();
+        }
+        if refresh_clicked {
+            self.refresh_exit();
+        }
+    }
+
+    pub fn notice_toast(&mut self, ctx: &egui::Context) {
+        let Some(notice) = self.notice.clone() else {
+            return;
+        };
+        let (fill, border, text_color, icon_color) = match notice.kind {
+            NoticeKind::Info => (
+                theme::INFO_SOFT,
+                theme::INFO_BORDER,
+                theme::INFO_TEXT,
+                theme::INFO,
+            ),
+            NoticeKind::Warn => (
+                theme::WARN_SOFT,
+                theme::WARN_BORDER,
+                theme::WARN_TEXT,
+                theme::WARN,
+            ),
+            NoticeKind::Danger => (
+                theme::DANGER_SOFT,
+                theme::DANGER_BORDER,
+                theme::DANGER_TEXT,
+                theme::DANGER,
+            ),
+        };
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("notice-toast"))
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 72.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(CornerRadius::same(theme::RADIUS))
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(660.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                            crate::icons::paint_icon(
+                                ui.painter(),
+                                icon_rect.center(),
+                                16.0,
+                                Icon::Alert,
+                                icon_color,
+                                1.8 * 16.0 / 24.0,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(notice.text)
+                                        .size(12.5)
+                                        .color(text_color),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+                            if buttons::small_button(ui, "Dismiss", ButtonStyle::Ghost).clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if dismiss {
+            self.notice = None;
+        }
+    }
+
+    // ── diagnostics (--bench / --idle / --trace) ────────────────────────────
+
+    fn run_bench(&mut self, ctx: &egui::Context, now: f64, frame_ms: f32) {
+        let Some(bench) = &mut self.bench else { return };
+        if bench.start == 0.0 {
+            bench.start = now;
+            println!("[bench] start: {}s", bench.duration);
+        }
+        bench.frames.push(frame_ms);
+
+        let before = self.view.x;
+        self.view = self.view.pan_by(bench.pan_dir * 6.0, 0.0);
+        if (self.view.x - before).abs() < 0.001 {
+            bench.pan_dir = -bench.pan_dir;
+        }
+
+        let elapsed = now - bench.start;
+        if elapsed >= bench.last_report + 1.0 {
+            let report: Vec<f32> = bench.frames.drain(..).collect();
+            Bench::report(&format!("t={elapsed:.1}s"), &report);
+            bench.last_report = elapsed;
+        }
+
+        if elapsed >= bench.duration {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
+    fn bench_panel(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::OCEAN))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter().clone();
+                let view = self.view;
+                self.paint_world(&painter, rect, view, None, None, true);
+            });
+    }
+
+    fn diagnostics_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BG_ELEVATED)
+                    .inner_margin(egui::Margin::symmetric(16, 5)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Drag to pan · Wheel to zoom · Double-click to zoom · +/-/0/arrows · Esc clears",
+                        )
+                        .small()
+                        .color(theme::TEXT_DIM),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "updates: {}",
+                                self.updates.load(Ordering::Relaxed)
+                            ))
+                            .small()
+                            .monospace()
+                            .color(theme::TEXT_DIM),
+                        );
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!("{:.2} ms", self.frame_ms))
+                                .small()
+                                .monospace()
+                                .color(theme::TEXT_DIM),
+                        );
+                        if self.animate_forever && self.frame_ms > 0.0 {
+                            ui.label(
+                                egui::RichText::new(format!("{:.0} fps", 1000.0 / self.frame_ms))
+                                    .small()
+                                    .monospace()
+                                    .color(theme::ACCENT),
+                            );
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut self.animate_forever, "Animate")
+                            .on_hover_text("Repaint continuously to measure sustained frame rate");
+                    });
+                });
+            });
+    }
+
+    // ── shared map painting ─────────────────────────────────────────────────
+
+    /// Paints the world map for `view` inside `rect`, updating the shared mesh
+    /// and drawing country outlines.
+    pub fn paint_world(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        view: MapView,
+        hovered: Option<usize>,
+        selected: Option<usize>,
+        show_grid: bool,
+    ) {
+        let fit = view.fit(rect);
+        let painter = painter.with_clip_rect(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, theme::OCEAN);
+        if show_grid {
+            paint_grid(&painter, &view, fit, rect);
+        }
+        update_mesh(
+            &mut self.mesh,
+            &self.world,
+            fit,
+            rect,
+            view,
+            hovered,
+            selected,
+        );
+        painter.add(Shape::mesh(self.mesh.clone()));
+        paint_outlines(&painter, &self.world, hovered, selected, &view, fit, rect);
+    }
+
+    fn hover_tooltip(&self, ctx: &egui::Context) {
+        let (Some(country_index), Some(pointer)) =
+            (self.hovered, ctx.input(|i| i.pointer.hover_pos()))
+        else {
+            return;
+        };
+        let name = self.world.countries[country_index].name;
+        egui::Area::new(egui::Id::new("country-tip"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pointer + vec2(14.0, 18.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                tooltips::tooltip_body(ui, None, name);
+            });
+    }
+}
+
+fn same_view(a: MapView, b: MapView) -> bool {
+    (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01 && (a.width - b.width).abs() < 0.01
+}
+
+/// Cheap session entropy for the Refresh pick (legacy used `Math.random`).
+fn random_fraction() -> f32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    (nanos % 1_000_000) as f32 / 1_000_000.0
+}
+
+fn friendly_error(command: &str, err: &str) -> String {
+    let trimmed = err.trim();
+    if trimmed.is_empty() {
+        return format!("{command} failed.");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("service offline")
+        || lower.contains("not reachable")
+        || lower.contains("transport")
+    {
+        return "The VPN service is not reachable.".to_owned();
+    }
+    if lower.contains("authentication") || lower.contains("auth denied") {
+        return "The VPN service refused the connection.".to_owned();
+    }
+    format!("{command} failed: {trimmed}")
+}
+
+impl eframe::App for NymLiteApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let previous = self.updates.fetch_add(1, Ordering::Relaxed);
+        if previous == 0 {
+            println!(
+                "[app] first update {:.0}ms after app::new",
+                self.created.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        if self.trace_updates && previous < 40 {
+            println!(
+                "[update] #{:<2} at {:.0}ms",
+                previous + 1,
+                self.created.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+
+        let dt = ctx.input(|i| i.stable_dt);
+        if dt > 0.0 {
+            let ms = dt * 1000.0;
+            self.frame_ms = if previous <= 1 {
+                ms
+            } else {
+                self.frame_ms * 0.9 + ms * 0.1
+            };
+        }
+
+        let (now, frame_dt) = ctx.input(|i| (i.time, i.unstable_dt));
+
+        self.pump_bridge();
+        self.refresh_status();
+
+        if self.bench.is_some() {
+            self.run_bench(ctx, now, frame_dt * 1000.0);
+            self.top_bar(ctx, now);
+            self.bench_panel(ctx);
+            if self.diagnostics {
+                self.diagnostics_bar(ctx);
+            }
+            self.notice_toast(ctx);
+            return;
+        }
+
+        self.step_animation(now);
+
+        // Legacy App.tsx replaces the whole shell with OnboardingScreen when
+        // no account is stored (daemon reports `LoggedOut`).
+        if matches!(self.account, Some(AccountControllerState::LoggedOut)) {
+            crate::screens::onboarding::show(self, ctx, now);
+            self.notice_toast(ctx);
+            return;
+        }
+
+        self.top_bar(ctx, now);
+        match self.screen {
+            Screen::Connect => crate::screens::connect::show(self, ctx, now),
+            Screen::Locations => crate::screens::locations::show(self, ctx, now),
+            Screen::Settings => crate::screens::settings::show(self, ctx, now),
+        }
+        if self.diagnostics {
+            self.diagnostics_bar(ctx);
+        }
+        self.notice_toast(ctx);
+        self.hover_tooltip(ctx);
+
+        if self.anim.is_some() || self.animate_forever {
+            ctx.request_repaint();
+        } else if self.status.pulse || self.busy_connect || self.refresh_busy {
+            // Pulsing status states and in-flight button spinners repaint
+            // ~20 fps; settled states don't. The Connect timer schedules its
+            // own 1 Hz tick only while connected and visible.
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+}
+
+fn base_mesh(world: &World) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(world.vertex_count);
+    mesh.indices.reserve(world.triangle_count * 3);
+
+    for country in &world.countries {
+        let base = mesh.vertices.len() as u32;
+        for ring in &country.rings {
+            for _ in ring {
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: Pos2::ZERO,
+                    uv: egui::epaint::WHITE_UV,
+                    color: Color32::WHITE,
+                });
+            }
+        }
+        for triangle in &country.tris {
+            mesh.add_triangle(base + triangle[0], base + triangle[1], base + triangle[2]);
+        }
+    }
+
+    mesh
+}
+
+fn paint_grid(painter: &egui::Painter, view: &MapView, fit: MapFit, rect: Rect) {
+    let stroke = Stroke::new(0.7_f32, theme::GRID);
+
+    for lat in [-30.0_f32, 0.0, 30.0, 60.0] {
+        let y = map::lat_to_y(lat);
+        painter.add(Shape::line_segment(
+            [
+                fit.to_screen(pos2(0.0, y), *view, rect),
+                fit.to_screen(pos2(map::MAP_WIDTH, y), *view, rect),
+            ],
+            stroke,
+        ));
+    }
+
+    for lon in (-150..=150).step_by(30) {
+        let x = map::lon_to_x(lon as f32);
+        painter.add(Shape::line_segment(
+            [
+                fit.to_screen(pos2(x, 0.0), *view, rect),
+                fit.to_screen(pos2(x, map_height()), *view, rect),
+            ],
+            stroke,
+        ));
+    }
+}
+
+fn update_mesh(
+    mesh: &mut egui::Mesh,
+    world: &World,
+    fit: MapFit,
+    rect: Rect,
+    view: MapView,
+    hovered: Option<usize>,
+    selected: Option<usize>,
+) {
+    let mut index = 0usize;
+    for (country_index, country) in world.countries.iter().enumerate() {
+        let color = if selected == Some(country_index) {
+            theme::LAND_SELECTED
+        } else if hovered == Some(country_index) {
+            theme::LAND_HOVER
+        } else {
+            theme::LAND
+        };
+        for ring in &country.rings {
+            for point in ring {
+                let vertex = &mut mesh.vertices[index];
+                vertex.pos = fit.to_screen(*point, view, rect);
+                vertex.color = color;
+                index += 1;
+            }
+        }
+    }
+    debug_assert_eq!(index, mesh.vertices.len());
+}
+
+fn paint_outlines(
+    painter: &egui::Painter,
+    world: &World,
+    hovered: Option<usize>,
+    selected: Option<usize>,
+    view: &MapView,
+    fit: MapFit,
+    rect: Rect,
+) {
+    let base = Stroke::new(0.55_f32, theme::COUNTRY_STROKE);
+    for country in &world.countries {
+        for ring in &country.rings {
+            let points: Vec<Pos2> = ring
+                .iter()
+                .map(|point| fit.to_screen(*point, *view, rect))
+                .collect();
+            painter.add(Shape::closed_line(points, base));
+        }
+    }
+
+    let highlights = [
+        (hovered, Stroke::new(1.0_f32, theme::COUNTRY_STROKE_HOVER)),
+        (
+            selected,
+            Stroke::new(1.2_f32, theme::COUNTRY_STROKE_SELECTED),
+        ),
+    ];
+
+    for (country_index, stroke) in highlights {
+        let Some(country_index) = country_index else {
+            continue;
+        };
+        for ring in &world.countries[country_index].rings {
+            let points: Vec<Pos2> = ring
+                .iter()
+                .map(|point| fit.to_screen(*point, *view, rect))
+                .collect();
+            painter.add(Shape::closed_line(points, stroke));
+        }
+    }
+}
+
+/// Used by the placeholder Locations screen to frame a country selection.
+pub fn view_for_country(app: &NymLiteApp) -> Option<MapView> {
+    app.selected
+        .map(|index| view_for_bbox(app.world.countries[index].bbox))
+}
+
+/// Convenience wrapper for the diagnostics bench path.
+pub fn full_view() -> MapView {
+    MapView::full()
+}
