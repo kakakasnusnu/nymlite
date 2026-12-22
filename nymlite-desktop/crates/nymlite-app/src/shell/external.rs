@@ -138,6 +138,11 @@ fn validate_host(host: &str) -> Result<(), UrlError> {
         // octal (`0177`) numeric labels as IPv4 octets. Only a strict dotted
         // quad already accepted by `Ipv4Addr` above may use numeric-only
         // labels; reject these alternate radix forms everywhere else.
+        // Conservative policy: this rejects any label starting `0x`/`0X` or
+        // a leading zero followed by another digit, including otherwise valid
+        // alphabetic hostnames such as `01.example` / `001.example`. The
+        // intentional over-rejection is documented in README and pinned by
+        // tests.
         let bytes = label.as_bytes();
         if bytes.len() >= 2
             && bytes[0] == b'0'
@@ -269,6 +274,9 @@ mod tests {
             ("https://0x7f.1/", UrlError::InvalidHost),
             ("https://example.0x7f/", UrlError::InvalidHost),
             ("https://example.001/", UrlError::InvalidHost),
+            ("https://01.example/", UrlError::InvalidHost),
+            ("https://001.example/", UrlError::InvalidHost),
+            ("https://0x.example/", UrlError::InvalidHost),
             ("https://2130706433/", UrlError::InvalidHost),
         ] {
             assert_eq!(validate_https_url(url), Err(expected), "{url}");

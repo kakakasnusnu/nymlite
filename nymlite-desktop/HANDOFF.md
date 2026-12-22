@@ -12,8 +12,11 @@ NymLite is a Windows-only fork of `nym-vpn-client` (`nym-vpn-v2026.18.1`) with:
 - a patched Rust daemon/core (`nym-vpnd` / `nym-vpn-core`), and
 - a new lightweight native Rust + egui desktop shell under `nymlite-desktop/`.
 
-The legacy Tauri app in `nym-vpn-app/` remains the visual/behavioural reference and
-stays runnable until native parity. Do not remove it before cutover.
+The legacy Tauri app in `nym-vpn-app/` stays untouched as the fallback and
+visual/behavioural reference until the owner's manual sign-off. The native
+shell cutover to `NymLite.exe` (Wave 4 step 2) is complete; legacy retirement
+is deferred until sign-off — see the Legacy retirement plan in
+`nymlite-desktop/README.md`. Do not remove `nym-vpn-app/` before sign-off.
 
 ## Ground truth files
 

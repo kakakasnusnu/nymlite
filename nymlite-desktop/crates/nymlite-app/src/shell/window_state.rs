@@ -130,23 +130,6 @@ pub fn outer_size_for_client(
     (width.max(1), height.max(1))
 }
 
-/// Geometry to apply after a window crosses a DPI boundary while restoring
-/// saved physical-pixel geometry.
-///
-/// `WM_DPICHANGED` handlers (including winit's) normally preserve the
-/// *logical* size, which rescales the physical client rect by the DPI ratio.
-/// NymLite persists physical pixels, so the intended physical client size and
-/// position must win instead; only the non-client frame metrics change with
-/// the new monitor DPI.
-pub fn rescale_window_state_for_dpi(
-    persisted: WindowState,
-    from_dpi: u32,
-    to_dpi: u32,
-) -> WindowState {
-    let _ = (from_dpi, to_dpi);
-    persisted
-}
-
 /// Physical size bounds for a monitor at `scale` (logical legacy min/max
 /// converted to physical pixels).
 fn size_bounds(scale: f32) -> (i32, i32, i32, i32) {
@@ -696,7 +679,12 @@ mod tests {
     }
 
     #[test]
-    fn physical_client_size_is_preserved_across_dpi_transition() {
+    fn client_size_is_preserved_across_dpi_via_frame_insets_roundtrip() {
+        // Saved geometry is physical pixels: x/y are the outer top-left and
+        // width/height are the client size. Crossing DPI changes only the
+        // frame insets, so the outer rect grows while the client size stays
+        // intact; the client origin can shift by the inset delta because x/y
+        // remain the outer top-left.
         let persisted = WindowState {
             x: 2200,
             y: 100,
@@ -704,20 +692,17 @@ mod tests {
             height: 1480,
             maximized: false,
         };
-        let restored = rescale_window_state_for_dpi(persisted, 96, 192);
-        assert_eq!(restored, persisted);
-        assert_eq!((restored.width, restored.height), (2240, 1480));
-        // A generic logical-size-preserving WM_DPICHANGED rescale would have
-        // doubled the physical size; NymLite's physical restore does not.
-        let logical_preserved = (persisted.width as f64 * 192.0 / 96.0).round() as i32;
-        assert_ne!(restored.width, logical_preserved);
-
-        // The new DPI only grows the outer frame; the client stays intact.
-        let insets_100 = FrameInsets {
+        let insets_96 = FrameInsets {
             left: 8,
             top: 31,
             right: 8,
             bottom: 8,
+        };
+        let insets_144 = FrameInsets {
+            left: 12,
+            top: 46,
+            right: 12,
+            bottom: 12,
         };
         let insets_200 = FrameInsets {
             left: 16,
@@ -725,12 +710,36 @@ mod tests {
             right: 16,
             bottom: 16,
         };
+
+        // 96 -> 144 -> 96 round trip through the same size math used by
+        // `apply_window_geometry`: client size is constant, outer size follows
+        // the insets at each DPI.
+        let outer_96 = outer_size_for_client(persisted.width, persisted.height, insets_96);
+        let outer_144 = outer_size_for_client(persisted.width, persisted.height, insets_144);
+        assert_eq!(outer_96, (2240 + 16, 1480 + 39));
+        assert_eq!(outer_144, (2240 + 24, 1480 + 58));
+        // Removing the 144-DPI insets recovers the exact physical client size.
         assert_eq!(
-            outer_size_for_client(restored.width, restored.height, insets_100),
-            (2240 + 16, 1480 + 39)
+            (
+                outer_144.0 - insets_144.left - insets_144.right,
+                outer_144.1 - insets_144.top - insets_144.bottom,
+            ),
+            (persisted.width, persisted.height)
         );
+        // Returning to 96 DPI produces the original outer size again.
+        let outer_96_again = outer_size_for_client(persisted.width, persisted.height, insets_96);
+        assert_eq!(outer_96_again, outer_96);
+        assert_ne!(
+            (persisted.width, persisted.height),
+            (
+                (persisted.width as f64 * 144.0 / 96.0).round() as i32,
+                (persisted.height as f64 * 144.0 / 96.0).round() as i32,
+            ),
+            "a generic logical-size-preserving WM_DPICHANGED rescale would scale the client"
+        );
+
         assert_eq!(
-            outer_size_for_client(restored.width, restored.height, insets_200),
+            outer_size_for_client(persisted.width, persisted.height, insets_200),
             (2240 + 32, 1480 + 78)
         );
         assert_eq!(outer_size_for_client(0, 0, FrameInsets::default()), (1, 1));

@@ -976,6 +976,16 @@ impl NymLiteApp {
         }
     }
 
+    /// Best-effort Disconnect used when quit is forced while a busy connect
+    /// command is still in flight. Bypasses the normal busy guard, is
+    /// fire-and-forget (no pending request/busy bookkeeping, no wait, no
+    /// notice), and is a no-op when the bridge is gone.
+    pub fn disconnect_for_quit(&self) {
+        if let Some(bridge) = self.bridge.as_ref() {
+            let _ = bridge.send(Command::Disconnect);
+        }
+    }
+
     pub fn set_mode(&mut self, mode: VpnMode) {
         // Phase 3 hook: serialize mode changes with an in-flight location apply.
         if self.locations_ui.pending_apply.is_some() {

@@ -13,11 +13,12 @@
 //! - Command comparison is case-insensitive and slash-normalized (Windows
 //!   paths are case-insensitive). The cutover rename from `nymlite-desktop.exe`
 //!   to `NymLite.exe` is complete: writes always store the final
-//!   `NymLite.exe` command (even when toggled from a legacy-named exe in the
-//!   same directory), while reads still accept a stored legacy
+//!   `NymLite.exe` command when the sibling exists (even when toggled from a
+//!   legacy-named exe in the same directory; without the sibling the current
+//!   path is written), while reads still accept a stored legacy
 //!   `nymlite-desktop.exe` entry in the same directory as enabled-with-note
-//!   ([`LaunchEntryMatch::LegacyNymLiteDesktopExe`]) until the user toggles
-//!   autostart off/on or the entry is rewritten.
+//!   ([`LaunchEntryMatch::LegacyNymLiteDesktopExe`]). On startup the shell
+//!   auto-upgrades that legacy entry to `NymLite.exe` when the sibling exists.
 //! - The legacy Tauri app's `tauri_plugin_autostart` may have created its own
 //!   Run value (under a different name/app identifier). We deliberately do not
 //!   inspect or delete that value; it can coexist as a duplicate startup entry
@@ -105,6 +106,39 @@ pub fn match_launch_entry_with(
     Ok(LaunchEntryMatch::Disabled)
 }
 
+/// Result of the startup legacy-Run-value upgrade check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchEntryUpgrade {
+    /// The stored `nymlite-desktop.exe` entry was rewritten to `NymLite.exe`.
+    Upgraded,
+    /// No upgrade was performed; the match is reported for state/logging.
+    Unchanged(LaunchEntryMatch),
+}
+
+/// Startup upgrade: if the stored Run value matches the legacy cutover alias
+/// and a `NymLite.exe` sibling exists next to `exe`, rewrite the same Run
+/// value to the final `NymLite.exe` command. Dual-name reads remain available
+/// when the sibling is missing or the write fails.
+pub fn upgrade_legacy_autostart_with(
+    store: &dyn RegistryStore,
+    exe: &Path,
+    sibling_exists: impl Fn(&Path) -> bool,
+) -> Result<LaunchEntryUpgrade, String> {
+    let matched = match_launch_entry_with(store, exe)?;
+    if matched != LaunchEntryMatch::LegacyNymLiteDesktopExe {
+        return Ok(LaunchEntryUpgrade::Unchanged(matched));
+    }
+    let Some(parent) = exe.parent() else {
+        return Ok(LaunchEntryUpgrade::Unchanged(matched));
+    };
+    let target = parent.join(EXE_NAME);
+    if !sibling_exists(&target) {
+        return Ok(LaunchEntryUpgrade::Unchanged(matched));
+    }
+    store.write(RUN_KEY, RUN_VALUE, &launch_command(&target))?;
+    Ok(LaunchEntryUpgrade::Upgraded)
+}
+
 /// Reads whether the Run entry points at `exe`. A missing value, an empty
 /// value, or a stale command for another path is reported as disabled.
 pub fn is_enabled_with(store: &dyn RegistryStore, exe: &Path) -> Result<bool, String> {
@@ -123,9 +157,10 @@ fn cutover_alias_path(exe: &Path) -> Option<(PathBuf, bool)> {
     }
 }
 
-/// Writes always target the final `NymLite.exe` name: a legacy-named exe in
-/// the same directory is canonicalized to its renamed sibling.
-fn write_path_for(exe: &Path) -> PathBuf {
+/// Writes target the final `NymLite.exe` name when a legacy-named exe is
+/// canonicalized to a sibling that actually exists; otherwise the current
+/// executable path is kept so autostart never points at a missing file.
+fn write_path_for_with(exe: &Path, sibling_exists: impl Fn(&Path) -> bool) -> PathBuf {
     let Some(file_name) = exe.file_name().and_then(|name| name.to_str()) else {
         return exe.to_path_buf();
     };
@@ -133,7 +168,12 @@ fn write_path_for(exe: &Path) -> PathBuf {
         return exe.to_path_buf();
     };
     if file_name.eq_ignore_ascii_case(LEGACY_EXE_NAME) {
-        parent.join(EXE_NAME)
+        let sibling = parent.join(EXE_NAME);
+        if sibling_exists(&sibling) {
+            sibling
+        } else {
+            exe.to_path_buf()
+        }
     } else {
         exe.to_path_buf()
     }
@@ -147,18 +187,34 @@ fn commands_match(stored: &str, expected: &str) -> bool {
     normalize_command(stored) == normalize_command(expected)
 }
 
+/// Enables the Run entry for `exe` with an explicit sibling-existence seam, or
+/// removes it when disabled.
+pub fn set_enabled_with_check(
+    store: &dyn RegistryStore,
+    exe: &Path,
+    enabled: bool,
+    sibling_exists: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
+    if enabled {
+        store.write(
+            RUN_KEY,
+            RUN_VALUE,
+            &launch_command(&write_path_for_with(exe, sibling_exists)),
+        )
+    } else {
+        store.delete(RUN_KEY, RUN_VALUE)
+    }
+}
+
 /// Enables the Run entry for `exe` (canonicalized to `NymLite.exe` when a
-/// legacy cutover filename is passed), or removes it when disabled.
+/// legacy cutover filename is passed and the sibling exists), or removes it
+/// when disabled.
 pub fn set_enabled_with(
     store: &dyn RegistryStore,
     exe: &Path,
     enabled: bool,
 ) -> Result<(), String> {
-    if enabled {
-        store.write(RUN_KEY, RUN_VALUE, &launch_command(&write_path_for(exe)))
-    } else {
-        store.delete(RUN_KEY, RUN_VALUE)
-    }
+    set_enabled_with_check(store, exe, enabled, |path| path.is_file())
 }
 
 /// Real per-user registry (`HKCU`), always 64-bit view.
@@ -346,6 +402,12 @@ pub fn is_launch_enabled() -> Result<LaunchEntryMatch, String> {
     match_launch_entry_with(&WinRegistryStore, &exe)
 }
 
+/// Real startup upgrade of a legacy `nymlite-desktop.exe` Run value.
+pub fn upgrade_legacy_autostart() -> Result<LaunchEntryUpgrade, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locate NymLite executable: {e}"))?;
+    upgrade_legacy_autostart_with(&WinRegistryStore, &exe, |path| path.is_file())
+}
+
 /// Writes or removes the real Run entry using the current executable path.
 pub fn set_launch_enabled(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("locate NymLite executable: {e}"))?;
@@ -529,8 +591,8 @@ mod tests {
         let registry = MockRegistry::default();
 
         // Even if toggled from a legacy-named binary, the Run value is
-        // rewritten to the final NymLite.exe command.
-        set_enabled_with(&registry, &legacy, true).unwrap();
+        // rewritten to the final NymLite.exe command when the sibling exists.
+        set_enabled_with_check(&registry, &legacy, true, |_| true).unwrap();
         assert_eq!(
             registry.read(RUN_KEY, RUN_VALUE).unwrap().as_deref(),
             Some(r#""C:\Program Files\NymLite\NymLite.exe""#)
@@ -545,6 +607,82 @@ mod tests {
         );
         assert_eq!(EXE_NAME, "NymLite.exe");
         assert_eq!(LEGACY_EXE_NAME, "nymlite-desktop.exe");
+    }
+
+    #[test]
+    fn enabling_autostart_from_legacy_exe_without_sibling_writes_current_path() {
+        let legacy = PathBuf::from(r"C:\Program Files\NymLite\nymlite-desktop.exe");
+        let registry = MockRegistry::default();
+        set_enabled_with_check(&registry, &legacy, true, |_| false).unwrap();
+        assert_eq!(
+            registry.read(RUN_KEY, RUN_VALUE).unwrap().as_deref(),
+            Some(r#""C:\Program Files\NymLite\nymlite-desktop.exe""#)
+        );
+        assert_eq!(
+            match_launch_entry_with(&registry, &legacy).unwrap(),
+            LaunchEntryMatch::CurrentExe
+        );
+    }
+
+    #[test]
+    fn startup_upgrades_legacy_run_value_when_nym_lite_sibling_exists() {
+        let legacy = PathBuf::from(r"C:\Program Files\NymLite\nymlite-desktop.exe");
+        let renamed = PathBuf::from(r"C:\Program Files\NymLite\NymLite.exe");
+        let registry = MockRegistry::default();
+        registry
+            .write(
+                RUN_KEY,
+                RUN_VALUE,
+                r#""C:\Program Files\NymLite\nymlite-desktop.exe""#,
+            )
+            .unwrap();
+
+        // Running the renamed exe with a legacy Run value and a present
+        // sibling: rewrite the same value name to the NymLite.exe command.
+        assert_eq!(
+            upgrade_legacy_autostart_with(&registry, &renamed, |_| true).unwrap(),
+            LaunchEntryUpgrade::Upgraded
+        );
+        assert_eq!(
+            registry.read(RUN_KEY, RUN_VALUE).unwrap().as_deref(),
+            Some(r#""C:\Program Files\NymLite\NymLite.exe""#)
+        );
+        assert_eq!(
+            match_launch_entry_with(&registry, &renamed).unwrap(),
+            LaunchEntryMatch::CurrentExe
+        );
+
+        // Without the sibling, keep the legacy entry untouched (dual-name
+        // read still reports enabled-with-note).
+        registry
+            .write(
+                RUN_KEY,
+                RUN_VALUE,
+                r#""C:\Program Files\NymLite\nymlite-desktop.exe""#,
+            )
+            .unwrap();
+        assert_eq!(
+            upgrade_legacy_autostart_with(&registry, &renamed, |_| false).unwrap(),
+            LaunchEntryUpgrade::Unchanged(LaunchEntryMatch::LegacyNymLiteDesktopExe)
+        );
+        assert_eq!(
+            registry.read(RUN_KEY, RUN_VALUE).unwrap().as_deref(),
+            Some(r#""C:\Program Files\NymLite\nymlite-desktop.exe""#)
+        );
+        // Running the legacy-named exe with that stored legacy command is an
+        // exact CurrentExe match; the startup upgrade leaves it untouched.
+        assert_eq!(
+            upgrade_legacy_autostart_with(&registry, &legacy, |_| true).unwrap(),
+            LaunchEntryUpgrade::Unchanged(LaunchEntryMatch::CurrentExe)
+        );
+        // Unrelated stored paths are left untouched as Disabled.
+        registry
+            .write(RUN_KEY, RUN_VALUE, r#""C:\Other\NymLite.exe""#)
+            .unwrap();
+        assert_eq!(
+            upgrade_legacy_autostart_with(&registry, &renamed, |_| true).unwrap(),
+            LaunchEntryUpgrade::Unchanged(LaunchEntryMatch::Disabled)
+        );
     }
 
     #[test]

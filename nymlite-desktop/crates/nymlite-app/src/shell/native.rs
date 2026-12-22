@@ -62,6 +62,15 @@ pub fn is_window_visible(hwnd: isize) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
 }
 
+/// True when the window is currently maximized (`IsZoomed`).
+pub fn is_maximized(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsZoomed(hwnd as windows_sys::Win32::Foundation::HWND) != 0 }
+}
+
 /// Applies a persisted physical-pixel rect to the hidden main window before
 /// it is shown. The saved size is the client/inner size, so the outer frame is
 /// accounted for with the window's current DPI. Returns the DPI used for the

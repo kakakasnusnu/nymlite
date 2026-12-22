@@ -33,8 +33,8 @@ use crate::shell::startup::{StartupErrorAction, StartupMachine, StartupState};
 use crate::shell::tray::{TrayAction, TrayHandle};
 use crate::shell::window_state::{
     MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, PersistedState, WindowState, clamp_window_state,
-    close_window_decision, default_window_state, load_persisted, rescale_window_state_for_dpi,
-    save_persisted, validate_window_state,
+    close_window_decision, default_window_state, load_persisted, save_persisted,
+    validate_window_state,
 };
 
 const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
@@ -133,6 +133,13 @@ impl FirstPaintGate {
             None
         }
     }
+
+    /// Drops a deferred native show request (for example when the window is
+    /// hidden to tray before the first frame has painted), so it cannot show
+    /// the hidden window later.
+    fn cancel_pending_show(&mut self) {
+        self.pending_native_show = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +202,22 @@ fn quit_deadline_for(disconnect_sent: bool) -> Duration {
         QUIT_DISCONNECT_TIMEOUT
     } else {
         QUIT_BUSY_CONNECT_TIMEOUT
+    }
+}
+
+/// Sends the best-effort quit Disconnect at most once when a wedged
+/// `busy_connect` forces Finish. Returns true only on that first send.
+fn forced_finish_disconnect_once(
+    disconnect_sent: &mut bool,
+    busy_connect: bool,
+    send: impl FnOnce(),
+) -> bool {
+    if !*disconnect_sent && busy_connect {
+        *disconnect_sent = true;
+        send();
+        true
+    } else {
+        false
     }
 }
 
@@ -270,6 +293,26 @@ fn record_tray_hint_delivery(persisted: &mut PersistedState, delivered: bool) ->
 struct PendingRestoreRescale {
     geometry: WindowState,
     applied_dpi: u32,
+}
+
+/// Decides whether the one-shot restore settle frame should re-apply the
+/// saved geometry. Maximized restores are left alone: their client rect is the
+/// monitor work area, not the saved normal size, so comparing/re-applying the
+/// normal rect there would perturb or unmaximize the window. For normal
+/// restores, re-apply only when the DPI changed since the initial move or the
+/// physical client size no longer matches the persisted physical client size.
+fn should_reapply_restored_geometry(
+    geometry: WindowState,
+    applied_dpi: u32,
+    current_dpi: u32,
+    window_maximized: bool,
+    current_client_size: Option<(i32, i32)>,
+) -> bool {
+    if geometry.maximized || window_maximized {
+        return false;
+    }
+    let size_matches = current_client_size == Some((geometry.width, geometry.height));
+    current_dpi != applied_dpi || !size_matches
 }
 
 struct ShellState {
@@ -349,15 +392,36 @@ impl ShellState {
         let tray_handle = TrayHandle::create(ctx)?;
         self.tray = Some(tray_handle);
 
-        // Non-fatal: log and leave the toggle off if the Run key cannot be read.
-        match autostart::is_launch_enabled() {
-            Ok(matched) => {
+        // Non-fatal: upgrade a legacy Run entry when the final sibling exists,
+        // then report the effective state. A failed upgrade falls back to a
+        // plain read so the toggle stays accurate.
+        match autostart::upgrade_legacy_autostart() {
+            Ok(autostart::LaunchEntryUpgrade::Upgraded) => {
+                LAUNCH_ON_STARTUP.store(true, Ordering::SeqCst);
+                logger::info(
+                    "launch with Windows: upgraded legacy nymlite-desktop.exe entry to NymLite.exe",
+                );
+            }
+            Ok(autostart::LaunchEntryUpgrade::Unchanged(matched)) => {
                 LAUNCH_ON_STARTUP.store(matched.is_enabled(), Ordering::SeqCst);
                 logger::info(&format!("launch with Windows: {}", matched.label()));
             }
             Err(err) => {
-                LAUNCH_ON_STARTUP.store(false, Ordering::SeqCst);
-                logger::warn(&format!("could not read launch-with-windows value: {err}"));
+                logger::warn(&format!(
+                    "could not upgrade legacy launch-with-windows value: {err}"
+                ));
+                match autostart::is_launch_enabled() {
+                    Ok(matched) => {
+                        LAUNCH_ON_STARTUP.store(matched.is_enabled(), Ordering::SeqCst);
+                        logger::info(&format!("launch with Windows: {}", matched.label()));
+                    }
+                    Err(read_err) => {
+                        LAUNCH_ON_STARTUP.store(false, Ordering::SeqCst);
+                        logger::warn(&format!(
+                            "could not read launch-with-windows value: {read_err}"
+                        ));
+                    }
+                }
             }
         }
 
@@ -368,20 +432,41 @@ impl ShellState {
 
     /// Re-applies the persisted physical client geometry on the frame after
     /// the initial move if Windows/winit rescaled it on `WM_DPICHANGED`.
-    /// Runs once per restore and then stays idle.
+    /// Maximized restores are skipped. Runs once per restore and then stays
+    /// idle.
     fn settle_restore_rescale(&mut self) {
+        self.settle_restore_rescale_with(
+            native::window_dpi,
+            native::is_maximized,
+            native::client_size,
+            |hwnd, geometry| {
+                native::apply_window_geometry(hwnd, geometry);
+            },
+        );
+    }
+
+    fn settle_restore_rescale_with(
+        &mut self,
+        window_dpi: impl Fn(isize) -> u32,
+        is_maximized: impl Fn(isize) -> bool,
+        client_size: impl Fn(isize) -> Option<(i32, i32)>,
+        mut apply: impl FnMut(isize, WindowState),
+    ) {
         let Some(pending) = self.restore_rescale.take() else {
             return;
         };
         let Some(hwnd) = self.main_hwnd else {
             return;
         };
-        let current_dpi = native::window_dpi(hwnd);
-        let intended =
-            rescale_window_state_for_dpi(pending.geometry, pending.applied_dpi, current_dpi);
-        let size_matches = native::client_size(hwnd) == Some((intended.width, intended.height));
-        if current_dpi != pending.applied_dpi || !size_matches {
-            native::apply_window_geometry(hwnd, intended);
+        let current_dpi = window_dpi(hwnd);
+        if should_reapply_restored_geometry(
+            pending.geometry,
+            pending.applied_dpi,
+            current_dpi,
+            is_maximized(hwnd),
+            client_size(hwnd),
+        ) {
+            apply(hwnd, pending.geometry);
             logger::info("re-applied restored window geometry after DPI transition");
         }
     }
@@ -435,6 +520,7 @@ impl ShellState {
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
+        self.first_paint.cancel_pending_show();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         logger::info("main window hidden to tray");
     }
@@ -535,6 +621,13 @@ impl ShellState {
                 false
             }
             QuitDecision::Finish => {
+                let busy = app.busy_connect;
+                if forced_finish_disconnect_once(&mut self.quit_disconnect_sent, busy, || {
+                    logger::info("quit forced while busy; sending best-effort Disconnect");
+                    app.disconnect_for_quit();
+                }) {
+                    logger::info("quit finished without waiting for best-effort Disconnect");
+                }
                 self.finish_quit(ctx, "quit complete");
                 true
             }
@@ -956,7 +1049,7 @@ pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::DaemonInfo;
+    use crate::bridge::{Command, DaemonInfo};
     use crate::shell::window_state::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MonitorArea};
 
     #[test]
@@ -1265,6 +1358,184 @@ mod tests {
             quit_decision(Some(&disconnected), false, false, true, false),
             QuitDecision::Finish
         );
+    }
+
+    #[test]
+    fn maximized_restore_skips_size_settle_and_pending_is_one_shot() {
+        let normal = WindowState {
+            x: 100,
+            y: 80,
+            width: 1120,
+            height: 740,
+            maximized: false,
+        };
+        let maximized = WindowState {
+            maximized: true,
+            ..normal
+        };
+
+        // Maximized restore: never re-apply based on saved normal size or a
+        // DPI difference, whether the saved flag or live IsZoomed says so.
+        assert!(!should_reapply_restored_geometry(
+            maximized,
+            96,
+            144,
+            false,
+            Some((1920, 1040))
+        ));
+        assert!(!should_reapply_restored_geometry(
+            normal,
+            96,
+            144,
+            true,
+            Some((1920, 1040))
+        ));
+        // Normal restore: no work when DPI and physical client size match.
+        assert!(!should_reapply_restored_geometry(
+            normal,
+            96,
+            96,
+            false,
+            Some((1120, 740))
+        ));
+        // DPI-only correction or a genuine size mismatch still re-applies.
+        assert!(should_reapply_restored_geometry(
+            normal,
+            96,
+            144,
+            false,
+            Some((1120, 740))
+        ));
+        assert!(should_reapply_restored_geometry(
+            normal,
+            96,
+            96,
+            false,
+            Some((1680, 1110))
+        ));
+        assert!(should_reapply_restored_geometry(
+            normal, 96, 96, false, None
+        ));
+
+        // Through the settle path: a maximized pending restore does not call
+        // apply and is cleared after the first settle frame.
+        let mut state = ShellState::new(PersistedState::default());
+        state.main_hwnd = Some(42);
+        state.restore_rescale = Some(PendingRestoreRescale {
+            geometry: maximized,
+            applied_dpi: 96,
+        });
+        let mut applies = 0;
+        state.settle_restore_rescale_with(
+            |_| 144,
+            |_| false,
+            |_| Some((1920, 1040)),
+            |_, _| applies += 1,
+        );
+        assert_eq!(applies, 0);
+        assert!(state.restore_rescale.is_none());
+        state.settle_restore_rescale_with(
+            |_| 144,
+            |_| false,
+            |_| Some((1920, 1040)),
+            |_, _| applies += 1,
+        );
+        assert_eq!(applies, 0);
+
+        // Normal restore with a changed DPI applies exactly once across
+        // repeated settle calls (one-shot pending state).
+        state.restore_rescale = Some(PendingRestoreRescale {
+            geometry: normal,
+            applied_dpi: 96,
+        });
+        state.settle_restore_rescale_with(
+            |_| 144,
+            |_| false,
+            |_| Some((1120, 740)),
+            |_, geometry| {
+                assert_eq!(geometry, normal);
+                applies += 1;
+            },
+        );
+        assert_eq!(applies, 1);
+        assert!(state.restore_rescale.is_none());
+        state.settle_restore_rescale_with(
+            |_| 144,
+            |_| false,
+            |_| Some((1120, 740)),
+            |_, _| applies += 1,
+        );
+        assert_eq!(applies, 1);
+    }
+
+    #[test]
+    fn forced_finish_from_wedged_busy_connect_sends_disconnect_once() {
+        let (mut app, mut commands, _events) =
+            crate::app::tests::test_app(nym_vpn_lib_types::VpnServiceConfig::default());
+        app.busy_connect = true;
+        let mut disconnect_sent = false;
+        let mut sends = 0;
+
+        // Before the busy deadline the handshake waits; after it, Finish.
+        assert_eq!(
+            quit_decision(None, true, true, disconnect_sent, false),
+            QuitDecision::Wait
+        );
+        assert_eq!(
+            quit_decision(None, true, true, disconnect_sent, true),
+            QuitDecision::Finish
+        );
+
+        // Finish sends one best-effort Disconnect even while busy_connect is
+        // still set; the command is queued fire-and-forget.
+        let busy = app.busy_connect;
+        assert!(forced_finish_disconnect_once(
+            &mut disconnect_sent,
+            busy,
+            || {
+                app.disconnect_for_quit();
+                sends += 1;
+            }
+        ));
+        assert_eq!(sends, 1);
+        assert!(disconnect_sent);
+        let outgoing = commands.try_recv().expect("best-effort Disconnect queued");
+        assert!(matches!(outgoing.command, Command::Disconnect));
+        assert!(
+            app.busy_connect,
+            "fire-and-forget keeps busy state untouched"
+        );
+        assert!(commands.try_recv().is_err());
+
+        // A repeated Finish/poll cannot send a second Disconnect.
+        assert!(!forced_finish_disconnect_once(
+            &mut disconnect_sent,
+            busy,
+            || {
+                app.disconnect_for_quit();
+                sends += 1;
+            }
+        ));
+        assert_eq!(sends, 1);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn hide_before_first_paint_cancels_pending_show() {
+        let mut gate = FirstPaintGate::default();
+        assert_eq!(gate.request_native_show(false), None);
+        gate.cancel_pending_show();
+        assert_eq!(gate.mark_frame(1), None);
+        assert_eq!(gate.mark_frame(2), None);
+        // Requests after first paint still run immediately.
+        assert_eq!(gate.request_native_show(true), Some(true));
+
+        // The hide_window path cancels a pending native show before paint.
+        let mut state = ShellState::new(PersistedState::default());
+        assert_eq!(state.first_paint.request_native_show(false), None);
+        let ctx = egui::Context::default();
+        state.hide_window(&ctx);
+        assert_eq!(state.first_paint.mark_frame(1), None);
     }
 
     #[test]
