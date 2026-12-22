@@ -1,8 +1,8 @@
 //! Text input / search field ported from `.input` and `.search`.
 
 use eframe::egui::{
-    Align, CornerRadius, Frame, Layout, Margin, Pos2, Response, Sense, Stroke, StrokeKind,
-    TextEdit, Ui, UiBuilder, vec2,
+    Align, CornerRadius, Frame, Layout, Margin, Pos2, Response, RichText, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, UiBuilder, vec2,
 };
 
 use crate::icons::{Icon, paint_icon};
@@ -91,6 +91,34 @@ pub fn text_area(ui: &mut Ui, value: &mut String, hint: &str, width: f32, height
         )
     });
     response
+}
+
+/// `textarea.input` with the legacy monospace styling (onboarding recovery
+/// phrase). The caller owns the buffer and its zeroization.
+pub fn mono_text_area(
+    ui: &mut Ui,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    height: f32,
+) -> Response {
+    let (_frame_response, edit_response) = input_frame(ui, width, height, 12, |ui| {
+        ui.add(
+            TextEdit::multiline(value)
+                .frame(false)
+                .hint_text(
+                    RichText::new(hint)
+                        .monospace()
+                        .size(13.0)
+                        .color(theme::TEXT_DIM),
+                )
+                .desired_width((width - 24.0).max(20.0))
+                .desired_rows(5)
+                .font(theme::mono(13.0)),
+        )
+    });
+    // Return the editor response so callers can observe `.changed()`.
+    edit_response
 }
 
 /// Small helper for popovers/overlays: allocates an isolated child Ui.

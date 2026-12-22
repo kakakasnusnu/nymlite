@@ -1801,8 +1801,10 @@ dependencies = [
  "nym-vpn-proto",
  "png",
  "semver",
+ "time",
  "tokio",
  "tokio-stream",
+ "zeroize",
 ]
 
 [[package]]

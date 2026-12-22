@@ -20,6 +20,7 @@
 //! (`nym-vpn-app/src-tauri/src/main.rs`, `vpnd/client.rs`).
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,14 +29,48 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use nym_vpn_lib_types::{
-    AccountControllerState, BridgeMode, EntryPoint, ExitPoint, Gateway, GatewayType,
-    GetRecentGatewaysParams, ListGatewaysOptions, RecentGateways, TunnelEvent, TunnelState,
-    TunnelType, VpnServiceConfig, VpnServiceInfo,
+    AccountCommandError, AccountControllerState, BridgeMode, EntryPoint, ExitPoint, Gateway,
+    GatewayType, GetRecentGatewaysParams, ListGatewaysOptions, ParsedAccountLinks, RecentGateways,
+    StoreAccountRequest, TunnelEvent, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig,
+    VpnServiceInfo,
 };
 use nym_vpn_proto::rpc_client::{Error as RpcError, RpcClient};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_stream::{Stream, StreamExt};
+use zeroize::Zeroize;
+
+/// Zeroize-on-drop wrapper for the recovery phrase.
+///
+/// The phrase is only ever moved from the onboarding input buffer into this
+/// wrapper and then into `Command::AddAccount`. `Debug` is redacted so the
+/// secret cannot leak through logs or error formatting, and `Drop` calls
+/// `Zeroize::zeroize` on the backing `String`.
+pub struct SecretMnemonic(String);
+
+impl SecretMnemonic {
+    pub fn new(phrase: String) -> Self {
+        Self(phrase)
+    }
+
+    /// Moves the phrase out for the daemon RPC request. The now-empty wrapper
+    /// is still zeroized on drop.
+    pub fn into_inner(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl fmt::Debug for SecretMnemonic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretMnemonic([redacted])")
+    }
+}
+
+impl Drop for SecretMnemonic {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 /// Delay between daemon connection attempts and after an event stream ends.
 /// Matches `VPND_RETRY_INTERVAL` in the legacy backend.
@@ -130,6 +165,12 @@ pub enum Command {
     ListGateways(GatewayType),
     GetRecentGateways(TunnelType),
     RefreshAccount,
+    AddAccount(SecretMnemonic),
+    ForgetAccount,
+    GetAccountState,
+    GetAccountId,
+    GetAccountSummary,
+    GetAccountLinks,
 }
 
 impl Command {
@@ -152,6 +193,12 @@ impl Command {
             Self::ListGateways(_) => "Load gateways",
             Self::GetRecentGateways(_) => "Load recent gateways",
             Self::RefreshAccount => "Refresh account",
+            Self::AddAccount(_) => "Add account",
+            Self::ForgetAccount => "Forget device",
+            Self::GetAccountState => "Load account state",
+            Self::GetAccountId => "Load account ID",
+            Self::GetAccountSummary => "Load account summary",
+            Self::GetAccountLinks => "Load account links",
         }
     }
 }
@@ -168,6 +215,10 @@ pub enum CommandOutput {
         tunnel_type: TunnelType,
         recent: RecentGateways,
     },
+    AccountState(AccountControllerState),
+    AccountId(Option<String>),
+    AccountSummary(Option<VpnAccountSummary>),
+    AccountLinks(ParsedAccountLinks),
 }
 
 /// What the bridge thread sends to the UI thread.
@@ -468,6 +519,11 @@ trait SessionClient {
         params: GetRecentGatewaysParams,
     ) -> Result<RecentGateways, String>;
     async fn refresh_account_state(&mut self, force: bool) -> Result<(), String>;
+    async fn store_account(&mut self, request: StoreAccountRequest) -> Result<(), String>;
+    async fn forget_account(&mut self) -> Result<(), String>;
+    async fn get_account_identity(&mut self) -> Result<Option<String>, String>;
+    async fn get_account_summary(&mut self) -> Result<Option<VpnAccountSummary>, String>;
+    async fn get_account_links(&mut self, locale: String) -> Result<ParsedAccountLinks, String>;
 }
 
 type RpcEventStream = Pin<Box<dyn Stream<Item = Result<TunnelEvent, String>> + 'static>>;
@@ -605,6 +661,44 @@ impl SessionClient for RpcClient {
 
     async fn refresh_account_state(&mut self, force: bool) -> Result<(), String> {
         RpcClient::refresh_account_state(self, force)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn store_account(&mut self, request: StoreAccountRequest) -> Result<(), String> {
+        let response = RpcClient::store_account(self, request)
+            .await
+            .map_err(rpc_error)?;
+        match response.error {
+            // Never forward raw daemon error details from account commands: a
+            // recovery phrase must not be able to leak into logs or UI state.
+            Some(error) => Err(account_error_code(&error).to_owned()),
+            None => Ok(()),
+        }
+    }
+
+    async fn forget_account(&mut self) -> Result<(), String> {
+        let response = RpcClient::forget_account(self).await.map_err(rpc_error)?;
+        match response.error {
+            Some(error) => Err(account_error_code(&error).to_owned()),
+            None => Ok(()),
+        }
+    }
+
+    async fn get_account_identity(&mut self) -> Result<Option<String>, String> {
+        RpcClient::get_account_identity(self)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn get_account_summary(&mut self) -> Result<Option<VpnAccountSummary>, String> {
+        RpcClient::get_account_summary(self)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn get_account_links(&mut self, locale: String) -> Result<ParsedAccountLinks, String> {
+        RpcClient::get_account_links(self, locale)
             .await
             .map_err(rpc_error)
     }
@@ -880,6 +974,26 @@ fn rpc_error(err: RpcError) -> String {
     }
 }
 
+/// Maps daemon account-command errors to stable, non-secret codes.
+///
+/// The daemon detail strings can contain validation output; mapping to fixed
+/// codes guarantees a recovery phrase can never be echoed through logs, bridge
+/// traces, notices or UI state. The UI maps these codes to friendly text.
+pub fn account_error_code(error: &AccountCommandError) -> &'static str {
+    match error {
+        AccountCommandError::InvalidMnemonic(_) => "account-invalid-mnemonic",
+        AccountCommandError::InvalidSecret(_) => "account-invalid-secret",
+        AccountCommandError::ExistingAccount => "existing-account",
+        AccountCommandError::NoAccountStored => "no-account-stored",
+        AccountCommandError::NoDeviceStored => "no-device-stored",
+        AccountCommandError::InsufficientFunds => "insufficient-funds",
+        AccountCommandError::Offline => "offline",
+        AccountCommandError::RateLimited => "rate-limited",
+        _ => "account-error",
+    }
+}
+
+#[derive(Debug)]
 enum CommandFailure {
     Rpc(String),
     Timeout(&'static str),
@@ -1051,6 +1165,41 @@ async fn execute_command<C: SessionClient>(
         )
         .await
         .map(|()| CommandOutput::Unit),
+        Command::AddAccount(secret) => {
+            let mnemonic = secret.into_inner();
+            rpc_timeout(
+                timeout,
+                "add account",
+                client.store_account(StoreAccountRequest::Vpn { mnemonic }),
+            )
+            .await
+            .map(|()| CommandOutput::Unit)
+        }
+        Command::ForgetAccount => rpc_timeout(timeout, "forget device", client.forget_account())
+            .await
+            .map(|()| CommandOutput::Unit),
+        Command::GetAccountState => {
+            rpc_timeout(timeout, "get account state", client.get_account_state())
+                .await
+                .map(CommandOutput::AccountState)
+        }
+        Command::GetAccountId => {
+            rpc_timeout(timeout, "get account ID", client.get_account_identity())
+                .await
+                .map(CommandOutput::AccountId)
+        }
+        Command::GetAccountSummary => {
+            rpc_timeout(timeout, "get account summary", client.get_account_summary())
+                .await
+                .map(CommandOutput::AccountSummary)
+        }
+        Command::GetAccountLinks => rpc_timeout(
+            timeout,
+            "get account links",
+            client.get_account_links("en".to_owned()),
+        )
+        .await
+        .map(CommandOutput::AccountLinks),
     }
 }
 
@@ -1145,6 +1294,15 @@ mod tests {
             "Load recent gateways"
         );
         assert_eq!(Command::RefreshAccount.label(), "Refresh account");
+        assert_eq!(
+            Command::AddAccount(SecretMnemonic::new("test".to_owned())).label(),
+            "Add account"
+        );
+        assert_eq!(Command::ForgetAccount.label(), "Forget device");
+        assert_eq!(Command::GetAccountState.label(), "Load account state");
+        assert_eq!(Command::GetAccountId.label(), "Load account ID");
+        assert_eq!(Command::GetAccountSummary.label(), "Load account summary");
+        assert_eq!(Command::GetAccountLinks.label(), "Load account links");
     }
 
     #[test]
@@ -1401,6 +1559,41 @@ mod tests {
             self.record("refresh_account_state").await;
             Ok(())
         }
+
+        async fn store_account(&mut self, request: StoreAccountRequest) -> Result<(), String> {
+            // Deliberately ignore the request contents: tests only record the
+            // RPC method name, never the recovery phrase.
+            drop(request);
+            self.record("store_account").await;
+            Ok(())
+        }
+
+        async fn forget_account(&mut self) -> Result<(), String> {
+            self.record("forget_account").await;
+            Ok(())
+        }
+
+        async fn get_account_identity(&mut self) -> Result<Option<String>, String> {
+            self.record("get_account_identity").await;
+            Ok(Some("test-account-id".to_owned()))
+        }
+
+        async fn get_account_summary(&mut self) -> Result<Option<VpnAccountSummary>, String> {
+            self.record("get_account_summary").await;
+            Ok(None)
+        }
+
+        async fn get_account_links(
+            &mut self,
+            _locale: String,
+        ) -> Result<ParsedAccountLinks, String> {
+            self.record("get_account_links").await;
+            Ok(ParsedAccountLinks {
+                sign_up: "https://example.invalid/sign-up".to_owned(),
+                sign_in: "https://example.invalid/sign-in".to_owned(),
+                account: None,
+            })
+        }
     }
 
     fn test_runtime() -> tokio::runtime::Runtime {
@@ -1646,5 +1839,209 @@ mod tests {
                 "RPC timeout must tear down the session, got {events:?}"
             );
         });
+    }
+
+    #[test]
+    fn account_commands_map_to_expected_rpcs() {
+        test_runtime().block_on(async {
+            let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, calls, _, _, _) = FakeClient::new(ev_rx, false);
+            let timeout = Duration::from_millis(100);
+
+            let output = execute_command(
+                &mut fake,
+                Command::AddAccount(SecretMnemonic::new("dummy phrase".to_owned())),
+                timeout,
+            )
+            .await
+            .expect("add account");
+            assert!(matches!(output, CommandOutput::Unit));
+
+            let output = execute_command(&mut fake, Command::ForgetAccount, timeout)
+                .await
+                .expect("forget account");
+            assert!(matches!(output, CommandOutput::Unit));
+
+            let output = execute_command(&mut fake, Command::GetAccountState, timeout)
+                .await
+                .expect("account state");
+            assert!(matches!(
+                output,
+                CommandOutput::AccountState(AccountControllerState::ReadyToConnect)
+            ));
+
+            let output = execute_command(&mut fake, Command::GetAccountId, timeout)
+                .await
+                .expect("account id");
+            assert!(matches!(
+                output,
+                CommandOutput::AccountId(Some(id)) if id == "test-account-id"
+            ));
+
+            let output = execute_command(&mut fake, Command::GetAccountSummary, timeout)
+                .await
+                .expect("account summary");
+            assert!(matches!(output, CommandOutput::AccountSummary(None)));
+
+            let output = execute_command(&mut fake, Command::GetAccountLinks, timeout)
+                .await
+                .expect("account links");
+            assert!(matches!(
+                output,
+                CommandOutput::AccountLinks(ParsedAccountLinks { sign_up, sign_in, .. })
+                    if sign_up == "https://example.invalid/sign-up"
+                        && sign_in == "https://example.invalid/sign-in"
+            ));
+
+            assert_eq!(
+                &*calls.lock().unwrap(),
+                &[
+                    "store_account",
+                    "forget_account",
+                    "get_account_identity",
+                    "get_account_summary",
+                    "get_account_links",
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn settings_commands_map_to_expected_rpcs() {
+        test_runtime().block_on(async {
+            let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, calls, _, _, _) = FakeClient::new(ev_rx, false);
+            let timeout = Duration::from_millis(100);
+
+            for command in [
+                Command::SetLockdownMode(true),
+                Command::SetAutoConnect(true),
+                Command::SetAllowLan(true),
+                Command::SetDisableIpv6(true),
+                Command::SetEnableAdBlocking(true),
+                Command::SetEnableConflictDetection(true),
+                Command::SetBridgeMode(BridgeMode::Auto),
+                Command::SetExitClass(ExitClass::Datacenter),
+            ] {
+                let output = execute_command(&mut fake, command, timeout)
+                    .await
+                    .expect("settings command");
+                assert!(matches!(output, CommandOutput::Unit));
+            }
+
+            assert_eq!(
+                &*calls.lock().unwrap(),
+                &[
+                    "set_lockdown_mode",
+                    "set_auto_connect",
+                    "set_allow_lan",
+                    "set_disable_ipv6",
+                    "set_enable_ad_blocking",
+                    "set_enable_conflict_detection",
+                    "set_bridge_mode",
+                    "set_residential_exit",
+                    "set_datacenter_exit",
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn add_account_phrase_is_only_forwarded_to_store_account_rpc() {
+        test_runtime().block_on(async {
+            let (emit, ui_rx) = test_emitter();
+            let (cmd_tx, mut cmd_rx) = unbounded_channel();
+            let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (fake, calls, _, _started, _gate) = FakeClient::new(ev_rx, false);
+            let phrase = "dummy recovery phrase that must never be recorded";
+
+            let session = run_session(&emit, &mut cmd_rx, fake, Duration::from_millis(500));
+            tokio::pin!(session);
+            cmd_tx
+                .send(Outgoing {
+                    id: 1,
+                    command: Command::AddAccount(SecretMnemonic::new(phrase.to_owned())),
+                })
+                .unwrap();
+
+            let mut received = Vec::new();
+            drive_until(&mut session, || {
+                received.extend(ui_rx.try_iter());
+                received.iter().any(|event| {
+                    matches!(
+                        event,
+                        BridgeEvent::CommandResult {
+                            id: 1,
+                            result: Ok(_),
+                            ..
+                        }
+                    )
+                })
+            })
+            .await;
+
+            // Only the RPC method name is recorded in the test seam: no trace,
+            // event, label or result may contain the phrase.
+            let calls = calls.lock().unwrap().clone();
+            assert_eq!(calls, vec!["store_account".to_owned()]);
+            for call in &calls {
+                assert!(!call.contains("dummy"));
+            }
+            for event in &received {
+                let debug = format!("{event:?}");
+                assert!(
+                    !debug.contains("dummy"),
+                    "recovery phrase leaked into bridge event: {debug}"
+                );
+            }
+            assert_eq!(
+                Command::AddAccount(SecretMnemonic::new(phrase.to_owned())).label(),
+                "Add account"
+            );
+
+            drop(ev_tx);
+            drop(cmd_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut session).await;
+        });
+    }
+
+    #[test]
+    fn secret_mnemonic_and_command_debug_are_redacted() {
+        let phrase = "dummy secret words for debug redaction";
+        let secret = SecretMnemonic::new(phrase.to_owned());
+        let debug = format!("{secret:?}");
+        assert!(!debug.contains("dummy"));
+        assert!(debug.contains("redacted"));
+        let command = Command::AddAccount(secret);
+        let command_debug = format!("{command:?}");
+        assert!(!command_debug.contains("dummy"));
+        assert!(command_debug.contains("redacted"));
+    }
+
+    #[test]
+    fn account_error_codes_never_echo_daemon_details() {
+        let secret_detail = "dummy phrase alpha beta";
+        let error = AccountCommandError::InvalidMnemonic(secret_detail.to_owned());
+        let code = account_error_code(&error);
+        assert_eq!(code, "account-invalid-mnemonic");
+        assert!(!code.contains("dummy"));
+
+        let invalid_secret = AccountCommandError::InvalidSecret(secret_detail.to_owned());
+        assert_eq!(
+            account_error_code(&invalid_secret),
+            "account-invalid-secret"
+        );
+        assert_eq!(
+            account_error_code(&AccountCommandError::ExistingAccount),
+            "existing-account"
+        );
+        assert_eq!(
+            account_error_code(&AccountCommandError::Internal(secret_detail.to_owned())),
+            "account-error"
+        );
+        assert!(
+            !account_error_code(&AccountCommandError::Internal(secret_detail.to_owned()))
+                .contains("dummy")
+        );
     }
 }

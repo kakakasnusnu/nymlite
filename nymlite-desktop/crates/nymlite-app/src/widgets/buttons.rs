@@ -156,6 +156,112 @@ pub fn small_button(ui: &mut Ui, label: &str, style: ButtonStyle) -> Response {
     paint_button_at(ui, rect, label, style, 30.0, 12.5, 8, ui.is_enabled(), None)
 }
 
+/// `.btn` with an optional inline spinner and an explicit enabled state. Used
+/// by onboarding's "Adding account…" primary action.
+pub fn button_busy(
+    ui: &mut Ui,
+    label: &str,
+    style: ButtonStyle,
+    enabled: bool,
+    busy: bool,
+    time: f64,
+) -> Response {
+    let font = theme::font(13.0);
+    let text_w = text_width(ui.painter(), label, font.clone());
+    let spinner_w = if busy { 16.0 + 8.0 } else { 0.0 };
+    let width = text_w + spinner_w + 34.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let effective_enabled = enabled && !busy;
+    let sense = if effective_enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("btn-busy", rect.min.x as i32, rect.min.y as i32)),
+        sense,
+    );
+    let hovered = effective_enabled && response.hovered();
+    let (mut fill, mut stroke, mut fg) = style_colors(style, hovered);
+    let spinner_color = fg;
+    if !effective_enabled {
+        fill = disabled(fill, 0.45);
+        fg = disabled(fg, 0.45);
+        stroke.color = disabled(stroke.color, 0.45);
+    }
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    let group_w = text_w + spinner_w;
+    let start_x = rect.center().x - group_w * 0.5;
+    if busy {
+        paint_spinner(
+            painter,
+            Pos2::new(start_x + 8.0, rect.center().y),
+            16.0,
+            spinner_color,
+            time,
+        );
+    }
+    painter.text(
+        Pos2::new(start_x + spinner_w, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    if hovered {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+    .with_new_rect(rect)
+}
+
+/// `.link-btn` underlined inline text button (onboarding sign-up/sign-in).
+pub fn link_button(ui: &mut Ui, label: &str) -> Response {
+    let font = theme::font(12.5);
+    let text_w = text_width(ui.painter(), label, font.clone());
+    let (rect, response) = ui.allocate_exact_size(vec2(text_w, 18.0), Sense::click());
+    let hovered = response.hovered();
+    let color = if hovered {
+        theme::ACCENT_STRONG
+    } else {
+        theme::TEXT_2
+    };
+    let painter = ui.painter();
+    let galley_rect = painter.text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        color,
+    );
+    let underline = if hovered {
+        color
+    } else {
+        Color32::from_rgb(0x4a, 0x53, 0x5e)
+    };
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), galley_rect.bottom() + 2.0),
+            Pos2::new(rect.right(), galley_rect.bottom() + 2.0),
+        ],
+        Stroke::new(1.0_f32, underline),
+    );
+    if hovered {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// `.icon-btn` (34x34, radius 9, 16 px icon).
 pub fn icon_button(ui: &mut Ui, icon: Icon) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());

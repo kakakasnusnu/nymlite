@@ -10,17 +10,19 @@ use eframe::egui::{
     Vec2, pos2, vec2,
 };
 use nym_vpn_lib_types::{
-    AccountControllerState, ExitPoint, Gateway, GatewayType, RecentGateways, TunnelState,
-    TunnelType, VpnServiceConfig,
+    AccountControllerState, BridgeMode, ExitPoint, Gateway, GatewayType, ParsedAccountLinks,
+    RecentGateways, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig,
 };
 
 use crate::bridge::{
-    Bridge, BridgeEvent, Command, CommandOutput, DaemonState, ExitClass, RequestId,
+    Bridge, BridgeEvent, Command, CommandOutput, DaemonState, ExitClass, RequestId, SecretMnemonic,
 };
 use crate::flags::FlagAtlas;
 use crate::icons::Icon;
 use crate::map::{self, MapFit, MapView, World, map_height, view_for_bbox};
 use crate::nodes::{self, Hop, VpnMode};
+use crate::screens::onboarding::OnboardingState;
+use crate::screens::settings::SettingsUiState;
 use crate::status::{self, StatusInfo, Tone};
 use crate::theme;
 use crate::widgets::badges::{self, DotTone};
@@ -101,6 +103,35 @@ struct PendingMode {
     previous_two_hop: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingField {
+    AllowLan,
+    DisableIpv6,
+    EnableAdBlocking,
+    EnableConflictDetection,
+    BridgeMode,
+    LockdownMode,
+    AutoConnect,
+    ExitClass,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SettingValue {
+    Bool(bool),
+    BridgeMode(BridgeMode),
+    ExitClass {
+        pref: ExitClass,
+        residential: bool,
+        datacenter: bool,
+    },
+}
+
+/// One in-flight settings RPC with the value to restore if it fails.
+struct PendingSetting {
+    field: SettingField,
+    previous: SettingValue,
+}
+
 const REFRESH_WATCHDOG: Duration = Duration::from_secs(30);
 
 /// In-flight top-bar Refresh: restores class flags, then selects a country
@@ -173,6 +204,23 @@ pub struct NymLiteApp {
     pending_gateways: HashMap<RequestId, GatewayType>,
     pub recent: Option<(TunnelType, RecentGateways)>,
     pending_recent: Option<(RequestId, TunnelType)>,
+
+    // Settings and account (Phase 4)
+    pub account_id: Option<String>,
+    pub account_summary: Option<VpnAccountSummary>,
+    pub account_links: Option<ParsedAccountLinks>,
+    pub account_refreshing: bool,
+    pending_account_refresh: Option<RequestId>,
+    pending_account_state: Option<RequestId>,
+    pending_account_id: Option<RequestId>,
+    pending_account_summary: Option<RequestId>,
+    pending_account_links: Option<RequestId>,
+    account_details_requested: bool,
+    pub forget_busy: bool,
+    pending_forget: Option<RequestId>,
+    pending_settings: HashMap<RequestId, PendingSetting>,
+    pub settings_ui: SettingsUiState,
+    pub onboarding: OnboardingState,
 
     // Toasts
     pub notice: Option<Notice>,
@@ -283,6 +331,21 @@ impl NymLiteApp {
             pending_gateways: HashMap::new(),
             recent: None,
             pending_recent: None,
+            account_id: None,
+            account_summary: None,
+            account_links: None,
+            account_refreshing: false,
+            pending_account_refresh: None,
+            pending_account_state: None,
+            pending_account_id: None,
+            pending_account_summary: None,
+            pending_account_links: None,
+            account_details_requested: false,
+            forget_busy: false,
+            pending_forget: None,
+            pending_settings: HashMap::new(),
+            settings_ui: SettingsUiState::default(),
+            onboarding: OnboardingState::default(),
             notice: None,
         }
     }
@@ -387,6 +450,15 @@ impl NymLiteApp {
                     if self.trace {
                         println!("[ui] account state: {state:?}");
                     }
+                    let changed = self.account.as_ref() != Some(&state);
+                    if changed {
+                        if matches!(state, AccountControllerState::LoggedOut) {
+                            self.account_id = None;
+                            self.account_summary = None;
+                            self.onboarding.error = None;
+                        }
+                        self.account_details_requested = false;
+                    }
                     self.account = Some(state);
                 }
                 BridgeEvent::CommandResult {
@@ -430,6 +502,21 @@ impl NymLiteApp {
         self.pending_gateways.clear();
         self.gateways_loading.clear();
         self.pending_recent = None;
+        self.pending_settings.clear();
+        self.pending_account_refresh = None;
+        self.pending_account_state = None;
+        self.pending_account_id = None;
+        self.pending_account_summary = None;
+        self.pending_account_links = None;
+        self.account_refreshing = false;
+        self.forget_busy = false;
+        self.pending_forget = None;
+        self.account_details_requested = false;
+        self.onboarding.busy = false;
+        self.onboarding.pending = None;
+        if self.account_links.is_none() {
+            self.onboarding.links_requested = false;
+        }
     }
 
     fn cancel_refresh_state(&mut self) {
@@ -583,6 +670,14 @@ impl NymLiteApp {
             }
             return;
         }
+        if let Some(pending) = self.pending_settings.remove(&id) {
+            if let Err(err) = result {
+                self.rollback_setting(pending.field, pending.previous);
+                let text = friendly_error(command, &err);
+                self.push_notice(NoticeKind::Danger, text);
+            }
+            return;
+        }
         if let Some(pending) = self.pending_refresh.as_mut() {
             let is_class = pending.class_id == id;
             let is_exit = pending.exit_id == id;
@@ -684,6 +779,78 @@ impl NymLiteApp {
             }
             return;
         }
+        if self.pending_account_refresh == Some(id) {
+            self.pending_account_refresh = None;
+            self.account_refreshing = false;
+            match result {
+                Ok(_) => self.request_account_details(),
+                Err(err) => {
+                    let text = friendly_error(command, &err);
+                    self.push_notice(NoticeKind::Danger, text);
+                }
+            }
+            return;
+        }
+        if self.pending_account_state == Some(id) {
+            self.pending_account_state = None;
+            if let Ok(CommandOutput::AccountState(state)) = result {
+                if matches!(state, AccountControllerState::LoggedOut) {
+                    self.account_id = None;
+                    self.account_summary = None;
+                }
+                self.account = Some(state);
+            }
+            return;
+        }
+        if self.pending_account_id == Some(id) {
+            self.pending_account_id = None;
+            if let Ok(CommandOutput::AccountId(id)) = result {
+                self.account_id = id;
+            }
+            return;
+        }
+        if self.pending_account_summary == Some(id) {
+            self.pending_account_summary = None;
+            if let Ok(CommandOutput::AccountSummary(summary)) = result {
+                self.account_summary = summary;
+            }
+            return;
+        }
+        if self.pending_account_links == Some(id) {
+            self.pending_account_links = None;
+            if let Ok(CommandOutput::AccountLinks(links)) = result {
+                self.account_links = Some(links);
+            }
+            return;
+        }
+        if self.pending_forget == Some(id) {
+            self.pending_forget = None;
+            self.forget_busy = false;
+            match result {
+                Ok(_) => {
+                    self.account = Some(AccountControllerState::LoggedOut);
+                    self.account_id = None;
+                    self.account_summary = None;
+                    self.account_details_requested = false;
+                }
+                Err(err) => {
+                    let text = friendly_error(command, &err);
+                    self.push_notice(NoticeKind::Danger, text);
+                }
+            }
+            return;
+        }
+        if self.onboarding.pending == Some(id) {
+            self.onboarding.pending = None;
+            self.onboarding.busy = false;
+            match result {
+                Ok(_) => self.request_account_details(),
+                Err(err) => {
+                    self.onboarding.error = Some(friendly_account_error(&err));
+                }
+            }
+            return;
+        }
         if let Err(err) = result {
             if matches!(command, "Load gateways" | "Load recent gateways") {
                 return;
@@ -782,6 +949,355 @@ impl NymLiteApp {
             None => {
                 let text = friendly_error("Change mode", "Bridge unavailable");
                 self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
+        }
+    }
+
+    // ── settings actions (Phase 4) ──────────────────────────────────────────
+
+    fn apply_bool_setting(&mut self, field: SettingField, desired: bool) {
+        let (current, command, label) = {
+            let Some(config) = self.config.as_ref() else {
+                return;
+            };
+            match field {
+                SettingField::AllowLan => (
+                    config.allow_lan,
+                    Command::SetAllowLan(desired),
+                    "Set LAN access",
+                ),
+                SettingField::DisableIpv6 => (
+                    config.disable_ipv6,
+                    Command::SetDisableIpv6(desired),
+                    "Set IPv6",
+                ),
+                SettingField::EnableAdBlocking => (
+                    config.enable_ad_blocking,
+                    Command::SetEnableAdBlocking(desired),
+                    "Set ad blocking",
+                ),
+                SettingField::EnableConflictDetection => (
+                    config.enable_conflict_detection,
+                    Command::SetEnableConflictDetection(desired),
+                    "Set conflict detection",
+                ),
+                SettingField::LockdownMode => (
+                    config.lockdown_mode,
+                    Command::SetLockdownMode(desired),
+                    "Set lockdown",
+                ),
+                SettingField::AutoConnect => (
+                    config.auto_connect,
+                    Command::SetAutoConnect(desired),
+                    "Set auto-connect",
+                ),
+                _ => return,
+            }
+        };
+        if current == desired {
+            return;
+        }
+        let id = self.bridge.as_ref().and_then(|bridge| bridge.send(command));
+        match id {
+            Some(id) => {
+                if let Some(config) = self.config.as_mut() {
+                    match field {
+                        SettingField::AllowLan => config.allow_lan = desired,
+                        SettingField::DisableIpv6 => config.disable_ipv6 = desired,
+                        SettingField::EnableAdBlocking => config.enable_ad_blocking = desired,
+                        SettingField::EnableConflictDetection => {
+                            config.enable_conflict_detection = desired
+                        }
+                        SettingField::LockdownMode => config.lockdown_mode = desired,
+                        SettingField::AutoConnect => config.auto_connect = desired,
+                        _ => {}
+                    }
+                }
+                self.pending_settings.insert(
+                    id,
+                    PendingSetting {
+                        field,
+                        previous: SettingValue::Bool(current),
+                    },
+                );
+            }
+            None => {
+                let text = friendly_error(label, "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
+        }
+    }
+
+    pub fn set_allow_lan(&mut self, enabled: bool) {
+        self.apply_bool_setting(SettingField::AllowLan, enabled);
+    }
+
+    /// The daemon stores `disable_ipv6`; the UI exposes the inverted
+    /// "Enable IPv6" toggle like legacy `Settings.tsx`.
+    pub fn set_disable_ipv6(&mut self, disabled: bool) {
+        self.apply_bool_setting(SettingField::DisableIpv6, disabled);
+    }
+
+    pub fn set_ad_blocking(&mut self, enabled: bool) {
+        self.apply_bool_setting(SettingField::EnableAdBlocking, enabled);
+    }
+
+    pub fn set_conflict_detection(&mut self, enabled: bool) {
+        self.apply_bool_setting(SettingField::EnableConflictDetection, enabled);
+    }
+
+    pub fn set_lockdown_mode(&mut self, enabled: bool) {
+        self.apply_bool_setting(SettingField::LockdownMode, enabled);
+    }
+
+    pub fn set_auto_connect(&mut self, enabled: bool) {
+        self.apply_bool_setting(SettingField::AutoConnect, enabled);
+    }
+
+    pub fn set_bridge_mode(&mut self, mode: BridgeMode) {
+        let Some(previous) = self.config.as_ref().map(|config| config.bridge_mode) else {
+            return;
+        };
+        if previous == mode {
+            return;
+        }
+        let label = "Set bridge mode";
+        let command = Command::SetBridgeMode(mode);
+        match self.bridge.as_ref().and_then(|bridge| bridge.send(command)) {
+            Some(id) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.bridge_mode = mode;
+                }
+                self.pending_settings.insert(
+                    id,
+                    PendingSetting {
+                        field: SettingField::BridgeMode,
+                        previous: SettingValue::BridgeMode(previous),
+                    },
+                );
+            }
+            None => {
+                let text = friendly_error(label, "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
+        }
+    }
+
+    /// Legacy `selectExitClass`: the preference is always remembered locally;
+    /// when the exit is automatic/country/region the daemon class flags are
+    /// updated too, while a pinned/random exit only changes the browse pref.
+    pub fn select_exit_class(&mut self, pref: ExitClass) {
+        let previous_pref = self.exit_class_pref;
+        self.exit_class_pref = pref;
+        let Some((uses_filter, previous_residential, previous_datacenter)) =
+            self.config.as_ref().map(|config| {
+                (
+                    nodes::exit_uses_class_filter(&config.exit_point),
+                    config.residential_exit,
+                    config.datacenter_exit,
+                )
+            })
+        else {
+            return;
+        };
+        if !uses_filter {
+            return;
+        }
+        let command = Command::SetExitClass(pref);
+        match self.bridge.as_ref().and_then(|bridge| bridge.send(command)) {
+            Some(id) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.residential_exit = pref == ExitClass::Residential;
+                    config.datacenter_exit = pref == ExitClass::Datacenter;
+                }
+                self.pending_settings.insert(
+                    id,
+                    PendingSetting {
+                        field: SettingField::ExitClass,
+                        previous: SettingValue::ExitClass {
+                            pref: previous_pref,
+                            residential: previous_residential,
+                            datacenter: previous_datacenter,
+                        },
+                    },
+                );
+            }
+            None => {
+                self.exit_class_pref = previous_pref;
+                let text = friendly_error("Set exit class", "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
+        }
+    }
+
+    fn rollback_setting(&mut self, field: SettingField, previous: SettingValue) {
+        match (field, previous) {
+            (
+                SettingField::ExitClass,
+                SettingValue::ExitClass {
+                    pref,
+                    residential,
+                    datacenter,
+                },
+            ) => {
+                self.exit_class_pref = pref;
+                if let Some(config) = self.config.as_mut() {
+                    config.residential_exit = residential;
+                    config.datacenter_exit = datacenter;
+                }
+            }
+            (SettingField::AllowLan, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.allow_lan = value;
+                }
+            }
+            (SettingField::DisableIpv6, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.disable_ipv6 = value;
+                }
+            }
+            (SettingField::EnableAdBlocking, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.enable_ad_blocking = value;
+                }
+            }
+            (SettingField::EnableConflictDetection, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.enable_conflict_detection = value;
+                }
+            }
+            (SettingField::LockdownMode, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.lockdown_mode = value;
+                }
+            }
+            (SettingField::AutoConnect, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.auto_connect = value;
+                }
+            }
+            (SettingField::BridgeMode, SettingValue::BridgeMode(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.bridge_mode = value;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ── account actions (Phase 4) ───────────────────────────────────────────
+
+    fn request_account_details(&mut self) {
+        self.account_details_requested = true;
+        if self.pending_account_state.is_none() {
+            self.pending_account_state = self
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.send(Command::GetAccountState));
+        }
+        if self.pending_account_id.is_none() {
+            self.pending_account_id = self
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.send(Command::GetAccountId));
+        }
+        if self.pending_account_summary.is_none() {
+            self.pending_account_summary = self
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.send(Command::GetAccountSummary));
+        }
+    }
+
+    pub fn ensure_account_details(&mut self) {
+        if self.account_details_requested {
+            return;
+        }
+        self.request_account_details();
+    }
+
+    pub fn ensure_account_links(&mut self) {
+        if self.account_links.is_some() || self.onboarding.links_requested {
+            return;
+        }
+        if let Some(id) = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::GetAccountLinks))
+        {
+            self.onboarding.links_requested = true;
+            self.pending_account_links = Some(id);
+        }
+    }
+
+    pub fn refresh_account(&mut self) {
+        if self.account_refreshing {
+            return;
+        }
+        let id = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::RefreshAccount));
+        match id {
+            Some(id) => {
+                self.account_refreshing = true;
+                self.pending_account_refresh = Some(id);
+            }
+            None => {
+                let text = friendly_error("Refresh account", "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
+        }
+    }
+
+    pub fn forget_account(&mut self) {
+        if self.forget_busy {
+            return;
+        }
+        self.settings_ui.confirm_forget = false;
+        let id = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::ForgetAccount));
+        match id {
+            Some(id) => {
+                self.forget_busy = true;
+                self.pending_forget = Some(id);
+            }
+            None => {
+                let text = friendly_error("Forget device", "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
+        }
+    }
+
+    /// Sends the recovery phrase to the daemon only. The editor buffer is
+    /// emptied and zeroized before the command is queued, and the phrase is
+    /// moved into a zeroize-on-drop `SecretMnemonic` that is never retained in
+    /// app state, logged or persisted.
+    pub fn submit_onboarding(&mut self) {
+        if self.onboarding.busy {
+            return;
+        }
+        let Some(phrase) = self.onboarding.input.take_words() else {
+            self.onboarding.error = Some("Enter your 24-word recovery phrase.".to_owned());
+            return;
+        };
+        self.onboarding.error = None;
+        let command = Command::AddAccount(SecretMnemonic::new(phrase));
+        match self.bridge.as_ref().and_then(|bridge| bridge.send(command)) {
+            Some(id) => {
+                self.onboarding.busy = true;
+                self.onboarding.pending = Some(id);
+            }
+            None => {
+                self.onboarding.error = Some("The VPN service is not reachable.".to_owned());
                 self.mark_bridge_down("The VPN service bridge is not running.");
             }
         }
@@ -1472,6 +1988,29 @@ fn random_fraction() -> f32 {
     (nanos % 1_000_000) as f32 / 1_000_000.0
 }
 
+/// Friendly text for stable account-command error codes from the bridge.
+/// Never echoes raw daemon details, so a recovery phrase cannot leak here.
+fn friendly_account_error(code: &str) -> String {
+    let lower = code.to_ascii_lowercase();
+    if code == "offline" || lower.contains("service offline") || lower.contains("not reachable") {
+        return "The VPN service is not reachable.".to_owned();
+    }
+    if lower.contains("timed out") {
+        return "The VPN service did not respond. Try again.".to_owned();
+    }
+    match code {
+        "account-invalid-mnemonic" | "account-invalid-secret" => {
+            "That recovery phrase is not valid. Check the words and try again.".to_owned()
+        }
+        "existing-account" => "An account is already stored on this device.".to_owned(),
+        "no-account-stored" => "No account is stored on this device yet.".to_owned(),
+        "no-device-stored" => "No device is registered for this account yet.".to_owned(),
+        "insufficient-funds" => "The account balance is insufficient.".to_owned(),
+        "rate-limited" => "Too many requests. Try again in a moment.".to_owned(),
+        _ => "Something went wrong.".to_owned(),
+    }
+}
+
 fn friendly_error(command: &str, err: &str) -> String {
     let trimmed = err.trim();
     if trimmed.is_empty() {
@@ -1561,6 +2100,7 @@ impl eframe::App for NymLiteApp {
         } else if self.status.pulse
             || self.busy_connect
             || (self.refresh_busy && self.refresh_watchdog.is_some())
+            || self.onboarding.busy
         {
             // Pulsing status states and in-flight button spinners repaint
             // ~20 fps; settled states don't. The Connect timer schedules its
@@ -1793,6 +2333,21 @@ mod tests {
             pending_gateways: HashMap::new(),
             recent: None,
             pending_recent: None,
+            account_id: None,
+            account_summary: None,
+            account_links: None,
+            account_refreshing: false,
+            pending_account_refresh: None,
+            pending_account_state: None,
+            pending_account_id: None,
+            pending_account_summary: None,
+            pending_account_links: None,
+            account_details_requested: false,
+            forget_busy: false,
+            pending_forget: None,
+            pending_settings: HashMap::new(),
+            settings_ui: SettingsUiState::default(),
+            onboarding: OnboardingState::default(),
             notice: None,
         };
         (app, commands, events)
@@ -1948,5 +2503,172 @@ mod tests {
         app.handle_command_result(request.id, "Change mode", Err("late failure".to_owned()));
         assert!(!app.config.as_ref().unwrap().enable_two_hop);
         assert!(app.pending_mode.is_none());
+    }
+
+    #[test]
+    fn lockdown_and_auto_connect_toggles_drive_daemon_with_rollback() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        assert!(!app.config.as_ref().unwrap().lockdown_mode);
+        assert!(!app.config.as_ref().unwrap().auto_connect);
+
+        app.set_lockdown_mode(true);
+        let lockdown = commands.try_recv().expect("SetLockdownMode queued");
+        assert!(matches!(lockdown.command, Command::SetLockdownMode(true)));
+        assert!(app.config.as_ref().unwrap().lockdown_mode);
+
+        app.set_auto_connect(true);
+        let auto = commands.try_recv().expect("SetAutoConnect queued");
+        assert!(matches!(auto.command, Command::SetAutoConnect(true)));
+        assert!(app.config.as_ref().unwrap().auto_connect);
+
+        // Failed RPCs roll the optimistic values back and surface a notice.
+        app.handle_command_result(lockdown.id, "Set lockdown", Err("boom".to_owned()));
+        assert!(!app.config.as_ref().unwrap().lockdown_mode);
+        assert!(app.notice.is_some());
+        app.handle_command_result(auto.id, "Set auto-connect", Err("boom".to_owned()));
+        assert!(!app.config.as_ref().unwrap().auto_connect);
+
+        // Successful RPCs keep the new values.
+        app.set_lockdown_mode(true);
+        let lockdown = commands.try_recv().expect("SetLockdownMode queued");
+        app.handle_command_result(lockdown.id, "Set lockdown", Ok(CommandOutput::Unit));
+        assert!(app.config.as_ref().unwrap().lockdown_mode);
+        app.set_auto_connect(true);
+        let auto = commands.try_recv().expect("SetAutoConnect queued");
+        app.handle_command_result(auto.id, "Set auto-connect", Ok(CommandOutput::Unit));
+        assert!(app.config.as_ref().unwrap().auto_connect);
+    }
+
+    #[test]
+    fn ipv6_toggle_inverts_daemon_disable_flag() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.set_disable_ipv6(true);
+        let request = commands.try_recv().expect("SetDisableIpv6 queued");
+        assert!(matches!(request.command, Command::SetDisableIpv6(true)));
+        assert!(app.config.as_ref().unwrap().disable_ipv6);
+        app.handle_command_result(request.id, "Set IPv6", Ok(CommandOutput::Unit));
+        assert!(app.config.as_ref().unwrap().disable_ipv6);
+    }
+
+    #[test]
+    fn connection_settings_drive_expected_commands_and_rollback() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+
+        app.set_allow_lan(true);
+        let allow = commands.try_recv().expect("SetAllowLan queued");
+        assert!(matches!(allow.command, Command::SetAllowLan(true)));
+        app.set_ad_blocking(true);
+        let ad_block = commands.try_recv().expect("SetEnableAdBlocking queued");
+        assert!(matches!(
+            ad_block.command,
+            Command::SetEnableAdBlocking(true)
+        ));
+        app.set_conflict_detection(false);
+        let conflict = commands
+            .try_recv()
+            .expect("SetEnableConflictDetection queued");
+        assert!(matches!(
+            conflict.command,
+            Command::SetEnableConflictDetection(false)
+        ));
+        app.set_bridge_mode(BridgeMode::Auto);
+        let bridge = commands.try_recv().expect("SetBridgeMode queued");
+        assert!(matches!(
+            bridge.command,
+            Command::SetBridgeMode(BridgeMode::Auto)
+        ));
+        app.select_exit_class(ExitClass::Residential);
+        let exit_class = commands.try_recv().expect("SetExitClass queued");
+        assert!(matches!(
+            exit_class.command,
+            Command::SetExitClass(ExitClass::Residential)
+        ));
+
+        // Optimistic updates.
+        let config = app.config.as_ref().unwrap();
+        assert!(config.allow_lan);
+        assert!(config.enable_ad_blocking);
+        assert!(!config.enable_conflict_detection);
+        assert!(config.bridge_mode == BridgeMode::Auto);
+        assert!(config.residential_exit);
+        assert!(!config.datacenter_exit);
+        assert_eq!(app.exit_class_pref, ExitClass::Residential);
+
+        // Failed RPCs restore the previous values.
+        app.handle_command_result(allow.id, "Set LAN access", Err("boom".to_owned()));
+        app.handle_command_result(ad_block.id, "Set ad blocking", Err("boom".to_owned()));
+        app.handle_command_result(
+            conflict.id,
+            "Set conflict detection",
+            Err("boom".to_owned()),
+        );
+        app.handle_command_result(bridge.id, "Set bridge mode", Err("boom".to_owned()));
+        app.handle_command_result(exit_class.id, "Set exit class", Err("boom".to_owned()));
+        let config = app.config.as_ref().unwrap();
+        assert!(!config.allow_lan);
+        assert!(!config.enable_ad_blocking);
+        assert!(config.enable_conflict_detection);
+        assert!(config.bridge_mode == BridgeMode::Off);
+        assert!(!config.residential_exit);
+        assert_eq!(app.exit_class_pref, ExitClass::Any);
+    }
+
+    #[test]
+    fn friendly_account_error_never_echoes_raw_details() {
+        assert_eq!(
+            friendly_account_error("account-invalid-mnemonic"),
+            "That recovery phrase is not valid. Check the words and try again."
+        );
+        assert_eq!(
+            friendly_account_error("offline"),
+            "The VPN service is not reachable."
+        );
+        assert_eq!(
+            friendly_account_error("Service offline"),
+            "The VPN service is not reachable."
+        );
+        assert_eq!(
+            friendly_account_error("add account timed out"),
+            "The VPN service did not respond. Try again."
+        );
+        let raw = "Invalid mnemonic: dummy phrase alpha beta";
+        let mapped = friendly_account_error(raw);
+        assert_eq!(mapped, "Something went wrong.");
+        assert!(!mapped.contains("dummy"));
+    }
+
+    #[test]
+    fn onboarding_submit_queues_phrase_and_clears_ui_buffer() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.account = Some(AccountControllerState::LoggedOut);
+        app.onboarding
+            .input
+            .as_mut_string()
+            .push_str("  dummy  recovery\tphrase ");
+        app.submit_onboarding();
+
+        let request = commands.try_recv().expect("AddAccount queued");
+        assert_eq!(request.command.label(), "Add account");
+        assert!(matches!(&request.command, Command::AddAccount(_)));
+        assert!(app.onboarding.busy);
+        assert!(app.onboarding.pending == Some(request.id));
+        assert!(
+            app.onboarding.input.as_mut_string().is_empty(),
+            "recovery phrase must be cleared from the editor after queueing"
+        );
+
+        // Invalid mnemonic errors are mapped to friendly text and never echo
+        // the phrase or raw daemon detail.
+        app.handle_command_result(
+            request.id,
+            "Add account",
+            Err("account-invalid-mnemonic".to_owned()),
+        );
+        assert!(!app.onboarding.busy);
+        assert_eq!(
+            app.onboarding.error.as_deref(),
+            Some("That recovery phrase is not valid. Check the words and try again.")
+        );
+        assert!(!app.onboarding.error.as_deref().unwrap().contains("dummy"));
     }
 }

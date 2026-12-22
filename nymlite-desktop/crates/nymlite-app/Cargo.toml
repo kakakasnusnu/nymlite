@@ -19,7 +19,9 @@ egui = "0.32"
 png = "0.18"
 semver = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+time = "0.3"
 tokio-stream = "0.1"
+zeroize = "1.9"
 
 # Shared with the legacy Tauri app; see ../../../nym-vpn-core.
 nym-vpn-lib-types = { path = "../../../nym-vpn-core/crates/nym-vpn-lib-types" }

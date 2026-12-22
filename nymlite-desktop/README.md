@@ -5,11 +5,14 @@ from the legacy Tauri app in `../nym-vpn-app`, which stays runnable until the
 native shell reaches feature parity.
 
 **Status: Phase 2 (module split, command bridge, widget kit, Connect screen)
-complete.** The shell talks to the system `nym-vpnd` service over its
-named-pipe gRPC interface, renders the full Connect screen (route map, route
-cards, timer, mode toggle, live status) and sends UI commands (connect,
-disconnect, mode, node/config operations) to the daemon over the bridge
-command channel. Locations/Settings/Onboarding are Phase 2 placeholders.
+complete; Phase 4 (Settings + Onboarding) complete in this worktree.** The
+shell talks to the system `nym-vpnd` service over its named-pipe gRPC
+interface, renders the full Connect screen (route map, route cards, timer, mode
+toggle, live status), Settings (all daemon-backed connection/account settings
+plus lockdown mode and auto-connect) and Onboarding (recovery phrase entry,
+create/sign-in links), and sends UI commands (connect, disconnect,
+mode/settings/account operations) to the daemon over the bridge command
+channel. Locations remains a placeholder.
 
 ## Layout
 
@@ -30,8 +33,8 @@ crates/nymlite-app/
   src/map.rs                  Web Mercator projection, viewport clamp/zoom/pan/
                               fit/animate, country triangulation + hit-testing
   src/theme.rs                NymLite dark palette (from nym-vpn-app/styles.css)
-  src/screens/                connect.rs (full) + locations/settings/onboarding
-                              placeholders
+  src/screens/                connect.rs, settings.rs, onboarding.rs (full) +
+                              locations placeholder
   src/widgets/                reusable widget kit (badges, buttons, inputs,
                               lists, popovers, segmented, toggles, tooltips)
   src/assets/mod.rs
@@ -276,6 +279,93 @@ Build/run in this worktree used `CARGO_TARGET_DIR='C:\ta-nymlite-w1'` from
   ticks once per second only on the visible Connect screen, and any other screen
   or disconnected state idles at 0% CPU.
 
+## Phase 4 gate results: Settings and Onboarding
+
+Bridge additions keep the ordered command channel, 10 s per-RPC timeout,
+snapshot-failure teardown and reconnect/Retry loop; no RPC runs on the UI
+thread. New additive commands: `AddAccount`, `ForgetAccount`,
+`GetAccountState`, `GetAccountId`, `GetAccountSummary`, `GetAccountLinks`;
+existing `SetMode`, `SetExitClass`, `SetAllowLan`, `SetDisableIpv6`,
+`SetEnableAdBlocking`, `SetEnableConflictDetection`, `SetBridgeMode`,
+`SetLockdownMode` and `SetAutoConnect` now drive the Settings screen.
+
+Settings (`src/screens/settings.rs`), ported from legacy `Settings.tsx`:
+
+- Connection: VPN mode (WireGuard / Mixnet), Default exit class
+  (Any / Residential / Datacenter, with the legacy pinned/random override
+  note), Allow LAN, Enable IPv6 (inverted from daemon `disable_ipv6`), Ad
+  blocking, Conflict detection, Bridge mode (Off / Auto / On), Lockdown mode
+  and Auto-connect. Each row has a label, description and tooltip; updates are
+  optimistic like legacy and roll back to the previous value (with a danger
+  notice) when the RPC fails; daemon config events stay authoritative.
+- Account: Status badge (legacy labels/tones) and plan description, Refresh
+  (`refresh_account_state(true)` then reload details), Account ID with Copy
+  (1.5 s "Copied" feedback, falls back to `summary.account_addr`), Traffic
+  (`X GB used of Y GB` / unavailable text) and Forget device with
+  Confirm/Cancel. Forgetting returns the app to Onboarding via the daemon
+  `LoggedOut` state.
+- About: NymLite app version (compile-time `CARGO_PKG_VERSION`; not
+  daemon-backed), daemon version/network, GPLv3 blurb.
+
+Onboarding (`src/screens/onboarding.rs`), ported from legacy `Onboarding.tsx`,
+is shown while the daemon reports `AccountControllerState::LoggedOut`: 24-word
+recovery phrase textarea with `n / 24 words` counter, Add account button with
+spinner, friendly error banner, Ctrl/Cmd+Enter submit, and Create an account /
+Sign in links loaded from `get_account_links` (`"en"` locale). External-link
+launching is a placeholder notice with a `TODO(Phase 5)` hook in
+`open_external`; link fetch failure hides the links like legacy.
+
+Secret handling guarantee:
+
+- The phrase lives only in the ephemeral `MnemonicInput` editor buffer while
+  typing; `Drop` zeroizes it. `MnemonicInput` `Debug` is redacted.
+- On submit, `take_words()` normalizes whitespace (`words.join(' ')`, legacy
+  `addAccount`) and zeroizes the raw editor buffer before returning. The
+  normalized phrase moves into `SecretMnemonic` (redacted `Debug`,
+  zeroize-on-drop) inside `Command::AddAccount`; app state retains only the
+  busy/pending request id, never the phrase string.
+- The bridge forwards the phrase only to the daemon's `store_account` RPC
+  (`StoreAccountRequest::Vpn`). Bridge traces log only the command label
+  (`Add account`), command results carry no payload (`CommandOutput::Unit`),
+  and nothing is written to disk or logs by the UI.
+- Daemon account errors are mapped to fixed codes (`account_error_code`) and
+  fixed friendly text (`friendly_account_error`), so raw validation details
+  cannot echo the phrase into notices/errors. Tests assert the editor buffer
+  is cleared, `Debug` is redacted, bridge events/traces never contain the test
+  phrase and raw daemon error details are not echoed.
+
+| Check | Result |
+| --- | --- |
+| `cargo test` | 63/63 passed (bridge 15, app 11, map 5, nodes 12, status 8, flags 1, onboarding 5, settings 6) |
+| `cargo fmt --check` | clean |
+| `cargo build --release` | clean; `C:\ta-nymlite-w3\release\nymlite-desktop.exe` 8,423,936 bytes |
+| Idle (`--idle 6 --trace`, daemon attached, disconnected) | 47 updates total: startup + one-time config/gateway snapshot, then no steady repaints until close |
+| Live lockdown + auto-connect bridge trace (running `nym-vpnd` v2026.18.1, Disconnected) | `Command::SetLockdownMode(true)` -> ok and `nym-vpnc lockdown get` = on; `SetAutoConnect(true)` -> ok and `nym-vpnc auto-connect get` = on; then both `false` -> ok and CLI = off/off; daemon left Disconnected, lockdown off, auto-connect off (no service stop/start/install) |
+| Unit coverage | account/settings RPC mapping, add-account phrase containment, redacted secret/command debug, error-code mapping, live-toggle semantics + rollback for lockdown/auto-connect/LAN/IPv6/ad-block/conflict/bridge/exit-class, onboarding normalization/zeroization, settings labels/traffic/subscription/daemon formatting |
+
+Build/test in this worktree used `CARGO_HOME='C:\ch'` and
+`CARGO_TARGET_DIR='C:\ta-nymlite-w3'` from `nymlite-desktop/`.
+
+### Phase 4 manual checks (UI, no screenshots)
+
+- Settings Connection card lists every row in legacy order plus Lockdown mode
+  and Auto-connect; toggling each updates the daemon config (no reconnect) and
+  a forced RPC failure rolls the toggle back with a danger notice.
+- Lockdown / Auto-connect switches work live and can be confirmed with
+  `nym-vpnc lockdown get` and `nym-vpnc auto-connect get`.
+- VPN mode and Bridge mode segmented controls update daemon state; Default
+  exit class updates the daemon flags for automatic/country/region exits and
+  shows "Currently overridden by a pinned or random exit." for random/pinned.
+- Account card shows status badge/plan text, Refresh spins and reloads
+  details, Copy shows "Copied" for ~1.5 s, Traffic formats GB values, and
+  Forget requires Confirm/Cancel before returning to Onboarding.
+- Onboarding appears when the daemon has no stored account; word counter and
+  "A recovery phrase usually has 24 words." hint track input; Add account is
+  disabled while empty/busy; invalid phrases show the friendly error without
+  echoing the phrase; create/sign-in links appear from the daemon and show the
+  Phase 5 placeholder notice when clicked.
+- About card shows app version, daemon version/network and the GPLv3 blurb.
+
 ## Manual check list
 
 Phase 0 map checks:
@@ -309,8 +399,7 @@ Phase 1 bridge checks (still open):
 
 ## Next phase
 
-Phase 2 (module split, widget kit, command bridge, Connect screen) is complete
-(see "Phase 2 gate results" above); this commit is the shared base for parallel
-Phase 3 (Locations) and Phase 4 (Settings + Onboarding) work. The bridge already
-exposes the settings/lockdown/auto-connect commands; Phase 4 adds account RPCs
-and the real Settings/Onboarding screens.
+Phase 2 (module split, widget kit, command bridge, Connect screen) and Phase 4
+(Settings + Onboarding, account/settings RPCs, lockdown, auto-connect) are
+complete (see "Phase 4 gate results" above). Phase 3 (Locations) is the
+remaining Wave 2 screen, followed by Phase 5 (Windows integration and polish).
