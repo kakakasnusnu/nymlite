@@ -326,15 +326,21 @@ and client region marks are cleared. The staged draft is in-memory only too.
   (empty state) while a draft is staged. Entry/Exit hop switches or clicking
   the already-active hop clear the draft; drafts survive Map↔List; dependent
   apply commands are sent one at a time (second only after the first succeeds,
-  aborting the chain on the first error); failed applies restore the previous
-  optimistic config unless a newer authoritative daemon config event arrived,
-  and keep the draft; bridge session reset restores in-flight config and keeps
-  the draft. Exit commands follow legacy order: explicit gateway/random = node
-  first then `SetExitClass(Any)`; automatic/country/region = saved class first
-  then node. Class changes are browse-only while the exit is pinned or random.
-  Nothing is persisted to disk this phase (view mode, draft, exit-class
-  preference and client region marks are in-memory only; see the persistence
-  deferral note above).
+  aborting the chain on the first error); a failed apply rolls back only the
+  uncommitted portion(s) of the optimistic config (a command already accepted
+  by the daemon stays until the authoritative config arrives) and keeps the
+  draft. Rollback is skipped only when an authoritative daemon config event
+  arrived while the request was in flight (an explicit config revision counter
+  bumped solely in `apply_config`, including equal-valued configs), never for
+  in-place optimistic UI mutations. While an apply is in flight the Gateway
+  class control, hop switch, mode change and cross-screen hop jump are blocked
+  (hop/mode clicks surface a notice); bridge session reset restores in-flight
+  config and keeps the draft. Exit commands follow legacy order: explicit
+  gateway/random = node first then `SetExitClass(Any)`; automatic/country/region
+  = saved class first then node. Class changes are browse-only while the exit
+  is pinned or random. Nothing is persisted to disk this phase (view mode,
+  draft, exit-class preference and client region marks are in-memory only; see
+  the persistence deferral note above).
 - **Repaints / pulse deviation**: no timers or continuous animations on
   Locations. The spinner schedules a 50 ms repaint only while the gateway list
   is loading; dots use a static current ring instead of the legacy CSS-style
@@ -345,14 +351,16 @@ and client region marks are cleared. The staged draft is in-memory only too.
 - **Derivation cache**: country groups, filtered gateway indices, class counts
   and country-name lookups are cached by gateway-list generation, mode, hop,
   class preference and normalized query; gateways are borrowed by index rather
-  than cloned per frame.
+  than cloned per frame. A gateway-list `CommandResult` bumps the generation
+  and a production-path test drives the real `handle_command_result`/bridge
+  event seam to assert the replaced list re-derives new country groups.
 
 | Check | Result |
 | --- | --- |
-| `cargo test` | 63/63 passed (bridge 10, app 6, map 5, nodes 19, status 8, flags 1, locations 13, popovers 1) |
+| `cargo test` | 66/66 passed (bridge 10, app 6, map 5, nodes 19, status 8, flags 1, locations 16, popovers 1) |
 | `cargo fmt --check` | clean |
-| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\nymlite-desktop.exe` 8,425,472 bytes |
-| Unit coverage | selection keys/conversions, region grouping + US-state native detection (including Other/city fallback and mixed groups), class rules/search/filter/counts, dot class/size, draft staging/liveness, sequential apply command ordering + abort on first failure, failed apply keeps draft + respects newer authoritative config, client region mark lifecycle (including pin success + class failure), browse-only class filter, bridge reset rollback, derivation cache reuse/invalidation, empty-state Apply bar actions, HelpTip hover/focus/click/dismiss |
+| `cargo build --release` | clean; `C:\ta-nymlite-w2\release\nymlite-desktop.exe` 8,415,744 bytes |
+| Unit coverage | selection keys/conversions, region grouping + US-state native detection (including Other/city fallback and mixed groups), class rules/search/filter/counts, dot class/size, draft staging/liveness, sequential apply command ordering + abort on first failure, per-portion rollback on partial success, class toggle during in-flight apply (both fail -> exit reverts + draft stays live), authoritative config revision bump blocks rollback (different and equal values), hop switch blocked during in-flight apply with notice and `applying` kept in sync, client region mark lifecycle (including pin success + class failure), browse-only class filter, bridge reset rollback, derivation cache reuse/invalidation plus production-path gateway-list CommandResult refresh, empty-state Apply bar actions, HelpTip hover/focus/real pointer click (open, second click closes) and Escape/outside-click dismissal while pinned |
 | Idle repaint policy | no steady repaint: Locations has no timer/animation; only `loadingBlock` schedules 50 ms repaints, otherwise input/bridge events only; active-connection dot pulse is a documented visual deviation |
 
 Build/test in this worktree used `CARGO_HOME='C:\ch'` and
@@ -364,8 +372,8 @@ Build/test in this worktree used `CARGO_HOME='C:\ch'` and
   controls, count chips and help tip; Map↔List and Entry↔Exit toggles update
   the subtitle/selected states; clicking the already-active hop clears a
   staged draft; a draft survives Map↔List; the `?` help tip opens on hover,
-  keyboard focus (Tab) and click, pins on click, and closes on Escape or an
-  outside click.
+  keyboard focus (Tab) and click, pins on click, closes on a second click or
+  Escape, and closes on an outside click even while pinned.
 - Search by country name/code, city, region, gateway id/name or ASN filters
   countries and gateway rows; class filter hides Unknown gateways under
   Residential/Datacenter; counts stay unfiltered; clearing filters from the

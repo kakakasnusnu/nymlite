@@ -45,22 +45,34 @@ pub fn help_tip(ui: &mut Ui, id_salt: &str, text: &str) -> Response {
     let mut dismissed_hover = ui.data(|d| d.get_temp::<bool>(dismissed_id).unwrap_or(false));
 
     let focused_before = response.has_focus();
+    let clicked = response.clicked();
     let keyboard_toggle =
         focused_before && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
-    if response.clicked() || keyboard_toggle {
-        pinned = !pinned;
-        response.request_focus();
-    }
-
     let hovered = response.hovered();
     if !hovered {
         dismissed_hover = false;
     }
-    let focused = response.has_focus() || response.clicked() || keyboard_toggle;
     let hover_open = hovered && !dismissed_hover;
-    let mut open = pinned || focused || hover_open;
-
+    let mut open = pinned || focused_before || hover_open;
     let mut dismiss = false;
+
+    if clicked || keyboard_toggle {
+        if pinned || focused_before {
+            // Clicking an already-open/pinned tip closes it (unpin + blur) and
+            // suppresses hover until the pointer leaves.
+            pinned = false;
+            dismissed_hover = hovered;
+            response.surrender_focus();
+            open = false;
+            dismiss = true;
+        } else {
+            pinned = true;
+            dismissed_hover = false;
+            response.request_focus();
+            open = true;
+        }
+    }
+
     if open && ui.input(|i| i.key_pressed(Key::Escape)) {
         pinned = false;
         dismissed_hover = hovered;
@@ -68,6 +80,7 @@ pub fn help_tip(ui: &mut Ui, id_salt: &str, text: &str) -> Response {
         open = false;
         dismiss = true;
     }
+    let focused = response.has_focus() && !dismiss;
 
     let painter = ui.painter();
     let fill = if open {
@@ -190,55 +203,74 @@ mod tests {
         }
     }
 
+    fn pointer_button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: eframe::egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn click_at(ctx: &egui::Context, pos: Pos2, rect: &mut Rect) -> bool {
+        let _ = run_tip(
+            ctx,
+            vec![Event::PointerMoved(pos), pointer_button(pos, true)],
+            rect,
+        );
+        run_tip(ctx, vec![pointer_button(pos, false)], rect)
+    }
+
     #[test]
     fn help_tip_opens_on_hover_focus_and_click_and_closes() {
         let ctx = egui::Context::default();
         let mut rect = Rect::NOTHING;
+        let outside = Pos2::new(400.0, 280.0);
         assert!(!run_tip(&ctx, Vec::new(), &mut rect));
+        let center = rect.center();
 
         // Hover opens the popover (the Area does a sizing pass first).
-        let center = rect.center();
         run_tip(&ctx, vec![Event::PointerMoved(center)], &mut rect);
         assert!(run_tip(&ctx, vec![Event::PointerMoved(center)], &mut rect));
 
-        // Escape closes immediately and suppresses hover until the pointer leaves.
+        // Real pointer click pins it; a second click closes it even while
+        // the pointer is still over the tip.
+        assert!(click_at(&ctx, center, &mut rect));
+        assert!(run_tip(&ctx, vec![Event::PointerMoved(center)], &mut rect));
+        assert!(!click_at(&ctx, center, &mut rect));
+        assert!(!run_tip(&ctx, Vec::new(), &mut rect));
+
+        // Leaving the tip resets hover dismissal.
+        run_tip(&ctx, vec![Event::PointerMoved(outside)], &mut rect);
+        assert!(!run_tip(&ctx, Vec::new(), &mut rect));
+
+        // Escape closes a pinned tip immediately and suppresses hover until
+        // the pointer leaves.
+        assert!(click_at(&ctx, center, &mut rect));
         assert!(!run_tip(&ctx, vec![key_event(Key::Escape)], &mut rect));
         assert!(!run_tip(&ctx, vec![Event::PointerMoved(center)], &mut rect));
-        assert!(!run_tip(
-            &ctx,
-            vec![Event::PointerMoved(Pos2::new(400.0, 280.0))],
-            &mut rect
-        ));
+        run_tip(&ctx, vec![Event::PointerMoved(outside)], &mut rect);
 
-        // Keyboard focus opens the popover (sizing pass then visible).
+        // Outside click closes a pinned tip.
+        assert!(click_at(&ctx, center, &mut rect));
+        assert!(run_tip(&ctx, vec![Event::PointerMoved(center)], &mut rect));
+        run_tip(
+            &ctx,
+            vec![Event::PointerMoved(outside), pointer_button(outside, true)],
+            &mut rect,
+        );
+        run_tip(&ctx, vec![pointer_button(outside, false)], &mut rect);
+        assert!(!run_tip(&ctx, Vec::new(), &mut rect));
+
+        // Keyboard focus (Tab) opens the popover; outside click dismisses it.
         run_tip(&ctx, vec![key_event(Key::Tab)], &mut rect);
         assert!(run_tip(&ctx, Vec::new(), &mut rect));
-
-        // Outside click dismisses focus.
-        let outside = Pos2::new(400.0, 280.0);
         run_tip(
             &ctx,
-            vec![
-                Event::PointerMoved(outside),
-                Event::PointerButton {
-                    pos: outside,
-                    button: eframe::egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: Modifiers::default(),
-                },
-            ],
+            vec![Event::PointerMoved(outside), pointer_button(outside, true)],
             &mut rect,
         );
-        run_tip(
-            &ctx,
-            vec![Event::PointerButton {
-                pos: outside,
-                button: eframe::egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::default(),
-            }],
-            &mut rect,
-        );
+        run_tip(&ctx, vec![pointer_button(outside, false)], &mut rect);
         assert!(!run_tip(&ctx, Vec::new(), &mut rect));
     }
 }

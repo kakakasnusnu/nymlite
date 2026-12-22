@@ -148,6 +148,9 @@ pub struct NymLiteApp {
     pub daemon: Option<DaemonState>,
     pub tunnel: Option<TunnelState>,
     pub config: Option<Box<VpnServiceConfig>>,
+    /// Phase 3 hook: bumped only on authoritative `BridgeEvent::Config`
+    /// (`apply_config`); Locations uses it to guard rollbacks.
+    config_revision: u64,
     pub account: Option<AccountControllerState>,
     pub status: StatusInfo,
     last_status: Option<StatusInfo>,
@@ -264,6 +267,7 @@ impl NymLiteApp {
             daemon: None,
             tunnel: None,
             config: None,
+            config_revision: 0, // Phase 3 hook
             account: None,
             status,
             last_status: None,
@@ -327,7 +331,10 @@ impl NymLiteApp {
     }
 
     pub fn open_locations(&mut self, hop: Hop) {
-        self.locations_hop = hop;
+        // Phase 3 hook: keep the hop stable while a location apply is in flight.
+        if self.locations_ui.pending_apply.is_none() {
+            self.locations_hop = hop;
+        }
         self.screen = Screen::Locations;
     }
 
@@ -335,7 +342,8 @@ impl NymLiteApp {
 
     /// Applies everything the bridge thread has delivered since the last
     /// frame; each daemon event queued one repaint, so nothing is polled.
-    fn pump_bridge(&mut self) {
+    pub(crate) fn pump_bridge(&mut self) {
+        // Phase 3 hook (tests drive events)
         let (events, disconnected) = self
             .bridge
             .as_ref()
@@ -459,12 +467,20 @@ impl NymLiteApp {
         }
     }
 
+    pub(crate) fn config_revision(&self) -> u64 {
+        // Phase 3 hook
+        self.config_revision
+    }
+
     pub(crate) fn mark_bridge_down(&mut self, reason: &str) {
         self.daemon = Some(DaemonState::Down(reason.to_owned()));
         self.reset_bridge_pending();
     }
 
     fn apply_config(&mut self, config: Box<VpnServiceConfig>) {
+        // Phase 3 hook: authoritative config events (including equal values)
+        // advance the revision used by Locations rollback guards.
+        self.config_revision = self.config_revision.wrapping_add(1);
         let mode = VpnMode::from_config(&config);
         self.authoritative_two_hop = Some(config.enable_two_hop);
         if nodes::exit_uses_class_filter(&config.exit_point) {
@@ -759,6 +775,11 @@ impl NymLiteApp {
     }
 
     pub fn set_mode(&mut self, mode: VpnMode) {
+        // Phase 3 hook: serialize mode changes with an in-flight location apply.
+        if self.locations_ui.pending_apply.is_some() {
+            self.push_notice(NoticeKind::Warn, "Wait for the location change to finish.");
+            return;
+        }
         // Only one SetMode may be in flight; later clicks are ignored until
         // its result reconciles the optimistic value. This prevents stale
         // overlapping rollbacks from overwriting a newer mode.
@@ -1783,6 +1804,7 @@ pub(crate) mod tests {
             })),
             tunnel: None,
             config: Some(Box::new(config)),
+            config_revision: 0, // Phase 3 hook
             account: None,
             status: status::status_info(None, None, None),
             last_status: None,

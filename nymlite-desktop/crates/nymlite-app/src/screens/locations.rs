@@ -17,9 +17,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Margin, PointerButton,
     Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
-use nym_vpn_lib_types::{
-    EntryPoint, ExitPoint, Gateway, GatewayType, Score, TunnelState, VpnServiceConfig,
-};
+use nym_vpn_lib_types::{EntryPoint, ExitPoint, Gateway, GatewayType, Score, TunnelState};
 
 use crate::app::{NoticeKind, NymLiteApp};
 use crate::bridge::{Command, CommandOutput, ExitClass, RequestId};
@@ -55,16 +53,15 @@ pub struct PendingApply {
     pub in_flight: ApplyCommand,
     pub remaining: VecDeque<ApplyCommand>,
     pub node_committed: bool,
+    pub class_committed: bool,
     pub prev_entry: EntryPoint,
     pub prev_exit: ExitPoint,
     pub prev_residential: bool,
     pub prev_datacenter: bool,
-    /// Config snapshot right after the optimistic update, plus the identity of
-    /// the config allocation. `apply_config` replaces the box on every
-    /// authoritative `BridgeEvent::Config`, so either difference means a newer
-    /// daemon config must not be clobbered by rollback.
-    pub optimistic_config: Box<VpnServiceConfig>,
-    pub config_identity: usize,
+    /// Authoritative config revision at apply-request time. Rollback is
+    /// skipped only when `apply_config` bumped the revision (a newer
+    /// `BridgeEvent::Config`), never for in-place optimistic UI mutations.
+    pub config_revision: u64,
     pub error: Option<String>,
 }
 
@@ -73,8 +70,7 @@ pub struct PendingExitClass {
     pub id: RequestId,
     pub prev_residential: bool,
     pub prev_datacenter: bool,
-    pub optimistic_config: Box<VpnServiceConfig>,
-    pub config_identity: usize,
+    pub config_revision: u64,
 }
 
 /// In-memory Locations state (no disk persistence this phase). Owned by the
@@ -134,22 +130,35 @@ impl LocationsUi {
             self.invalidate_gateways();
         }
     }
-}
 
-fn config_identity(app: &NymLiteApp) -> usize {
-    app.config
-        .as_ref()
-        .map(|config| (&**config as *const VpnServiceConfig) as usize)
-        .unwrap_or(0)
-}
-
-/// True when a newer authoritative `BridgeEvent::Config` has replaced or
-/// changed the optimistic snapshot since the request started.
-fn config_superseded(app: &NymLiteApp, identity: usize, optimistic: &VpnServiceConfig) -> bool {
-    match app.config.as_ref() {
-        Some(config) => config_identity(app) != identity || config.as_ref() != optimistic,
-        None => true,
+    /// Production derivation seam used by `show`: note the current gateway
+    /// slice, build the cache key from the current generation and refresh the
+    /// cached groups when any input changed.
+    fn prepare_derived(
+        &mut self,
+        derived: &mut DerivedGroups,
+        gateways: &[Gateway],
+        mode: VpnMode,
+        hop: Hop,
+        pref: ExitClass,
+        query_lower: String,
+    ) {
+        self.note_gateway_list(gateways);
+        let key = DeriveKey {
+            generation: self.gateway_generation,
+            mode,
+            hop,
+            pref,
+            query: query_lower,
+        };
+        let _ = derived.update(key, gateways, mode == VpnMode::Mixnet);
     }
+}
+
+/// True when a newer authoritative `BridgeEvent::Config` arrived since the
+/// request started. Only `app::apply_config` bumps the revision.
+fn config_superseded(app: &NymLiteApp, revision: u64) -> bool {
+    app.config.is_none() || app.config_revision() != revision
 }
 
 fn apply_command_to_bridge(command: ApplyCommand) -> Command {
@@ -210,8 +219,7 @@ pub fn apply_location(
             }
         }
     }
-    let optimistic_config = app.config.as_ref().expect("config checked above").clone();
-    let identity = config_identity(app);
+    let config_revision = app.config_revision();
 
     let mut commands = commands.into_iter();
     let Some(first) = commands.next() else {
@@ -243,12 +251,12 @@ pub fn apply_location(
         in_flight: first,
         remaining: commands.collect(),
         node_committed: false,
+        class_committed: false,
         prev_entry,
         prev_exit,
         prev_residential,
         prev_datacenter,
-        optimistic_config,
-        config_identity: identity,
+        config_revision,
         error: None,
     });
 }
@@ -275,8 +283,7 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
         config.residential_exit = residential;
         config.datacenter_exit = datacenter;
     }
-    let optimistic_config = app.config.as_ref().expect("config checked above").clone();
-    let identity = config_identity(app);
+    let config_revision = app.config_revision();
     let id = app
         .bridge
         .as_ref()
@@ -287,8 +294,7 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
                 id,
                 prev_residential,
                 prev_datacenter,
-                optimistic_config,
-                config_identity: identity,
+                config_revision,
             });
         }
         None => {
@@ -305,14 +311,24 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
 }
 
 fn restore_pending_apply_config(app: &mut NymLiteApp, pending: &PendingApply) {
-    if config_superseded(app, pending.config_identity, &pending.optimistic_config) {
+    if config_superseded(app, pending.config_revision) {
         return;
     }
+    // Roll back only the uncommitted portions: a command that already
+    // succeeded stays applied until the daemon's authoritative config arrives.
+    let changed_class =
+        pending.hop == Hop::Exit && (pending.node.is_gateway() || pending.node.is_random());
     if let Some(config) = app.config.as_mut() {
-        config.entry_point = pending.prev_entry.clone();
-        config.exit_point = pending.prev_exit.clone();
-        config.residential_exit = pending.prev_residential;
-        config.datacenter_exit = pending.prev_datacenter;
+        if !pending.node_committed {
+            match pending.hop {
+                Hop::Entry => config.entry_point = pending.prev_entry.clone(),
+                Hop::Exit => config.exit_point = pending.prev_exit.clone(),
+            }
+        }
+        if changed_class && !pending.class_committed {
+            config.residential_exit = pending.prev_residential;
+            config.datacenter_exit = pending.prev_datacenter;
+        }
     }
 }
 
@@ -389,7 +405,7 @@ pub fn handle_command_result(
             .take()
             .expect("pending class checked above");
         if let Err(err) = result {
-            if !config_superseded(app, pending.config_identity, &pending.optimistic_config) {
+            if !config_superseded(app, pending.config_revision) {
                 if let Some(config) = app.config.as_mut() {
                     config.residential_exit = pending.prev_residential;
                     config.datacenter_exit = pending.prev_datacenter;
@@ -421,11 +437,13 @@ pub fn handle_command_result(
                 .expect("pending apply checked above");
             match result {
                 Ok(_) => {
-                    if matches!(
-                        pending.in_flight,
-                        ApplyCommand::SetExitPoint(_) | ApplyCommand::SetEntryPoint(_)
-                    ) {
-                        pending.node_committed = true;
+                    match pending.in_flight {
+                        ApplyCommand::SetEntryPoint(_) | ApplyCommand::SetExitPoint(_) => {
+                            pending.node_committed = true;
+                        }
+                        ApplyCommand::SetExitClass(_) => {
+                            pending.class_committed = true;
+                        }
                     }
                     if let Some(next) = pending.remaining.pop_front() {
                         follow_up = Some(next);
@@ -493,7 +511,7 @@ pub fn reset_pending(app: &mut NymLiteApp) {
         restore_pending_apply_config(app, &pending);
     }
     if let Some(pending) = app.locations_ui.pending_class.take()
-        && !config_superseded(app, pending.config_identity, &pending.optimistic_config)
+        && !config_superseded(app, pending.config_revision)
     {
         let mut restored = None;
         if let Some(config) = app.config.as_mut() {
@@ -569,6 +587,10 @@ impl DerivedGroups {
             self.computations += 1;
             self.key = Some(key);
         }
+        (&self.groups, &self.available_codes, self.totals)
+    }
+
+    fn current(&self) -> (&[CountryGroup], &HashSet<String>, ClassCounts) {
         (&self.groups, &self.available_codes, self.totals)
     }
 
@@ -793,18 +815,38 @@ fn apply_action_for(
 
 // ── main screen ─────────────────────────────────────────────────────────────
 
+/// Keeps `applying` tied to `pending_apply` when the hop changes, so an
+/// in-flight apply can never leave the Apply bar looking live but inert.
+fn note_hop(ui_state: &mut LocationsUi, hop: Hop) {
+    if ui_state.last_hop != Some(hop) {
+        ui_state.draft = None;
+        ui_state.applying = ui_state.pending_apply.is_some();
+        ui_state.last_hop = Some(hop);
+        ui_state.active_code = None;
+        ui_state.collapsed_regions.clear();
+    }
+}
+
+/// Hop changes are blocked while a location apply is in flight; the click
+/// surfaces a notice instead of silently dropping the pending state.
+fn change_hop(app: &mut NymLiteApp, next: Hop) -> bool {
+    if app.locations_ui.pending_apply.is_some() {
+        app.push_notice(NoticeKind::Warn, "Wait for the location change to finish.");
+        return false;
+    }
+    app.locations_hop = next;
+    app.locations_ui.draft = None;
+    app.locations_ui.applying = false;
+    app.locations_ui.last_hop = Some(next);
+    true
+}
+
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     let mut ui_state = std::mem::take(&mut app.locations_ui);
     let flags = app.flags.take();
     let hop = app.locations_hop;
 
-    if ui_state.last_hop != Some(hop) {
-        ui_state.draft = None;
-        ui_state.applying = false;
-        ui_state.last_hop = Some(hop);
-        ui_state.active_code = None;
-        ui_state.collapsed_regions.clear();
-    }
+    note_hop(&mut ui_state, hop);
 
     let is_exit = hop == Hop::Exit;
     let (mode, current_node) = match app.config.as_ref() {
@@ -835,15 +877,9 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     // Search + class filter groups (legacy `groups` useMemo), cached by
     // gateway-list generation, mode, hop, class preference and query.
     let query_lower = nodes::normalize_query(&ui_state.query);
-    let derive_key = DeriveKey {
-        generation: ui_state.gateway_generation,
-        mode,
-        hop,
-        pref,
-        query: query_lower,
-    };
     let mut derived = std::mem::take(&mut ui_state.derived);
-    let (groups, available_codes, totals) = derived.update(derive_key, gateways, mixnet);
+    ui_state.prepare_derived(&mut derived, gateways, mode, hop, pref, query_lower);
+    let (groups, available_codes, totals) = derived.current();
     if let Some(code) = ui_state.active_code.as_deref()
         && !available_codes.contains(code)
     {
@@ -926,6 +962,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     };
     let mut actions: Vec<Action> = Vec::new();
     let mut clear_filters_clicked = false;
+    // Class and hop controls are disabled while an apply is in flight.
+    let pending_apply = ui_state.pending_apply.is_some();
 
     {
         let world = &app.world;
@@ -1018,9 +1056,9 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                     };
                     let size = segmented::segmented_size(ui.painter(), &options);
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                    if let Some(index) =
-                        segmented::segmented_at(ui, "loc-class", rect, &options, selected, true)
-                    {
+                    let class_click =
+                        segmented::segmented_at(ui, "loc-class", rect, &options, selected, true);
+                    if !pending_apply && let Some(index) = class_click {
                         let cls = match index {
                             0 => ExitClass::Any,
                             1 => ExitClass::Residential,
@@ -1164,16 +1202,17 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 region_mark,
             } => apply_location(app, hop, node, region_mark),
             Action::Warn(text) => app.push_notice(NoticeKind::Warn, text),
-            Action::SetExitClass(cls) => set_exit_class(app, cls),
+            Action::SetExitClass(cls) => {
+                if app.locations_ui.pending_apply.is_none() {
+                    set_exit_class(app, cls);
+                }
+            }
             Action::Retry(_) => {
                 let mode = app.mode();
                 app.ensure_gateways_for_mode(mode);
             }
             Action::ChangeHop(next) => {
-                app.locations_hop = next;
-                app.locations_ui.draft = None;
-                app.locations_ui.applying = false;
-                app.locations_ui.last_hop = Some(next);
+                let _ = change_hop(app, next);
             }
         }
     }
@@ -3689,6 +3728,7 @@ fn segmented_click(
 mod tests {
     use super::*;
     use crate::app::tests::test_app;
+    use crate::bridge::BridgeEvent;
     use crate::nodes::RegionDraft;
     use nym_vpn_lib_types::VpnServiceConfig;
 
@@ -3967,7 +4007,7 @@ mod tests {
 
     #[test]
     fn rollback_does_not_overwrite_newer_authoritative_config_event() {
-        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
         app.locations_ui.draft = Some(DraftState {
             hop: Hop::Exit,
             base_key: "auto:1:1".into(),
@@ -3977,14 +4017,19 @@ mod tests {
         apply_location(&mut app, Hop::Exit, LocationNode::Random, None);
         let _ = drain_commands(&mut commands);
         let id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        let revision = app.config_revision();
 
-        // Simulate `BridgeEvent::Config` replacing the config box with a newer
-        // authoritative config (different exit).
+        // Drive a real `BridgeEvent::Config` through `apply_config` (different
+        // exit) while the apply is in flight; the revision bumps.
         let mut authoritative = (**app.config.as_ref().unwrap()).clone();
         authoritative.exit_point = ExitPoint::Country {
             two_letter_iso_country_code: "FR".into(),
         };
-        app.config = Some(Box::new(authoritative));
+        events
+            .send(BridgeEvent::Config(Box::new(authoritative)))
+            .unwrap();
+        app.pump_bridge();
+        assert!(app.config_revision() > revision);
 
         assert!(handle_command_result(
             &mut app,
@@ -4010,7 +4055,7 @@ mod tests {
 
     #[test]
     fn authoritative_config_with_same_values_still_prevents_rollback() {
-        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
         app.locations_ui.draft = Some(DraftState {
             hop: Hop::Exit,
             base_key: "auto:1:1".into(),
@@ -4020,11 +4065,14 @@ mod tests {
         apply_location(&mut app, Hop::Exit, LocationNode::Random, None);
         let _ = drain_commands(&mut commands);
         let id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        let revision = app.config_revision();
 
-        // A fresh config allocation with the same values as the optimistic
-        // snapshot still means the daemon sent an authoritative config event.
+        // A real config event with the same values as the optimistic snapshot
+        // still bumps the revision and means the daemon is authoritative.
         let same = (**app.config.as_ref().unwrap()).clone();
-        app.config = Some(Box::new(same));
+        events.send(BridgeEvent::Config(Box::new(same))).unwrap();
+        app.pump_bridge();
+        assert!(app.config_revision() > revision);
         assert!(handle_command_result(
             &mut app,
             id,
@@ -4039,8 +4087,111 @@ mod tests {
     }
 
     #[test]
+    fn class_toggle_during_in_flight_apply_rolls_back_both_and_keeps_draft_live() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let draft = DraftState {
+            hop: Hop::Exit,
+            base_key: "auto:1:1".into(),
+            node: LocationNode::Country { code: "DE".into() },
+            region: None,
+        };
+        app.locations_ui.draft = Some(draft.clone());
+        apply_location(
+            &mut app,
+            Hop::Exit,
+            LocationNode::Country { code: "DE".into() },
+            None,
+        );
+        let queued = drain_commands(&mut commands);
+        assert!(matches!(queued[0], Command::SetExitClass(ExitClass::Any)));
+        let apply_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        assert!(matches!(
+            app.config.as_ref().unwrap().exit_point,
+            ExitPoint::Country { .. }
+        ));
+
+        // Race: toggle the class in place while the apply RPC is in flight.
+        set_exit_class(&mut app, ExitClass::Residential);
+        assert!(app.config.as_ref().unwrap().residential_exit);
+        let class_id = app.locations_ui.pending_class.as_ref().unwrap().id;
+        let revision = app.config_revision();
+
+        // Both commands fail: the in-place flag change is not authoritative,
+        // so the apply rollback must still restore the exit point.
+        assert!(handle_command_result(
+            &mut app,
+            apply_id,
+            "Set exit class",
+            &Err("apply failed".to_owned())
+        ));
+        assert_eq!(app.config_revision(), revision);
+        assert!(matches!(
+            app.config.as_ref().unwrap().exit_point,
+            ExitPoint::Auto { .. }
+        ));
+        assert!(handle_command_result(
+            &mut app,
+            class_id,
+            "Set exit class",
+            &Err("class failed".to_owned())
+        ));
+        assert!(!app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
+        assert_eq!(app.exit_class_pref, ExitClass::Any);
+        let active_key = LocationNode::from_exit(&app.config.as_ref().unwrap().exit_point).key();
+        assert!(
+            draft.is_live(Hop::Exit, Some(&active_key), None),
+            "draft must stay live after both failures"
+        );
+        assert_eq!(app.locations_ui.draft, Some(draft));
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn hop_switch_during_in_flight_apply_is_blocked_and_keeps_applying() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let draft = DraftState {
+            hop: Hop::Exit,
+            base_key: "auto:1:1".into(),
+            node: LocationNode::Country { code: "DE".into() },
+            region: None,
+        };
+        app.locations_ui.draft = Some(draft.clone());
+        apply_location(
+            &mut app,
+            Hop::Exit,
+            LocationNode::Country { code: "DE".into() },
+            None,
+        );
+        let _ = drain_commands(&mut commands);
+        assert!(app.locations_ui.applying);
+
+        assert!(!change_hop(&mut app, Hop::Entry));
+        assert_eq!(app.locations_hop, Hop::Exit);
+        assert!(app.locations_ui.applying);
+        assert!(app.locations_ui.pending_apply.is_some());
+        assert_eq!(app.locations_ui.draft, Some(draft));
+        assert!(
+            app.notice.is_some(),
+            "blocked hop click must surface notice"
+        );
+
+        // Another Apply request while pending stays inert and sends nothing.
+        apply_location(&mut app, Hop::Entry, LocationNode::Random, None);
+        assert!(drain_commands(&mut commands).is_empty());
+        assert!(app.locations_ui.applying);
+
+        // Even an external hop change keeps `applying` tied to pending_apply.
+        app.locations_hop = Hop::Entry;
+        note_hop(&mut app.locations_ui, Hop::Entry);
+        assert!(app.locations_ui.applying);
+        assert!(app.locations_ui.pending_apply.is_some());
+    }
+
+    #[test]
     fn pin_success_class_failure_keeps_region_mark() {
         let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.config.as_mut().unwrap().residential_exit = true;
         let gw = "11111111111111111111111111111111";
         let mark = ClientRegionMark {
             gateway_id: gw.into(),
@@ -4084,6 +4235,14 @@ mod tests {
             "Set exit class",
             &Err("class failed".to_owned())
         ));
+        // Per-portion rollback: the pin command succeeded, so only the failed
+        // class portion (flags) reverts; the accepted exit stays in place.
+        assert!(matches!(
+            app.config.as_ref().unwrap().exit_point,
+            ExitPoint::Gateway { .. }
+        ));
+        assert!(app.config.as_ref().unwrap().residential_exit);
+        assert!(!app.config.as_ref().unwrap().datacenter_exit);
         assert_eq!(app.locations_ui.client_regions.get(&Hop::Exit), Some(&mark));
         assert!(app.locations_ui.draft.is_some());
         assert!(app.notice.is_some());
@@ -4515,5 +4674,72 @@ mod tests {
             true,
         );
         assert_eq!(cache.computations(), 6);
+    }
+
+    #[test]
+    fn gateway_list_result_bumps_generation_and_refreshes_groups() {
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
+        let gw_type = GatewayType::Wg;
+        app.gateways.insert(
+            gw_type,
+            vec![gateway_with("gw1", "DE", "Hesse", "Frankfurt")],
+        );
+        let mut derived = DerivedGroups::default();
+        let initial_gateways = app.gateways_for(gw_type).to_vec();
+        app.locations_ui.prepare_derived(
+            &mut derived,
+            &initial_gateways,
+            VpnMode::Wg,
+            Hop::Exit,
+            ExitClass::Any,
+            String::new(),
+        );
+        {
+            let (groups, codes, _) = derived.current();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].code, "DE");
+            assert!(codes.contains("DE"));
+        }
+        assert_eq!(derived.computations(), 1);
+
+        // Replace the app gateway list through the real command-result path.
+        app.gateways.remove(&gw_type);
+        app.ensure_gateways_for_mode(VpnMode::Wg);
+        let request = commands.try_recv().expect("ListGateways(Wg) queued");
+        let generation_before = app.locations_ui.gateway_generation;
+        events
+            .send(BridgeEvent::CommandResult {
+                id: request.id,
+                command: "Load gateways",
+                result: Ok(CommandOutput::Gateways {
+                    gw_type,
+                    gateways: vec![gateway_with("gw2", "FR", "Ile-de-France", "Paris")],
+                }),
+            })
+            .unwrap();
+        app.pump_bridge();
+        assert!(
+            app.locations_ui.gateway_generation > generation_before,
+            "Ok Gateways result must bump the derivation generation"
+        );
+        assert_eq!(app.gateways_for(gw_type).len(), 1);
+        assert_eq!(app.gateways_for(gw_type)[0].identity_key, "gw2");
+
+        // The production derivation seam must see the new generation/list.
+        let new_gateways = app.gateways_for(gw_type).to_vec();
+        app.locations_ui.prepare_derived(
+            &mut derived,
+            &new_gateways,
+            VpnMode::Wg,
+            Hop::Exit,
+            ExitClass::Any,
+            String::new(),
+        );
+        let (groups, codes, _) = derived.current();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].code, "FR");
+        assert!(codes.contains("FR"));
+        assert!(!codes.contains("DE"));
+        assert_eq!(derived.computations(), 2);
     }
 }
