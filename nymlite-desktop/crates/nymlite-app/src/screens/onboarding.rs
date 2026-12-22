@@ -15,6 +15,7 @@
 //! phrase cannot leak back through notices or errors.
 
 use std::fmt;
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Shadow, Stroke, Ui, vec2,
@@ -32,6 +33,7 @@ use crate::widgets::{
 };
 
 const WORD_COUNT: usize = 24;
+const BUSY_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 const CARD_MAX_WIDTH: f32 = 560.0;
 const CARD_PAD_X: f32 = 34.0;
 const CARD_PAD_TOP: f32 = 34.0;
@@ -120,13 +122,17 @@ pub fn open_external(url: &str) -> String {
     format!("Opening links in your browser arrives in Phase 5 ({url}).")
 }
 
+fn busy_repaint_delay(busy: bool) -> Option<Duration> {
+    busy.then_some(BUSY_REPAINT_INTERVAL)
+}
+
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     app.ensure_account_links();
 
-    let busy = app.onboarding.busy;
-    let error = app.onboarding.error.clone();
-    let links = app.account_links.clone();
-    let word_count = app.onboarding.input.word_count();
+    let busy = app.account_ui.onboarding.busy;
+    let error = app.account_ui.onboarding.error.clone();
+    let links = app.account_ui.account_links.clone();
+    let word_count = app.account_ui.onboarding.input.word_count();
     let has_words = word_count > 0;
     let mut submit = false;
     let mut clear_error = false;
@@ -169,7 +175,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                             .add_enabled_ui(!busy, |ui| {
                                 widgets::inputs::mono_text_area(
                                     ui,
-                                    app.onboarding.input.as_mut_string(),
+                                    app.account_ui.onboarding.input.as_mut_string(),
                                     "word one two three …",
                                     content_w,
                                     118.0,
@@ -264,13 +270,19 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         });
 
     if clear_error && !submit {
-        app.onboarding.error = None;
+        app.account_ui.onboarding.error = None;
     }
     if submit {
         app.submit_onboarding();
     }
     if let Some(url) = open_link {
         app.push_notice(NoticeKind::Info, open_external(&url));
+    }
+    // The onboarding shell returns before the app-level repaint scheduler, so
+    // drive the busy spinner here while (and only while) a request is in
+    // flight; settled onboarding remains idle.
+    if let Some(delay) = busy_repaint_delay(app.account_ui.onboarding.busy) {
+        ctx.request_repaint_after(delay);
     }
 }
 
@@ -376,6 +388,9 @@ mod tests {
         let mut input = MnemonicInput::default();
         input.as_mut_string().push_str("  alpha  beta\tgamma ");
         assert_eq!(input.word_count(), 3);
+        let ptr = input.as_mut_string().as_ptr();
+        let capacity = input.as_mut_string().capacity();
+        assert!(capacity > 0);
 
         let phrase = input.take_words().expect("phrase");
         assert_eq!(phrase, "alpha beta gamma");
@@ -384,8 +399,21 @@ mod tests {
             "editor buffer must be zeroized and cleared"
         );
         assert_eq!(input.as_mut_string().len(), 0);
+        // Assert the actual backing allocation bytes were zeroed, not merely
+        // that the String length was cleared.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, capacity) };
+        assert!(
+            bytes.iter().all(|byte| *byte == 0),
+            "editor buffer backing allocation must be zeroed"
+        );
         assert_eq!(input.word_count(), 0);
         assert!(input.take_words().is_none());
+    }
+
+    #[test]
+    fn busy_spinner_repaints_only_while_busy() {
+        assert_eq!(busy_repaint_delay(false), None);
+        assert_eq!(busy_repaint_delay(true), Some(Duration::from_millis(50)));
     }
 
     #[test]

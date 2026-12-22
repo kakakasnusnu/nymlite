@@ -299,7 +299,8 @@ Settings (`src/screens/settings.rs`), ported from legacy `Settings.tsx`:
   optimistic like legacy and roll back to the previous value (with a danger
   notice) when the RPC fails; daemon config events stay authoritative.
 - Account: Status badge (legacy labels/tones) and plan description, Refresh
-  (`refresh_account_state(true)` then reload details), Account ID with Copy
+  (disables while its RPCs are in flight; no spinner button state; calls
+  `refresh_account_state(true)` then reloads details), Account ID with Copy
   (1.5 s "Copied" feedback, falls back to `summary.account_addr`), Traffic
   (`X GB used of Y GB` / unavailable text) and Forget device with
   Confirm/Cancel. Forgetting returns the app to Onboarding via the daemon
@@ -320,28 +321,43 @@ Secret handling guarantee:
 - The phrase lives only in the ephemeral `MnemonicInput` editor buffer while
   typing; `Drop` zeroizes it. `MnemonicInput` `Debug` is redacted.
 - On submit, `take_words()` normalizes whitespace (`words.join(' ')`, legacy
-  `addAccount`) and zeroizes the raw editor buffer before returning. The
-  normalized phrase moves into `SecretMnemonic` (redacted `Debug`,
-  zeroize-on-drop) inside `Command::AddAccount`; app state retains only the
-  busy/pending request id, never the phrase string.
+  `addAccount`) and zeroizes the raw editor buffer (including its backing
+  allocation) before returning. The normalized phrase moves into
+  `SecretMnemonic` (redacted `Debug`, zeroize-on-drop) inside
+  `Command::AddAccount`; app state retains only the busy/pending request id,
+  never the phrase string.
 - The bridge forwards the phrase only to the daemon's `store_account` RPC
-  (`StoreAccountRequest::Vpn`). Bridge traces log only the command label
-  (`Add account`), command results carry no payload (`CommandOutput::Unit`),
-  and nothing is written to disk or logs by the UI.
-- Daemon account errors are mapped to fixed codes (`account_error_code`) and
-  fixed friendly text (`friendly_account_error`), so raw validation details
-  cannot echo the phrase into notices/errors. Tests assert the editor buffer
-  is cleared, `Debug` is redacted, bridge events/traces never contain the test
-  phrase and raw daemon error details are not echoed.
+  (`StoreAccountRequest::Vpn`). The isolated `nym-vpn-core` changes add
+  zeroize-on-drop to `StoreAccountRequest` and to the generated
+  `proto::StoreAccountRequest`; conversions hand ownership over with
+  `take()`/`std::mem::take` so the proto drop path covers completion, failure,
+  timeout/cancellation and panic. Residual caveat: tonic/transport internal
+  serialized buffers created after the proto handoff are outside NymLite/core
+  control and are not claimed zeroized. Bridge traces log only the command
+  label (`Add account`), command results carry no payload
+  (`CommandOutput::Unit`), and nothing is written to disk or logs by the UI.
+- Every `store_account` failure is sanitized at the bridge to the fixed code
+  `account-rpc-failed`; raw RPC error text never reaches bridge traces,
+  events, notices or onboard errors. Daemon account errors are mapped to
+  fixed codes (`account_error_code`) and fixed friendly text
+  (`friendly_account_error`), and every `Add account` result routes through
+  that onboarding error path even if a `Daemon(Down)` event cleared pending
+  state first. Internal settings errors map to fixed
+  `"Something went wrong."` text without daemon details.
+- Intentional deviation from legacy: the editor is cleared after a failed Add
+  account (legacy kept the typed phrase); the error banner guides re-entry.
+  Tests assert the editor buffer and backing allocation are zeroized,
+  `Debug` is redacted, bridge events/traces never contain the test phrase,
+  and raw daemon/add-account error details are never echoed.
 
 | Check | Result |
 | --- | --- |
-| `cargo test` | 63/63 passed (bridge 15, app 11, map 5, nodes 12, status 8, flags 1, onboarding 5, settings 6) |
+| `cargo test` | 72/72 passed (bridge 17, app 16, map 5, nodes 12, status 8, flags 1, onboarding 6, settings 7) |
 | `cargo fmt --check` | clean |
-| `cargo build --release` | clean; `C:\ta-nymlite-w3\release\nymlite-desktop.exe` 8,423,936 bytes |
+| `cargo build --release` | clean; `C:\ta-nymlite-w3\release\nymlite-desktop.exe` 8,431,104 bytes |
 | Idle (`--idle 6 --trace`, daemon attached, disconnected) | 47 updates total: startup + one-time config/gateway snapshot, then no steady repaints until close |
 | Live lockdown + auto-connect bridge trace (running `nym-vpnd` v2026.18.1, Disconnected) | `Command::SetLockdownMode(true)` -> ok and `nym-vpnc lockdown get` = on; `SetAutoConnect(true)` -> ok and `nym-vpnc auto-connect get` = on; then both `false` -> ok and CLI = off/off; daemon left Disconnected, lockdown off, auto-connect off (no service stop/start/install) |
-| Unit coverage | account/settings RPC mapping, add-account phrase containment, redacted secret/command debug, error-code mapping, live-toggle semantics + rollback for lockdown/auto-connect/LAN/IPv6/ad-block/conflict/bridge/exit-class, onboarding normalization/zeroization, settings labels/traffic/subscription/daemon formatting |
+| Unit coverage | account/settings RPC mapping, add-account phrase containment, redacted secret/command debug, store_account error sanitization before traces/events, add-account timeout teardown without phrase leakage, Add account error routing after `Daemon(Down)`, account-details request tracking/failure retry/offline guard, config-event exit-class preference preservation, bridge-reset transient-state clearing, onboarding busy-only repaint, backing-allocation zeroization, core zeroize-on-drop/types, fixed internal error text, live-toggle semantics + rollback for lockdown/auto-connect/LAN/IPv6/ad-block/conflict/bridge/exit-class, onboarding normalization/zeroization, settings labels/traffic/subscription/daemon formatting |
 
 Build/test in this worktree used `CARGO_HOME='C:\ch'` and
 `CARGO_TARGET_DIR='C:\ta-nymlite-w3'` from `nymlite-desktop/`.
@@ -356,8 +372,8 @@ Build/test in this worktree used `CARGO_HOME='C:\ch'` and
 - VPN mode and Bridge mode segmented controls update daemon state; Default
   exit class updates the daemon flags for automatic/country/region exits and
   shows "Currently overridden by a pinned or random exit." for random/pinned.
-- Account card shows status badge/plan text, Refresh spins and reloads
-  details, Copy shows "Copied" for ~1.5 s, Traffic formats GB values, and
+- Account card shows status badge/plan text, Refresh disables while working
+  and reloads details, Copy shows "Copied" for ~1.5 s, Traffic formats GB values, and
   Forget requires Confirm/Cancel before returning to Onboarding.
 - Onboarding appears when the daemon has no stored account; word counter and
   "A recovery phrase usually has 24 words." hint track input; Add account is

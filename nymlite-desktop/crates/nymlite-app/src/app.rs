@@ -132,6 +132,50 @@ struct PendingSetting {
     previous: SettingValue,
 }
 
+/// Phase 4 account/settings bookkeeping grouped into one `Default` struct to
+/// keep `app.rs` initializers and bridge-reset plumbing compact.
+#[derive(Default)]
+pub struct AccountBookkeeping {
+    pub account_id: Option<String>,
+    pub account_summary: Option<VpnAccountSummary>,
+    pub account_links: Option<ParsedAccountLinks>,
+    pub account_refreshing: bool,
+    pending_account_refresh: Option<RequestId>,
+    pending_account_state: Option<RequestId>,
+    pending_account_id: Option<RequestId>,
+    pending_account_summary: Option<RequestId>,
+    pending_account_links: Option<RequestId>,
+    account_details_requested: bool,
+    pub forget_busy: bool,
+    pending_forget: Option<RequestId>,
+    pending_settings: HashMap<RequestId, PendingSetting>,
+    pub settings_ui: SettingsUiState,
+    pub onboarding: OnboardingState,
+}
+
+impl AccountBookkeeping {
+    /// Clears in-flight bookkeeping after a daemon session ends/goes down.
+    fn reset_pending(&mut self) {
+        self.pending_settings.clear();
+        self.pending_account_refresh = None;
+        self.pending_account_state = None;
+        self.pending_account_id = None;
+        self.pending_account_summary = None;
+        self.pending_account_links = None;
+        self.account_refreshing = false;
+        self.forget_busy = false;
+        self.pending_forget = None;
+        self.account_details_requested = false;
+        self.onboarding.busy = false;
+        self.onboarding.pending = None;
+        self.onboarding.error = None;
+        self.settings_ui.confirm_forget = false;
+        if self.account_links.is_none() {
+            self.onboarding.links_requested = false;
+        }
+    }
+}
+
 const REFRESH_WATCHDOG: Duration = Duration::from_secs(30);
 
 /// In-flight top-bar Refresh: restores class flags, then selects a country
@@ -206,21 +250,7 @@ pub struct NymLiteApp {
     pending_recent: Option<(RequestId, TunnelType)>,
 
     // Settings and account (Phase 4)
-    pub account_id: Option<String>,
-    pub account_summary: Option<VpnAccountSummary>,
-    pub account_links: Option<ParsedAccountLinks>,
-    pub account_refreshing: bool,
-    pending_account_refresh: Option<RequestId>,
-    pending_account_state: Option<RequestId>,
-    pending_account_id: Option<RequestId>,
-    pending_account_summary: Option<RequestId>,
-    pending_account_links: Option<RequestId>,
-    account_details_requested: bool,
-    pub forget_busy: bool,
-    pending_forget: Option<RequestId>,
-    pending_settings: HashMap<RequestId, PendingSetting>,
-    pub settings_ui: SettingsUiState,
-    pub onboarding: OnboardingState,
+    pub account_ui: AccountBookkeeping,
 
     // Toasts
     pub notice: Option<Notice>,
@@ -331,21 +361,7 @@ impl NymLiteApp {
             pending_gateways: HashMap::new(),
             recent: None,
             pending_recent: None,
-            account_id: None,
-            account_summary: None,
-            account_links: None,
-            account_refreshing: false,
-            pending_account_refresh: None,
-            pending_account_state: None,
-            pending_account_id: None,
-            pending_account_summary: None,
-            pending_account_links: None,
-            account_details_requested: false,
-            forget_busy: false,
-            pending_forget: None,
-            pending_settings: HashMap::new(),
-            settings_ui: SettingsUiState::default(),
-            onboarding: OnboardingState::default(),
+            account_ui: AccountBookkeeping::default(),
             notice: None,
         }
     }
@@ -453,11 +469,11 @@ impl NymLiteApp {
                     let changed = self.account.as_ref() != Some(&state);
                     if changed {
                         if matches!(state, AccountControllerState::LoggedOut) {
-                            self.account_id = None;
-                            self.account_summary = None;
-                            self.onboarding.error = None;
+                            self.account_ui.account_id = None;
+                            self.account_ui.account_summary = None;
+                            self.account_ui.onboarding.error = None;
                         }
-                        self.account_details_requested = false;
+                        self.account_ui.account_details_requested = false;
                     }
                     self.account = Some(state);
                 }
@@ -502,21 +518,7 @@ impl NymLiteApp {
         self.pending_gateways.clear();
         self.gateways_loading.clear();
         self.pending_recent = None;
-        self.pending_settings.clear();
-        self.pending_account_refresh = None;
-        self.pending_account_state = None;
-        self.pending_account_id = None;
-        self.pending_account_summary = None;
-        self.pending_account_links = None;
-        self.account_refreshing = false;
-        self.forget_busy = false;
-        self.pending_forget = None;
-        self.account_details_requested = false;
-        self.onboarding.busy = false;
-        self.onboarding.pending = None;
-        if self.account_links.is_none() {
-            self.onboarding.links_requested = false;
-        }
+        self.account_ui.reset_pending();
     }
 
     fn cancel_refresh_state(&mut self) {
@@ -551,7 +553,22 @@ impl NymLiteApp {
     fn apply_config(&mut self, config: Box<VpnServiceConfig>) {
         let mode = VpnMode::from_config(&config);
         self.authoritative_two_hop = Some(config.enable_two_hop);
-        if nodes::exit_uses_class_filter(&config.exit_point) {
+        // Only adopt the daemon's class flags when both the previous and the
+        // incoming config govern class selection (automatic/country/region).
+        // Explicit/pinned/random exits keep the user's saved preference, and
+        // an explicit -> filtered transition must not clobber it with
+        // intermediate transient class flags.
+        let class_governs = nodes::exit_uses_class_filter(&config.exit_point);
+        let previous_governed = self
+            .config
+            .as_ref()
+            .is_none_or(|prev| nodes::exit_uses_class_filter(&prev.exit_point));
+        let class_change_pending = self
+            .account_ui
+            .pending_settings
+            .values()
+            .any(|pending| pending.field == SettingField::ExitClass);
+        if class_governs && previous_governed && !class_change_pending {
             self.exit_class_pref = nodes::exit_class_from_config(&config);
         }
         // A daemon config change invalidates any pending gateway-wait refresh.
@@ -619,6 +636,26 @@ impl NymLiteApp {
         command: &'static str,
         result: Result<CommandOutput, String>,
     ) {
+        // Route every Add account result through the onboarding error path even
+        // if a Daemon(Down) event cleared `onboarding.pending` first. Raw error
+        // text is never displayed or pushed as a generic toast.
+        if command == "Add account" {
+            let current = self.account_ui.onboarding.pending == Some(id);
+            if current {
+                self.account_ui.onboarding.pending = None;
+                self.account_ui.onboarding.busy = false;
+            }
+            match result {
+                Ok(_) => {
+                    self.account_ui.onboarding.error = None;
+                    self.request_account_details();
+                }
+                Err(err) => {
+                    self.account_ui.onboarding.error = Some(friendly_account_error(&err));
+                }
+            }
+            return;
+        }
         if self.pending_connect == Some(id) {
             self.pending_connect = None;
             self.busy_connect = false;
@@ -670,7 +707,7 @@ impl NymLiteApp {
             }
             return;
         }
-        if let Some(pending) = self.pending_settings.remove(&id) {
+        if let Some(pending) = self.account_ui.pending_settings.remove(&id) {
             if let Err(err) = result {
                 self.rollback_setting(pending.field, pending.previous);
                 let text = friendly_error(command, &err);
@@ -779,9 +816,9 @@ impl NymLiteApp {
             }
             return;
         }
-        if self.pending_account_refresh == Some(id) {
-            self.pending_account_refresh = None;
-            self.account_refreshing = false;
+        if self.account_ui.pending_account_refresh == Some(id) {
+            self.account_ui.pending_account_refresh = None;
+            self.account_ui.account_refreshing = false;
             match result {
                 Ok(_) => self.request_account_details(),
                 Err(err) => {
@@ -791,62 +828,61 @@ impl NymLiteApp {
             }
             return;
         }
-        if self.pending_account_state == Some(id) {
-            self.pending_account_state = None;
-            if let Ok(CommandOutput::AccountState(state)) = result {
-                if matches!(state, AccountControllerState::LoggedOut) {
-                    self.account_id = None;
-                    self.account_summary = None;
+        if self.account_ui.pending_account_state == Some(id) {
+            self.account_ui.pending_account_state = None;
+            match result {
+                Ok(CommandOutput::AccountState(state)) => {
+                    if matches!(state, AccountControllerState::LoggedOut) {
+                        self.account_ui.account_id = None;
+                        self.account_ui.account_summary = None;
+                    }
+                    self.account = Some(state);
                 }
-                self.account = Some(state);
+                Err(_) => self.account_ui.account_details_requested = false,
+                Ok(_) => {}
             }
             return;
         }
-        if self.pending_account_id == Some(id) {
-            self.pending_account_id = None;
-            if let Ok(CommandOutput::AccountId(id)) = result {
-                self.account_id = id;
+        if self.account_ui.pending_account_id == Some(id) {
+            self.account_ui.pending_account_id = None;
+            match result {
+                Ok(CommandOutput::AccountId(id)) => self.account_ui.account_id = id,
+                Err(_) => self.account_ui.account_details_requested = false,
+                Ok(_) => {}
             }
             return;
         }
-        if self.pending_account_summary == Some(id) {
-            self.pending_account_summary = None;
-            if let Ok(CommandOutput::AccountSummary(summary)) = result {
-                self.account_summary = summary;
+        if self.account_ui.pending_account_summary == Some(id) {
+            self.account_ui.pending_account_summary = None;
+            match result {
+                Ok(CommandOutput::AccountSummary(summary)) => {
+                    self.account_ui.account_summary = summary
+                }
+                Err(_) => self.account_ui.account_details_requested = false,
+                Ok(_) => {}
             }
             return;
         }
-        if self.pending_account_links == Some(id) {
-            self.pending_account_links = None;
+        if self.account_ui.pending_account_links == Some(id) {
+            self.account_ui.pending_account_links = None;
             if let Ok(CommandOutput::AccountLinks(links)) = result {
-                self.account_links = Some(links);
+                self.account_ui.account_links = Some(links);
             }
             return;
         }
-        if self.pending_forget == Some(id) {
-            self.pending_forget = None;
-            self.forget_busy = false;
+        if self.account_ui.pending_forget == Some(id) {
+            self.account_ui.pending_forget = None;
+            self.account_ui.forget_busy = false;
             match result {
                 Ok(_) => {
                     self.account = Some(AccountControllerState::LoggedOut);
-                    self.account_id = None;
-                    self.account_summary = None;
-                    self.account_details_requested = false;
+                    self.account_ui.account_id = None;
+                    self.account_ui.account_summary = None;
+                    self.account_ui.account_details_requested = false;
                 }
                 Err(err) => {
                     let text = friendly_error(command, &err);
                     self.push_notice(NoticeKind::Danger, text);
-                }
-            }
-            return;
-        }
-        if self.onboarding.pending == Some(id) {
-            self.onboarding.pending = None;
-            self.onboarding.busy = false;
-            match result {
-                Ok(_) => self.request_account_details(),
-                Err(err) => {
-                    self.onboarding.error = Some(friendly_account_error(&err));
                 }
             }
             return;
@@ -1014,7 +1050,7 @@ impl NymLiteApp {
                         _ => {}
                     }
                 }
-                self.pending_settings.insert(
+                self.account_ui.pending_settings.insert(
                     id,
                     PendingSetting {
                         field,
@@ -1070,7 +1106,7 @@ impl NymLiteApp {
                 if let Some(config) = self.config.as_mut() {
                     config.bridge_mode = mode;
                 }
-                self.pending_settings.insert(
+                self.account_ui.pending_settings.insert(
                     id,
                     PendingSetting {
                         field: SettingField::BridgeMode,
@@ -1113,7 +1149,7 @@ impl NymLiteApp {
                     config.residential_exit = pref == ExitClass::Residential;
                     config.datacenter_exit = pref == ExitClass::Datacenter;
                 }
-                self.pending_settings.insert(
+                self.account_ui.pending_settings.insert(
                     id,
                     PendingSetting {
                         field: SettingField::ExitClass,
@@ -1192,36 +1228,54 @@ impl NymLiteApp {
     // ── account actions (Phase 4) ───────────────────────────────────────────
 
     fn request_account_details(&mut self) {
-        self.account_details_requested = true;
-        if self.pending_account_state.is_none() {
-            self.pending_account_state = self
-                .bridge
-                .as_ref()
-                .and_then(|bridge| bridge.send(Command::GetAccountState));
+        if !matches!(self.daemon, Some(DaemonState::Ok(_))) {
+            return;
         }
-        if self.pending_account_id.is_none() {
-            self.pending_account_id = self
+        let mut queued = false;
+        if self.account_ui.pending_account_state.is_none() {
+            if let Some(id) = self
                 .bridge
                 .as_ref()
-                .and_then(|bridge| bridge.send(Command::GetAccountId));
+                .and_then(|bridge| bridge.send(Command::GetAccountState))
+            {
+                self.account_ui.pending_account_state = Some(id);
+                queued = true;
+            }
         }
-        if self.pending_account_summary.is_none() {
-            self.pending_account_summary = self
+        if self.account_ui.pending_account_id.is_none() {
+            if let Some(id) = self
                 .bridge
                 .as_ref()
-                .and_then(|bridge| bridge.send(Command::GetAccountSummary));
+                .and_then(|bridge| bridge.send(Command::GetAccountId))
+            {
+                self.account_ui.pending_account_id = Some(id);
+                queued = true;
+            }
+        }
+        if self.account_ui.pending_account_summary.is_none() {
+            if let Some(id) = self
+                .bridge
+                .as_ref()
+                .and_then(|bridge| bridge.send(Command::GetAccountSummary))
+            {
+                self.account_ui.pending_account_summary = Some(id);
+                queued = true;
+            }
+        }
+        if queued {
+            self.account_ui.account_details_requested = true;
         }
     }
 
     pub fn ensure_account_details(&mut self) {
-        if self.account_details_requested {
+        if self.account_ui.account_details_requested {
             return;
         }
         self.request_account_details();
     }
 
     pub fn ensure_account_links(&mut self) {
-        if self.account_links.is_some() || self.onboarding.links_requested {
+        if self.account_ui.account_links.is_some() || self.account_ui.onboarding.links_requested {
             return;
         }
         if let Some(id) = self
@@ -1229,13 +1283,13 @@ impl NymLiteApp {
             .as_ref()
             .and_then(|bridge| bridge.send(Command::GetAccountLinks))
         {
-            self.onboarding.links_requested = true;
-            self.pending_account_links = Some(id);
+            self.account_ui.onboarding.links_requested = true;
+            self.account_ui.pending_account_links = Some(id);
         }
     }
 
     pub fn refresh_account(&mut self) {
-        if self.account_refreshing {
+        if self.account_ui.account_refreshing {
             return;
         }
         let id = self
@@ -1244,8 +1298,8 @@ impl NymLiteApp {
             .and_then(|bridge| bridge.send(Command::RefreshAccount));
         match id {
             Some(id) => {
-                self.account_refreshing = true;
-                self.pending_account_refresh = Some(id);
+                self.account_ui.account_refreshing = true;
+                self.account_ui.pending_account_refresh = Some(id);
             }
             None => {
                 let text = friendly_error("Refresh account", "Bridge unavailable");
@@ -1256,18 +1310,18 @@ impl NymLiteApp {
     }
 
     pub fn forget_account(&mut self) {
-        if self.forget_busy {
+        if self.account_ui.forget_busy {
             return;
         }
-        self.settings_ui.confirm_forget = false;
+        self.account_ui.settings_ui.confirm_forget = false;
         let id = self
             .bridge
             .as_ref()
             .and_then(|bridge| bridge.send(Command::ForgetAccount));
         match id {
             Some(id) => {
-                self.forget_busy = true;
-                self.pending_forget = Some(id);
+                self.account_ui.forget_busy = true;
+                self.account_ui.pending_forget = Some(id);
             }
             None => {
                 let text = friendly_error("Forget device", "Bridge unavailable");
@@ -1282,22 +1336,24 @@ impl NymLiteApp {
     /// moved into a zeroize-on-drop `SecretMnemonic` that is never retained in
     /// app state, logged or persisted.
     pub fn submit_onboarding(&mut self) {
-        if self.onboarding.busy {
+        if self.account_ui.onboarding.busy {
             return;
         }
-        let Some(phrase) = self.onboarding.input.take_words() else {
-            self.onboarding.error = Some("Enter your 24-word recovery phrase.".to_owned());
+        let Some(phrase) = self.account_ui.onboarding.input.take_words() else {
+            self.account_ui.onboarding.error =
+                Some("Enter your 24-word recovery phrase.".to_owned());
             return;
         };
-        self.onboarding.error = None;
+        self.account_ui.onboarding.error = None;
         let command = Command::AddAccount(SecretMnemonic::new(phrase));
         match self.bridge.as_ref().and_then(|bridge| bridge.send(command)) {
             Some(id) => {
-                self.onboarding.busy = true;
-                self.onboarding.pending = Some(id);
+                self.account_ui.onboarding.busy = true;
+                self.account_ui.onboarding.pending = Some(id);
             }
             None => {
-                self.onboarding.error = Some("The VPN service is not reachable.".to_owned());
+                self.account_ui.onboarding.error =
+                    Some("The VPN service is not reachable.".to_owned());
                 self.mark_bridge_down("The VPN service bridge is not running.");
             }
         }
@@ -2002,6 +2058,7 @@ fn friendly_account_error(code: &str) -> String {
         "account-invalid-mnemonic" | "account-invalid-secret" => {
             "That recovery phrase is not valid. Check the words and try again.".to_owned()
         }
+        "account-rpc-failed" => "The VPN service is not reachable.".to_owned(),
         "existing-account" => "An account is already stored on this device.".to_owned(),
         "no-account-stored" => "No account is stored on this device yet.".to_owned(),
         "no-device-stored" => "No device is registered for this account yet.".to_owned(),
@@ -2100,7 +2157,7 @@ impl eframe::App for NymLiteApp {
         } else if self.status.pulse
             || self.busy_connect
             || (self.refresh_busy && self.refresh_watchdog.is_some())
-            || self.onboarding.busy
+            || self.account_ui.onboarding.busy
         {
             // Pulsing status states and in-flight button spinners repaint
             // ~20 fps; settled states don't. The Connect timer schedules its
@@ -2333,21 +2390,7 @@ mod tests {
             pending_gateways: HashMap::new(),
             recent: None,
             pending_recent: None,
-            account_id: None,
-            account_summary: None,
-            account_links: None,
-            account_refreshing: false,
-            pending_account_refresh: None,
-            pending_account_state: None,
-            pending_account_id: None,
-            pending_account_summary: None,
-            pending_account_links: None,
-            account_details_requested: false,
-            forget_busy: false,
-            pending_forget: None,
-            pending_settings: HashMap::new(),
-            settings_ui: SettingsUiState::default(),
-            onboarding: OnboardingState::default(),
+            account_ui: AccountBookkeeping::default(),
             notice: None,
         };
         (app, commands, events)
@@ -2624,6 +2667,10 @@ mod tests {
             "The VPN service is not reachable."
         );
         assert_eq!(
+            friendly_account_error("account-rpc-failed"),
+            "The VPN service is not reachable."
+        );
+        assert_eq!(
             friendly_account_error("Service offline"),
             "The VPN service is not reachable."
         );
@@ -2641,7 +2688,8 @@ mod tests {
     fn onboarding_submit_queues_phrase_and_clears_ui_buffer() {
         let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
         app.account = Some(AccountControllerState::LoggedOut);
-        app.onboarding
+        app.account_ui
+            .onboarding
             .input
             .as_mut_string()
             .push_str("  dummy  recovery\tphrase ");
@@ -2650,10 +2698,10 @@ mod tests {
         let request = commands.try_recv().expect("AddAccount queued");
         assert_eq!(request.command.label(), "Add account");
         assert!(matches!(&request.command, Command::AddAccount(_)));
-        assert!(app.onboarding.busy);
-        assert!(app.onboarding.pending == Some(request.id));
+        assert!(app.account_ui.onboarding.busy);
+        assert!(app.account_ui.onboarding.pending == Some(request.id));
         assert!(
-            app.onboarding.input.as_mut_string().is_empty(),
+            app.account_ui.onboarding.input.as_mut_string().is_empty(),
             "recovery phrase must be cleared from the editor after queueing"
         );
 
@@ -2664,11 +2712,188 @@ mod tests {
             "Add account",
             Err("account-invalid-mnemonic".to_owned()),
         );
-        assert!(!app.onboarding.busy);
+        assert!(!app.account_ui.onboarding.busy);
         assert_eq!(
-            app.onboarding.error.as_deref(),
+            app.account_ui.onboarding.error.as_deref(),
             Some("That recovery phrase is not valid. Check the words and try again.")
         );
-        assert!(!app.onboarding.error.as_deref().unwrap().contains("dummy"));
+        assert!(
+            !app.account_ui
+                .onboarding
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("dummy")
+        );
+    }
+
+    #[test]
+    fn add_account_error_after_daemon_down_routes_to_onboarding_not_toast() {
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
+        app.account = Some(AccountControllerState::LoggedOut);
+        app.account_ui
+            .onboarding
+            .input
+            .as_mut_string()
+            .push_str("dummy recovery phrase for ordering test");
+        app.submit_onboarding();
+        let request = commands.try_recv().expect("AddAccount queued");
+
+        // The Daemon(Down) event can clear pending bookkeeping before the
+        // offline rejection result for the queued Add account arrives.
+        events
+            .send(BridgeEvent::Daemon(DaemonState::Down(
+                "daemon went down".to_owned(),
+            )))
+            .unwrap();
+        app.pump_bridge();
+        assert!(app.account_ui.onboarding.pending.is_none());
+        assert!(!app.account_ui.onboarding.busy);
+
+        events
+            .send(BridgeEvent::CommandResult {
+                id: request.id,
+                command: "Add account",
+                result: Err("Service offline".to_owned()),
+            })
+            .unwrap();
+        app.pump_bridge();
+        assert_eq!(
+            app.account_ui.onboarding.error.as_deref(),
+            Some("The VPN service is not reachable.")
+        );
+        assert!(
+            app.notice.is_none(),
+            "Add account errors must not become generic toasts"
+        );
+
+        // Even a synthetic raw error carrying a phrase is mapped to fixed text.
+        let raw = "raw store_account error with dummy recovery phrase".to_owned();
+        events
+            .send(BridgeEvent::CommandResult {
+                id: request.id + 100,
+                command: "Add account",
+                result: Err(raw),
+            })
+            .unwrap();
+        app.pump_bridge();
+        assert_eq!(
+            app.account_ui.onboarding.error.as_deref(),
+            Some("Something went wrong.")
+        );
+        assert!(
+            !app.account_ui
+                .onboarding
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("dummy")
+        );
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn bridge_reset_clears_transient_account_and_onboarding_state() {
+        let (mut app, _commands, events) = test_app(VpnServiceConfig::default());
+        app.account_ui.settings_ui.confirm_forget = true;
+        app.account_ui.onboarding.busy = true;
+        app.account_ui.onboarding.pending = Some(42);
+        app.account_ui.onboarding.error = Some("previous error".to_owned());
+
+        events
+            .send(BridgeEvent::Daemon(DaemonState::Down(
+                "daemon went down".to_owned(),
+            )))
+            .unwrap();
+        app.pump_bridge();
+
+        assert!(!app.account_ui.settings_ui.confirm_forget);
+        assert!(!app.account_ui.onboarding.busy);
+        assert!(app.account_ui.onboarding.pending.is_none());
+        assert!(app.account_ui.onboarding.error.is_none());
+    }
+
+    #[test]
+    fn ensure_account_details_tracks_queued_requests_and_clears_on_failure() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.ensure_account_details();
+        assert!(app.account_ui.account_details_requested);
+        let state = commands.try_recv().expect("GetAccountState queued");
+        assert!(matches!(state.command, Command::GetAccountState));
+        let id_req = commands.try_recv().expect("GetAccountId queued");
+        assert!(matches!(id_req.command, Command::GetAccountId));
+        let summary = commands.try_recv().expect("GetAccountSummary queued");
+        assert!(matches!(summary.command, Command::GetAccountSummary));
+        assert!(commands.try_recv().is_err());
+
+        // A failed detail RPC clears the guard so the caller can retry.
+        app.handle_command_result(id_req.id, "Load account ID", Err("boom".to_owned()));
+        assert!(!app.account_ui.account_details_requested);
+        app.ensure_account_details();
+        let retry = commands.try_recv().expect("GetAccountId retried");
+        assert!(matches!(retry.command, Command::GetAccountId));
+        assert!(commands.try_recv().is_err());
+        assert!(app.account_ui.account_details_requested);
+
+        // Nothing is queued (and the guard stays false) while offline.
+        app.daemon = Some(DaemonState::Down("offline".to_owned()));
+        app.account_ui.reset_pending();
+        app.ensure_account_details();
+        assert!(!app.account_ui.account_details_requested);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn config_events_preserve_saved_exit_class_while_explicit_or_transitioning() {
+        let (mut app, _commands, events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Residential;
+
+        let mut explicit = VpnServiceConfig::default();
+        explicit.exit_point = ExitPoint::Random;
+        explicit.residential_exit = false;
+        explicit.datacenter_exit = false;
+        events
+            .send(BridgeEvent::Config(Box::new(explicit.clone())))
+            .unwrap();
+        app.pump_bridge();
+        assert_eq!(
+            app.exit_class_pref,
+            ExitClass::Residential,
+            "random/pinned config events must preserve the saved pref"
+        );
+
+        // Returning from an explicit exit to a filtered one must not clobber
+        // the saved pref with intermediate transient class flags.
+        let mut automatic = VpnServiceConfig::default();
+        automatic.exit_point = ExitPoint::Auto {
+            exclude_entry_point_country: false,
+            exclude_user_country: false,
+        };
+        automatic.residential_exit = false;
+        automatic.datacenter_exit = false;
+        events
+            .send(BridgeEvent::Config(Box::new(automatic)))
+            .unwrap();
+        app.pump_bridge();
+        assert_eq!(app.exit_class_pref, ExitClass::Residential);
+    }
+
+    #[test]
+    fn config_event_with_automatic_exit_updates_exit_class_pref() {
+        let (mut app, _commands, events) = test_app(VpnServiceConfig::default());
+        app.exit_class_pref = ExitClass::Any;
+
+        let mut automatic = VpnServiceConfig::default();
+        automatic.exit_point = ExitPoint::Auto {
+            exclude_entry_point_country: false,
+            exclude_user_country: false,
+        };
+        automatic.residential_exit = true;
+        automatic.datacenter_exit = false;
+        events
+            .send(BridgeEvent::Config(Box::new(automatic)))
+            .unwrap();
+        app.pump_bridge();
+        assert_eq!(app.exit_class_pref, ExitClass::Residential);
     }
 }

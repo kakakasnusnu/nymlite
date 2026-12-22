@@ -92,11 +92,11 @@ enum Action {
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
     app.ensure_account_details();
 
-    if let Some(until) = app.settings_ui.copy_until
+    if let Some(until) = app.account_ui.settings_ui.copy_until
         && Instant::now() >= until
     {
-        app.settings_ui.copy_label = "Copy";
-        app.settings_ui.copy_until = None;
+        app.account_ui.settings_ui.copy_label = "Copy";
+        app.account_ui.settings_ui.copy_until = None;
     }
 
     let Some(config) = app.config.as_ref().map(|config| config.as_ref().clone()) else {
@@ -107,13 +107,13 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
     let snapshot = Snapshot {
         config,
         account_state: app.account.clone(),
-        account_id: app.account_id.clone(),
-        account_summary: app.account_summary.clone(),
+        account_id: app.account_ui.account_id.clone(),
+        account_summary: app.account_ui.account_summary.clone(),
         exit_class_pref: app.exit_class_pref,
-        account_refreshing: app.account_refreshing,
-        forget_busy: app.forget_busy,
-        confirm_forget: app.settings_ui.confirm_forget,
-        copy_label: app.settings_ui.copy_label,
+        account_refreshing: app.account_ui.account_refreshing,
+        forget_busy: app.account_ui.forget_busy,
+        confirm_forget: app.account_ui.settings_ui.confirm_forget,
+        copy_label: app.account_ui.settings_ui.copy_label,
         daemon: app.daemon.clone(),
     };
     let mut actions: Vec<Action> = Vec::new();
@@ -153,22 +153,22 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
             Action::RefreshAccount => app.refresh_account(),
             Action::CopyAccountId(text) => {
                 ctx.copy_text(text);
-                app.settings_ui.copy_label = "Copied";
-                app.settings_ui.copy_until = Some(Instant::now() + COPY_FEEDBACK);
+                app.account_ui.settings_ui.copy_label = "Copied";
+                app.account_ui.settings_ui.copy_until = Some(Instant::now() + COPY_FEEDBACK);
             }
-            Action::StartForget => app.settings_ui.confirm_forget = true,
+            Action::StartForget => app.account_ui.settings_ui.confirm_forget = true,
             Action::ConfirmForget => app.forget_account(),
-            Action::CancelForget => app.settings_ui.confirm_forget = false,
+            Action::CancelForget => app.account_ui.settings_ui.confirm_forget = false,
         }
     }
 
-    if let Some(until) = app.settings_ui.copy_until {
+    if let Some(until) = app.account_ui.settings_ui.copy_until {
         let now = Instant::now();
         if until > now {
             ctx.request_repaint_after(until - now);
         } else {
-            app.settings_ui.copy_label = "Copy";
-            app.settings_ui.copy_until = None;
+            app.account_ui.settings_ui.copy_label = "Copy";
+            app.account_ui.settings_ui.copy_until = None;
         }
     }
 }
@@ -891,15 +891,11 @@ fn account_error_text(reason: &AccountControllerErrorStateReason) -> String {
         AccountControllerErrorStateReason::MaxDeviceReached => {
             "This account has reached its device limit.".to_owned()
         }
-        AccountControllerErrorStateReason::Storage { context, details } => {
-            format!("Account storage error: {context} ({details})")
-        }
-        AccountControllerErrorStateReason::ApiFailure { context, details } => {
-            format!("Account sync failed: {context} ({details})")
-        }
-        AccountControllerErrorStateReason::Internal { context, details } => {
-            format!("Account error: {context} ({details})")
-        }
+        // Match legacy `friendlyError` for internal-key backend errors: show
+        // fixed text instead of raw context/details.
+        AccountControllerErrorStateReason::Storage { .. }
+        | AccountControllerErrorStateReason::ApiFailure { .. }
+        | AccountControllerErrorStateReason::Internal { .. } => "Something went wrong.".to_owned(),
     }
 }
 
@@ -1056,6 +1052,28 @@ mod tests {
                 BadgeTone::Danger
             )
         );
+    }
+
+    #[test]
+    fn internal_account_errors_use_fixed_text_without_daemon_details() {
+        for reason in [
+            AccountControllerErrorStateReason::Storage {
+                context: "dummy storage context".to_owned(),
+                details: "dummy storage details".to_owned(),
+            },
+            AccountControllerErrorStateReason::ApiFailure {
+                context: "dummy api context".to_owned(),
+                details: "dummy api details".to_owned(),
+            },
+            AccountControllerErrorStateReason::Internal {
+                context: "dummy internal context".to_owned(),
+                details: "dummy internal details".to_owned(),
+            },
+        ] {
+            let text = account_error_text(&reason);
+            assert_eq!(text, "Something went wrong.");
+            assert!(!text.contains("dummy"));
+        }
     }
 
     #[test]

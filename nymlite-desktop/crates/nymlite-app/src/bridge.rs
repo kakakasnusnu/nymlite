@@ -80,6 +80,11 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// so the supervisor reconnects instead of wedging the bridge loop.
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Fixed error code for any non-account-detail failure from `store_account`.
+/// Raw RPC/transport errors are never forwarded because they may echo request
+/// contents into traces, events or notices.
+pub const ACCOUNT_RPC_FAILED_CODE: &str = "account-rpc-failed";
+
 /// SemVer requirement baked in from `vpnd_compat.toml` by `build.rs`.
 const VPND_COMPAT_REQ: Option<&str> = option_env!("VPND_COMPAT_REQ");
 
@@ -374,6 +379,8 @@ struct Emitter {
     tx: Sender<BridgeEvent>,
     ctx: egui::Context,
     trace: bool,
+    #[cfg(test)]
+    trace_log: Option<Arc<std::sync::Mutex<Vec<String>>>>,
 }
 
 impl Emitter {
@@ -387,6 +394,10 @@ impl Emitter {
     }
 
     fn trace(&self, args: std::fmt::Arguments<'_>) {
+        #[cfg(test)]
+        if let Some(log) = &self.trace_log {
+            log.lock().unwrap().push(args.to_string());
+        }
         if self.trace {
             println!("[bridge] {args}");
         }
@@ -441,7 +452,13 @@ async fn supervise(
     retry: Arc<Notify>,
     trace: bool,
 ) {
-    let emit = Emitter { tx, ctx, trace };
+    let emit = Emitter {
+        tx,
+        ctx,
+        trace,
+        #[cfg(test)]
+        trace_log: None,
+    };
 
     loop {
         match connect_client(&emit).await {
@@ -666,12 +683,13 @@ impl SessionClient for RpcClient {
     }
 
     async fn store_account(&mut self, request: StoreAccountRequest) -> Result<(), String> {
+        // Never forward raw daemon or transport error details from account
+        // commands: a recovery phrase must not be able to leak into logs,
+        // events or UI state. Every failure maps to a fixed non-secret code.
         let response = RpcClient::store_account(self, request)
             .await
-            .map_err(rpc_error)?;
+            .map_err(|_err| ACCOUNT_RPC_FAILED_CODE.to_owned())?;
         match response.error {
-            // Never forward raw daemon error details from account commands: a
-            // recovery phrase must not be able to leak into logs or UI state.
             Some(error) => Err(account_error_code(&error).to_owned()),
             None => Ok(()),
         }
@@ -1166,14 +1184,18 @@ async fn execute_command<C: SessionClient>(
         .await
         .map(|()| CommandOutput::Unit),
         Command::AddAccount(secret) => {
-            let mnemonic = secret.into_inner();
-            rpc_timeout(
-                timeout,
-                "add account",
-                client.store_account(StoreAccountRequest::Vpn { mnemonic }),
-            )
-            .await
-            .map(|()| CommandOutput::Unit)
+            let request = StoreAccountRequest::Vpn {
+                mnemonic: secret.into_inner(),
+            };
+            match rpc_timeout(timeout, "add account", client.store_account(request)).await {
+                Ok(()) => Ok(CommandOutput::Unit),
+                Err(CommandFailure::Timeout(what)) => Err(CommandFailure::Timeout(what)),
+                // Sanitize even if a client implementation returns a raw
+                // error string: nothing secret may reach trace/events/toasts.
+                Err(CommandFailure::Rpc(_)) => {
+                    Err(CommandFailure::Rpc(ACCOUNT_RPC_FAILED_CODE.to_owned()))
+                }
+            }
         }
         Command::ForgetAccount => rpc_timeout(timeout, "forget device", client.forget_account())
             .await
@@ -1376,6 +1398,8 @@ mod tests {
         hang_config: bool,
         fail_tunnel: bool,
         fail_account: bool,
+        store_account_error: Option<String>,
+        store_account_hang: bool,
         calls: Arc<Mutex<Vec<String>>>,
         block_next: Arc<AtomicBool>,
         started: Arc<Notify>,
@@ -1404,6 +1428,8 @@ mod tests {
                     hang_config: false,
                     fail_tunnel: false,
                     fail_account: false,
+                    store_account_error: None,
+                    store_account_hang: false,
                     calls: Arc::clone(&calls),
                     block_next: Arc::clone(&block),
                     started: Arc::clone(&started),
@@ -1561,9 +1587,16 @@ mod tests {
         }
 
         async fn store_account(&mut self, request: StoreAccountRequest) -> Result<(), String> {
+            if self.store_account_hang {
+                std::future::pending::<()>().await;
+            }
             // Deliberately ignore the request contents: tests only record the
             // RPC method name, never the recovery phrase.
             drop(request);
+            if let Some(error) = self.store_account_error.clone() {
+                self.record("store_account").await;
+                return Err(error);
+            }
             self.record("store_account").await;
             Ok(())
         }
@@ -1610,8 +1643,24 @@ mod tests {
                 tx,
                 ctx: egui::Context::default(),
                 trace: false,
+                trace_log: None,
             },
             rx,
+        )
+    }
+
+    fn test_emitter_with_trace_log() -> (Emitter, Receiver<BridgeEvent>, Arc<Mutex<Vec<String>>>) {
+        let (tx, rx) = mpsc::channel();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        (
+            Emitter {
+                tx,
+                ctx: egui::Context::default(),
+                trace: true,
+                trace_log: Some(Arc::clone(&log)),
+            },
+            rx,
+            log,
         )
     }
 
@@ -2002,6 +2051,140 @@ mod tests {
             drop(ev_tx);
             drop(cmd_tx);
             let _ = tokio::time::timeout(Duration::from_secs(1), &mut session).await;
+        });
+    }
+
+    #[test]
+    fn raw_store_account_error_is_sanitized_before_trace_and_events() {
+        test_runtime().block_on(async {
+            let (emit, ui_rx, trace_log) = test_emitter_with_trace_log();
+            let (cmd_tx, mut cmd_rx) = unbounded_channel();
+            let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, _calls, _block, _started, _gate) = FakeClient::new(ev_rx, false);
+            let phrase = "dummy secret phrase in synthetic store error";
+            fake.store_account_error = Some(format!("raw store_account error: {phrase}"));
+
+            let session = run_session(&emit, &mut cmd_rx, fake, Duration::from_millis(500));
+            tokio::pin!(session);
+            cmd_tx
+                .send(Outgoing {
+                    id: 1,
+                    command: Command::AddAccount(SecretMnemonic::new(phrase.to_owned())),
+                })
+                .unwrap();
+
+            let mut received = Vec::new();
+            drive_until(&mut session, || {
+                received.extend(ui_rx.try_iter());
+                received.iter().any(|event| {
+                    matches!(
+                        event,
+                        BridgeEvent::CommandResult {
+                            id: 1,
+                            result: Err(_),
+                            ..
+                        }
+                    )
+                })
+            })
+            .await;
+
+            let result = received
+                .iter()
+                .find_map(|event| match event {
+                    BridgeEvent::CommandResult {
+                        id: 1,
+                        result: Err(err),
+                        ..
+                    } => Some(err),
+                    _ => None,
+                })
+                .expect("sanitized error result");
+            assert_eq!(result, ACCOUNT_RPC_FAILED_CODE);
+            assert!(!result.contains(phrase));
+            for event in &received {
+                let debug = format!("{event:?}");
+                assert!(
+                    !debug.contains(phrase),
+                    "raw phrase leaked into bridge event: {debug}"
+                );
+            }
+            let trace = trace_log.lock().unwrap().clone();
+            assert!(
+                trace
+                    .iter()
+                    .any(|line| line.contains(ACCOUNT_RPC_FAILED_CODE)),
+                "sanitized failure should still be traceable: {trace:?}"
+            );
+            for line in &trace {
+                assert!(
+                    !line.contains(phrase),
+                    "raw phrase leaked into bridge trace: {line}"
+                );
+            }
+
+            drop(ev_tx);
+            drop(cmd_tx);
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut session).await;
+        });
+    }
+
+    #[test]
+    fn add_account_timeout_tears_down_session_without_leaking_phrase() {
+        test_runtime().block_on(async {
+            let (emit, ui_rx, trace_log) = test_emitter_with_trace_log();
+            let (cmd_tx, mut cmd_rx) = unbounded_channel();
+            let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, _calls, _block, _started, _gate) = FakeClient::new(ev_rx, false);
+            fake.store_account_hang = true;
+            let phrase = "dummy phrase held across add-account timeout";
+
+            let session = run_session(&emit, &mut cmd_rx, fake, Duration::from_millis(50));
+            tokio::pin!(session);
+            cmd_tx
+                .send(Outgoing {
+                    id: 1,
+                    command: Command::AddAccount(SecretMnemonic::new(phrase.to_owned())),
+                })
+                .unwrap();
+
+            let end = tokio::time::timeout(Duration::from_secs(2), &mut session)
+                .await
+                .expect("hung add-account RPC must time out");
+            assert_eq!(end, SessionEnd::Reconnect);
+
+            let events: Vec<BridgeEvent> = ui_rx.try_iter().collect();
+            let mut saw_timeout = false;
+            for event in &events {
+                if let BridgeEvent::CommandResult {
+                    id: 1,
+                    result: Err(err),
+                    ..
+                } = event
+                {
+                    assert_eq!(err, "Request timed out");
+                    saw_timeout = true;
+                }
+                let debug = format!("{event:?}");
+                assert!(
+                    !debug.contains(phrase),
+                    "raw phrase leaked into timeout event: {debug}"
+                );
+            }
+            assert!(saw_timeout, "timeout must report a command result");
+            let trace = trace_log.lock().unwrap().clone();
+            assert!(
+                trace
+                    .iter()
+                    .any(|line| line.contains("add account timed out")),
+                "timeout should be trace-visible: {trace:?}"
+            );
+            for line in &trace {
+                assert!(
+                    !line.contains(phrase),
+                    "raw phrase leaked into timeout trace: {line}"
+                );
+            }
         });
     }
 

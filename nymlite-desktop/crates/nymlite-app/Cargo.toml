@@ -19,7 +19,6 @@ egui = "0.32"
 png = "0.18"
 semver = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
-time = "0.3"
 tokio-stream = "0.1"
 zeroize = "1.9"
 
@@ -28,3 +27,6 @@ nym-vpn-lib-types = { path = "../../../nym-vpn-core/crates/nym-vpn-lib-types" }
 nym-vpn-proto = { path = "../../../nym-vpn-core/crates/nym-vpn-proto", features = [
     "rpc_client",
 ] }
+
+[dev-dependencies]
+time = "0.3"

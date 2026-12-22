@@ -499,6 +499,10 @@ impl RpcClient {
         &mut self,
         store_request: StoreAccountRequest,
     ) -> Result<AccountCommandResponse> {
+        // `store_request` zeroizes its mnemonic on drop (after conversion
+        // below). The proto request zeroizes its mnemonic in its Drop impl
+        // when tonic releases it after completion, failure, cancellation or
+        // panic, so no plain phrase copy outlives the RPC path here.
         let request = proto::StoreAccountRequest::from(store_request);
         let response = self
             .0

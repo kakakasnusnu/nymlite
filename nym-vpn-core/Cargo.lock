@@ -8155,6 +8155,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "zeroize",
 ]
 
 [[package]]
