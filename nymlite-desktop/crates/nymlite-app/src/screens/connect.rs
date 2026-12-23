@@ -1,9 +1,9 @@
 //! Connect screen, ported from `nym-vpn-app/src/screens/Connect.tsx`.
 //!
 //! Layout follows the legacy CSS:
-//! - a map stage (`connect-stage`) framing the entry/exit markers with
-//!   `view_for_points`, the dashed route arc and clickable entry/exit pins,
-//!   plus the Phase 0 map pan/zoom/double-click/keyboard interactions;
+//! - a static map stage (`connect-stage`) framing the entry/exit markers with
+//!   `view_for_points`, a dashed route arc and clickable entry/exit pins
+//!   (pan/zoom/fit interaction belongs only to the Locations map);
 //! - a centred glass card (`connect-card`, 740 px max) docked over the bottom
 //!   of the stage with live status, progress/error, entry/exit route cards,
 //!   the Connect/Disconnect action and the WireGuard/Mixnet segmented mode
@@ -18,12 +18,12 @@
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Id, Painter, PointerButton, Pos2, Rect, Sense,
-    Shadow, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Sense, Shadow,
+    Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use nym_vpn_lib_types::{EntryPoint, EstablishConnectionState, Gateway, TunnelState};
 
-use crate::app::{AnimTarget, NymLiteApp, RouteKey};
+use crate::app::{NymLiteApp, RouteKey};
 use crate::bridge::ExitClass;
 use crate::flags::FlagAtlas;
 use crate::icons::{Icon, paint_icon};
@@ -53,6 +53,11 @@ const MODE_MARGIN: f32 = 12.0;
 const MODE_RULE_AND_PAD: f32 = 12.0; // 1px border + 11px padding-top
 const ERROR_MARGIN: f32 = 10.0;
 const ERROR_STRONG: &str = "Could not establish the tunnel.";
+/// Gap kept around each marker centre: the dashed route starts and ends
+/// outside the pin's halo, so no isolated leading dash reads as a stray stem
+/// between the marker and its circle.
+const ROUTE_MARKER_CLEARANCE: f32 = 12.0;
+const CONNECT_MAP_ID: &str = "connect-map";
 const MAP_HINT: &str =
     "Pick an entry and exit location — or connect and the map will show the route chosen for you.";
 const MODE_OPTIONS: [&str; 2] = ["WireGuard", "Mixnet"];
@@ -168,7 +173,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     };
 
     // Route key: when entry/exit markers change, frame them like the legacy
-    // connect map; manual pan/zoom is kept while the route is unchanged.
+    // connect map. The Connect map is static (no manual pan/zoom); Locations
+    // owns those interactions.
     let route_key: RouteKey = (
         snap.entry_marker.as_ref().map(|m| (m.lat, m.lon, m.ghost)),
         snap.exit_marker.as_ref().map(|m| (m.lat, m.lon, m.ghost)),
@@ -184,7 +190,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         let from = app.connect_view.unwrap_or_else(MapView::full);
         app.animate_connect_to(from, target_view, now);
     }
-    let mut view = app.connect_view.unwrap_or(target_view);
+    let view = app.connect_view.unwrap_or(target_view);
 
     let mut picked_hop: Option<Hop> = None;
     let mut picked_mode: Option<VpnMode> = None;
@@ -248,8 +254,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             let map_rect = Rect::from_center_size(map_center, vec2(map_w, map_h));
             let map_ok = map_rect.width() > 1.0 && map_rect.height() > 1.0;
 
-            // Baseline marker positions for hit-testing this frame.
-            let (entry_hit, exit_hit) = markers_screen_points(
+            // Baseline marker positions for hit-testing and painting.
+            let (entry_pos, exit_pos) = markers_screen_points(
                 map_rect,
                 view,
                 snap.entry_marker.as_ref(),
@@ -257,11 +263,11 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             );
             let pointer_near_marker = |pos: Pos2| {
                 let near = |m: Option<Pos2>| m.is_some_and(|p| p.distance(pos) <= 18.0);
-                near(entry_hit) || near(exit_hit)
+                near(entry_pos) || near(exit_pos)
             };
 
             let map_response = if map_ok {
-                Some(ui.interact(map_rect, Id::new("connect-map"), Sense::click_and_drag()))
+                Some(ui.interact(map_rect, Id::new(CONNECT_MAP_ID), connect_map_sense()))
             } else {
                 None
             };
@@ -297,93 +303,14 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 app.selected = app.world.country_at(fit.to_map(pos, view, map_rect));
             }
 
-            // Wheel zoom at cursor, drag pan and double-click zoom (Phase 0
-            // map interactions remain available on the Connect map).
-            if map_ok && let Some(resp) = map_response.as_ref() {
-                let over_map = resp.hovered() && pointer.is_some_and(|p| !card_rect.contains(p));
-                let fit = view.fit(map_rect);
-                if over_map {
-                    let scroll = ui.input(|i| i.raw_scroll_delta.y);
-                    if scroll.abs() > 0.01
-                        && let Some(pos) = pointer
-                    {
-                        let (fx, fy) = fit.fraction(pos, map_rect);
-                        let factor = (scroll * 0.0018).exp().clamp(0.5, 2.0);
-                        view = view.zoom_at(factor, fx, fy);
-                        set_connect_view_now(app, view);
-                    }
-                }
-                if resp.dragged_by(PointerButton::Primary) {
-                    let delta = ui.input(|i| i.pointer.delta());
-                    if fit.content.x > 0.0 && fit.content.y > 0.0 {
-                        let dx = delta.x / fit.content.x * view.width;
-                        let dy = delta.y / fit.content.y * view.height;
-                        view = view.pan_by(-dx, -dy);
-                        set_connect_view_now(app, view);
-                    }
-                }
-                if resp.double_clicked()
-                    && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-                {
-                    let (fx, fy) = fit.fraction(pos, map_rect);
-                    let target = view.zoom_at(1.8, fx, fy);
-                    app.animate_connect_to(view, target, now);
-                }
+            // Escape clears the country selection. Pan, zoom, double-click,
+            // +/-/0 and arrow shortcuts are intentionally absent here: the
+            // Connect map only auto-frames the entry/exit route.
+            if ctx.memory(|m| m.focused().is_none())
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                app.selected = None;
             }
-
-            // Keyboard navigation (skipped while a text widget has focus).
-            if ctx.memory(|m| m.focused().is_none()) {
-                let (plus, minus, home, left, right, up, down, escape) = ctx.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
-                        i.key_pressed(egui::Key::Minus),
-                        i.key_pressed(egui::Key::Num0),
-                        i.key_pressed(egui::Key::ArrowLeft),
-                        i.key_pressed(egui::Key::ArrowRight),
-                        i.key_pressed(egui::Key::ArrowUp),
-                        i.key_pressed(egui::Key::ArrowDown),
-                        i.key_pressed(egui::Key::Escape),
-                    )
-                });
-                if plus {
-                    let target = view.zoom_at(1.4, 0.5, 0.5);
-                    app.animate_connect_to(view, target, now);
-                }
-                if minus {
-                    let target = view.zoom_at(1.0 / 1.4, 0.5, 0.5);
-                    app.animate_connect_to(view, target, now);
-                }
-                if home {
-                    app.animate_connect_to(view, MapView::full(), now);
-                }
-                if left {
-                    view = view.pan_by(-view.width * 0.12, 0.0);
-                    set_connect_view_now(app, view);
-                }
-                if right {
-                    view = view.pan_by(view.width * 0.12, 0.0);
-                    set_connect_view_now(app, view);
-                }
-                if up {
-                    view = view.pan_by(0.0, -view.height * 0.12);
-                    set_connect_view_now(app, view);
-                }
-                if down {
-                    view = view.pan_by(0.0, view.height * 0.12);
-                    set_connect_view_now(app, view);
-                }
-                if escape {
-                    app.selected = None;
-                }
-            }
-
-            // Recompute marker positions after any same-frame view change.
-            let (entry_pos, exit_pos) = markers_screen_points(
-                map_rect,
-                view,
-                snap.entry_marker.as_ref(),
-                snap.exit_marker.as_ref(),
-            );
 
             // Draw the world, route arc and markers.
             if map_ok {
@@ -418,10 +345,10 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             // ── dock card ──────────────────────────────────────────────────
             painter.add(
                 Shadow {
-                    offset: [0, 12],
-                    blur: 24,
+                    offset: [0, 22],
+                    blur: 60,
                     spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 128),
                 }
                 .as_shape(card_rect, CornerRadius::same(theme::RADIUS_CARD)),
             );
@@ -668,13 +595,10 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     }
 }
 
-fn set_connect_view_now(app: &mut NymLiteApp, view: MapView) {
-    app.connect_view = Some(view.clamp());
-    if let Some(anim) = app.anim
-        && anim.target == AnimTarget::Connect
-    {
-        app.anim = None;
-    }
+/// The Connect map surface only accepts clicks (country focus) and hover
+/// (selection/tooltip); pan and zoom input must never be wired here.
+fn connect_map_sense() -> Sense {
+    Sense::click()
 }
 
 /// Soft radial page glow matching the legacy `radial-gradient(...) transparent
@@ -762,13 +686,22 @@ fn markers_screen_points(
     (entry_pct.map(to_screen), exit_pct.map(to_screen))
 }
 
-/// Dashed, gradient route arc with the legacy `route-flow` dash animation
-/// while connected.
-fn paint_route_arc(painter: &Painter, from: Pos2, to: Pos2, map_rect: Rect, live: bool, now: f64) {
+/// Builds the dashed route segments between `from` and `to`. The curve is
+/// trimmed by [`ROUTE_MARKER_CLEARANCE`] at both ends and the dash pattern is
+/// anchored to the trimmed arc, so the first/last dash is always a full 2 px
+/// dash well clear of the marker's dot/halo (no isolated leading dash reading
+/// like a stray stem between the marker and its circle).
+fn route_dash_segments(
+    from: Pos2,
+    to: Pos2,
+    map_rect: Rect,
+    live: bool,
+    now: f64,
+) -> Vec<(Pos2, Pos2, f32)> {
     let w = map_rect.width();
     let h = map_rect.height();
     if w <= 0.0 || h <= 0.0 {
-        return;
+        return Vec::new();
     }
     let x1 = (from.x - map_rect.left()) / w * 100.0;
     let y1 = (from.y - map_rect.top()) / h * 100.0;
@@ -805,8 +738,9 @@ fn paint_route_arc(painter: &Painter, from: Pos2, to: Pos2, map_rect: Rect, live
         total += pair[0].distance(pair[1]);
         lengths.push(total);
     }
-    if total <= 0.0 {
-        return;
+    let visible_end = total - ROUTE_MARKER_CLEARANCE;
+    if visible_end <= ROUTE_MARKER_CLEARANCE {
+        return Vec::new();
     }
 
     // CSS route-flow: stroke-dashoffset -16 over 1.1s with a 2/6 dash pattern.
@@ -815,16 +749,34 @@ fn paint_route_arc(painter: &Painter, from: Pos2, to: Pos2, map_rect: Rect, live
     } else {
         0.0
     };
+    let mut dashes = Vec::new();
     for i in 0..steps {
         let s0 = lengths[i];
         let s1 = lengths[i + 1];
         let mid = (s0 + s1) * 0.5;
-        let dash_pos = (mid - phase).rem_euclid(8.0);
-        if dash_pos < 2.0 {
+        let rel = mid - ROUTE_MARKER_CLEARANCE - phase;
+        let dash_start = ROUTE_MARKER_CLEARANCE + phase + (rel / 8.0).floor() * 8.0;
+        let dash_end = dash_start + 2.0;
+        if s0 >= ROUTE_MARKER_CLEARANCE
+            && s1 <= visible_end
+            && dash_start >= ROUTE_MARKER_CLEARANCE
+            && dash_end <= visible_end
+            && mid >= dash_start
+            && mid < dash_end
+        {
             let t = (mid / total).clamp(0.0, 1.0);
-            let color = gradient_color(t);
-            painter.line_segment([pts[i], pts[i + 1]], Stroke::new(2.0_f32, color));
+            dashes.push((pts[i], pts[i + 1], t));
         }
+    }
+    dashes
+}
+
+/// Dashed, gradient route arc with the legacy `route-flow` dash animation
+/// while connected.
+fn paint_route_arc(painter: &Painter, from: Pos2, to: Pos2, map_rect: Rect, live: bool, now: f64) {
+    for (a, b, t) in route_dash_segments(from, to, map_rect, live, now) {
+        let color = gradient_color(t);
+        painter.line_segment([a, b], Stroke::new(2.0_f32, color));
     }
 }
 
@@ -845,6 +797,9 @@ fn gradient_color(t: f32) -> Color32 {
 }
 
 /// Paints a clickable entry/exit pin. Returns true when clicked.
+/// Deliberately paints only the marker halo and concentric circle rings: no
+/// pin glyph or connector/stem line is drawn between the icon slot and the
+/// dot (the only line on the Connect map is the entry<->exit route arc).
 fn paint_marker(ui: &Ui, painter: &Painter, center: Pos2, hop: Hop, ghost: bool) -> bool {
     let rect = Rect::from_center_size(center, vec2(30.0, 30.0));
     let response = ui.interact(
@@ -1167,5 +1122,226 @@ fn class_badge(class: NodeClass) -> (&'static str, BadgeTone) {
         NodeClass::Residential => ("Residential", BadgeTone::Residential),
         NodeClass::Datacenter => ("Datacenter", BadgeTone::Datacenter),
         NodeClass::Unknown => ("Unknown", BadgeTone::Unknown),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::test_app;
+    use eframe::egui::{Event, Modifiers, MouseWheelUnit, PointerButton, RawInput, Vec2, vec2};
+    use nym_vpn_lib_types::{ExitPoint, VpnServiceConfig};
+
+    fn key_event(key: egui::Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn run_connect_frame(
+        ctx: &egui::Context,
+        app: &mut NymLiteApp,
+        screen: Rect,
+        events: Vec<Event>,
+        now: f64,
+    ) {
+        let input = RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| show(app, ctx, now));
+    }
+
+    #[test]
+    fn connect_map_surface_is_click_only() {
+        let sense = connect_map_sense();
+        assert!(sense.senses_click(), "country focus still uses map clicks");
+        assert!(
+            !sense.senses_drag(),
+            "Connect map must not request drag gestures"
+        );
+    }
+
+    #[test]
+    fn route_dashes_clear_marker_halos_but_render_between_markers() {
+        let map_rect = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 668.0));
+        let from = pos2(250.0, 240.0);
+        let to = pos2(780.0, 310.0);
+
+        for &now in &[0.0, 0.17, 0.55, 1.1, 2.73] {
+            let dashes = route_dash_segments(from, to, map_rect, false, now);
+            assert!(
+                dashes.len() >= 20,
+                "entry<->exit route arc must still render (got {})",
+                dashes.len()
+            );
+            for &(a, b, t) in &dashes {
+                assert!(
+                    (0.0..=1.0).contains(&t),
+                    "gradient parameter must stay on the arc"
+                );
+                for p in [a, b] {
+                    assert!(
+                        p.distance(from) >= ROUTE_MARKER_CLEARANCE * 0.9,
+                        "dash point {p:?} too close to the start marker ({:.2}px)",
+                        p.distance(from)
+                    );
+                    assert!(
+                        p.distance(to) >= ROUTE_MARKER_CLEARANCE * 0.9,
+                        "dash point {p:?} too close to the end marker ({:.2}px)",
+                        p.distance(to)
+                    );
+                }
+            }
+        }
+
+        // Live dash animation keeps the same clearance as the phase advances.
+        for &now in &[0.0, 0.4, 0.9, 1.6] {
+            for (a, b, _) in route_dash_segments(from, to, map_rect, true, now) {
+                for p in [a, b] {
+                    assert!(p.distance(from) >= ROUTE_MARKER_CLEARANCE * 0.9);
+                    assert!(p.distance(to) >= ROUTE_MARKER_CLEARANCE * 0.9);
+                }
+            }
+        }
+
+        // Overlapping markers have no visible arc span between their halos.
+        let small_map = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+        let close = route_dash_segments(pos2(50.0, 50.0), pos2(52.0, 50.0), small_map, false, 0.0);
+        assert!(
+            close.is_empty(),
+            "markers inside the clearance should not draw a stray dot/dash"
+        );
+    }
+
+    #[test]
+    fn connect_map_ignores_pan_zoom_keys_wheel_drag_and_double_click() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut config = VpnServiceConfig::default();
+        config.entry_point = EntryPoint::Random;
+        config.exit_point = ExitPoint::Random;
+        let (mut app, _commands, _events) = test_app(config);
+        app.connect_route_key = Some((None, None));
+        app.connect_view = Some(MapView::full());
+
+        run_connect_frame(&ctx, &mut app, screen, Vec::new(), 1.0);
+        let expected = Some(MapView::full());
+        assert_eq!(app.connect_view, expected);
+        assert!(app.anim.is_none());
+
+        // Wheel zoom + all legacy keyboard shortcuts while hovering the map.
+        let map_pos = pos2(640.0, 250.0);
+        run_connect_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                Event::PointerMoved(map_pos),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, 120.0),
+                    modifiers: Modifiers::default(),
+                },
+                key_event(egui::Key::Plus),
+                key_event(egui::Key::Minus),
+                key_event(egui::Key::Num0),
+                key_event(egui::Key::ArrowLeft),
+                key_event(egui::Key::ArrowRight),
+                key_event(egui::Key::ArrowUp),
+                key_event(egui::Key::ArrowDown),
+            ],
+            1.016,
+        );
+        assert_eq!(
+            app.connect_view, expected,
+            "wheel/keys must not zoom or pan the Connect map"
+        );
+        assert!(app.anim.is_none());
+
+        // Primary-button drag across the map.
+        run_connect_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![
+                Event::PointerMoved(map_pos),
+                Event::PointerButton {
+                    pos: map_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+            1.03,
+        );
+        let drag_to = pos2(760.0, 300.0);
+        run_connect_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![Event::PointerMoved(drag_to)],
+            1.05,
+        );
+        run_connect_frame(
+            &ctx,
+            &mut app,
+            screen,
+            vec![Event::PointerButton {
+                pos: drag_to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            }],
+            1.06,
+        );
+        assert_eq!(
+            app.connect_view, expected,
+            "drag must not pan the Connect map"
+        );
+        assert!(app.anim.is_none());
+
+        // Double-click zoom attempt.
+        for step in 0..2 {
+            let pos = pos2(620.0, 250.0);
+            let press_at = 1.2 + step as f64 * 0.05;
+            run_connect_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::default(),
+                    },
+                ],
+                press_at,
+            );
+            run_connect_frame(
+                &ctx,
+                &mut app,
+                screen,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::default(),
+                }],
+                press_at + 0.01,
+            );
+        }
+        assert_eq!(
+            app.connect_view, expected,
+            "double-click must not zoom the Connect map"
+        );
+        assert!(app.anim.is_none());
     }
 }

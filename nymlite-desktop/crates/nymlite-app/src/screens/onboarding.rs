@@ -306,10 +306,10 @@ fn centered_card(ui: &mut Ui, add: impl FnOnce(&mut Ui, f32)) {
                     bottom: CARD_PAD_BOTTOM as i8,
                 })
                 .shadow(Shadow {
-                    offset: [0, 8],
-                    blur: 16,
+                    offset: [0, 12],
+                    blur: 32,
                     spread: 0,
-                    color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 115),
                 })
                 .show(ui, |ui| {
                     ui.set_width(content_w);

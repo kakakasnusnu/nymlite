@@ -1,62 +1,73 @@
 //! Text input / search field ported from `.input` and `.search`.
 
 use eframe::egui::{
-    Align, CornerRadius, Frame, Layout, Margin, Pos2, Response, RichText, Sense, Stroke,
+    Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Response, RichText, Sense, Stroke,
     StrokeKind, TextEdit, Ui, UiBuilder, vec2,
 };
 
 use crate::icons::{Icon, paint_icon};
 use crate::theme;
 
-fn input_frame<R>(
+fn input_frame(
     ui: &mut Ui,
     width: f32,
     height: f32,
     left_pad: i8,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> (Response, R) {
+    pad_y: i8,
+    add: impl FnOnce(&mut Ui) -> Response,
+) -> (Response, Response) {
     let size = vec2(width, height);
     let inner = ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_size(size);
         ui.set_max_size(size);
-        Frame::NONE
+        let frame = Frame::NONE
             .fill(theme::BG_ELEVATED)
             .stroke(Stroke::new(1.0_f32, theme::LINE))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin {
                 left: left_pad,
                 right: 12,
-                top: 6,
-                bottom: 6,
+                top: pad_y,
+                bottom: pad_y,
             })
-            .show(ui, add)
-            .inner
+            .show(ui, add);
+        (frame.response, frame.inner)
     });
-    (inner.response, inner.inner)
+    let response = inner.response;
+    let edit = inner.inner.1;
+    if edit.has_focus() {
+        // `.input:focus { border-color: rgba(20, 231, 111, 0.5) }`
+        ui.painter().rect_stroke(
+            response.rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(20, 231, 111, 128)),
+            StrokeKind::Inside,
+        );
+    }
+    (response, edit)
 }
 
 /// `.input` single-line text field (36 px tall).
 pub fn text_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
-    let (response, inner) = input_frame(ui, width, 36.0, 12, |ui| {
+    let (response, _edit) = input_frame(ui, width, 36.0, 12, 6, |ui| {
         ui.add(
             TextEdit::singleline(value)
                 .frame(false)
-                .hint_text(hint)
+                .hint_text(RichText::new(hint).color(theme::TEXT_DIM))
                 .desired_width((width - 24.0).max(20.0))
                 .font(theme::font(theme::FONT_BODY)),
         )
     });
-    let _ = inner;
     response
 }
 
 /// `.search` field: `.input` with the magnifier icon over the left padding.
 pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
-    let (response, edit) = input_frame(ui, width, 36.0, 36, |ui| {
+    let (response, _edit) = input_frame(ui, width, 36.0, 36, 6, |ui| {
         ui.add(
             TextEdit::singleline(value)
                 .frame(false)
-                .hint_text(hint)
+                .hint_text(RichText::new(hint).color(theme::TEXT_DIM))
                 .desired_width((width - 48.0).max(20.0))
                 .font(theme::font(theme::FONT_BODY)),
         )
@@ -73,18 +84,17 @@ pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> 
     if ui.is_enabled() {
         response.on_hover_cursor(eframe::egui::CursorIcon::Text)
     } else {
-        let _ = edit;
         response
     }
 }
 
 /// `textarea.input`: multiline field (caller supplies the height).
 pub fn text_area(ui: &mut Ui, value: &mut String, hint: &str, width: f32, height: f32) -> Response {
-    let (response, _) = input_frame(ui, width, height, 12, |ui| {
+    let (response, _edit) = input_frame(ui, width, height, 12, 12, |ui| {
         ui.add(
             TextEdit::multiline(value)
                 .frame(false)
-                .hint_text(hint)
+                .hint_text(RichText::new(hint).color(theme::TEXT_DIM))
                 .desired_width((width - 24.0).max(20.0))
                 .desired_rows(4)
                 .font(theme::font(theme::FONT_BODY)),
@@ -102,7 +112,7 @@ pub fn mono_text_area(
     width: f32,
     height: f32,
 ) -> Response {
-    let (_frame_response, edit_response) = input_frame(ui, width, height, 12, |ui| {
+    let (_frame_response, edit_response) = input_frame(ui, width, height, 12, 12, |ui| {
         ui.add(
             TextEdit::multiline(value)
                 .frame(false)

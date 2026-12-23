@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Margin, PointerButton,
-    Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    Pos2, Rect, ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use nym_vpn_lib_types::{EntryPoint, ExitPoint, Gateway, GatewayType, Score, TunnelState};
 
@@ -1490,6 +1490,16 @@ fn show_map_view(
 
     // Paint the map stage.
     let painter = ui.painter().clone();
+    // `.loc-stage` box-shadow: 0 18px 44px rgba(0,0,0,.28).
+    painter.add(
+        Shadow {
+            offset: [0, 18],
+            blur: 44,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 71),
+        }
+        .as_shape(stage_rect, CornerRadius::same(22)),
+    );
     let stage_clip = painter.with_clip_rect(stage_rect);
     stage_clip.rect_filled(stage_rect, CornerRadius::same(22), theme::OCEAN);
     stage_clip.circle_filled(
@@ -1509,6 +1519,13 @@ fn show_map_view(
         hovered_code.as_deref(),
         ctx.selected_code,
         ctx.available_codes,
+    );
+    stage_clip.line_segment(
+        [
+            pos2(stage_rect.left() + 22.0, stage_rect.top() + 1.0),
+            pos2(stage_rect.right() - 22.0, stage_rect.top() + 1.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 10)),
     );
     stage_clip.rect_stroke(
         stage_rect,
@@ -1967,6 +1984,16 @@ fn paint_zoom_panel(
     sep_x: f32,
     view: MapView,
 ) {
+    // `.map-zoom { box-shadow: 0 8px 24px rgba(0,0,0,.35) }`.
+    painter.add(
+        Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 89),
+        }
+        .as_shape(rect, CornerRadius::same(12)),
+    );
     painter.rect(
         rect,
         CornerRadius::same(12),
@@ -2070,6 +2097,16 @@ fn show_state_card(
     let height = if loading { 120.0 } else { 196.0 };
     let card = Rect::from_center_size(center, vec2(width, height));
     let painter = ui.painter().clone();
+    // `.map-empty-card { box-shadow: var(--shadow-pop) }`.
+    painter.add(
+        Shadow {
+            offset: [0, 12],
+            blur: 32,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+        }
+        .as_shape(card, CornerRadius::same(theme::RADIUS_LG)),
+    );
     painter.rect(
         card,
         CornerRadius::same(theme::RADIUS_LG),
@@ -3718,6 +3755,15 @@ fn segmented_click(
                 seg_rect,
                 CornerRadius::same(theme::RADIUS_SEGMENT),
                 theme::SURFACE_2,
+            );
+            // `.segmented button.active { box-shadow: 0 1px 0 rgba(255,255,255,.04) inset }`
+            let y = seg_rect.top() + 1.0;
+            painter.line_segment(
+                [
+                    pos2(seg_rect.left() + 8.0, y),
+                    pos2(seg_rect.right() - 8.0, y),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 10)),
             );
         }
         let fg = if active || hovered {

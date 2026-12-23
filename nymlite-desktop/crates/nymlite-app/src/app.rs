@@ -2353,7 +2353,7 @@ impl NymLiteApp {
                         theme::ACCENT_STRONG,
                     )
                 });
-                let dot_w = 14.0;
+                let dot_w = 8.0;
                 let gap = 8.0;
                 let retry_w = retry_galley
                     .as_ref()
@@ -2368,7 +2368,7 @@ impl NymLiteApp {
                 );
                 badges::paint_dot(
                     &painter,
-                    pos2(start_x + 7.0, center_y),
+                    pos2(start_x + dot_w * 0.5, center_y),
                     dot_tone,
                     status.pulse,
                     now,
@@ -2392,8 +2392,16 @@ impl NymLiteApp {
                     );
                     painter.galley(
                         pos2(retry_x, center_y - retry_galley.size().y * 0.5),
-                        retry_galley,
+                        retry_galley.clone(),
                         theme::ACCENT_STRONG,
+                    );
+                    let underline_y = center_y + retry_galley.size().y * 0.5 - 1.0;
+                    painter.line_segment(
+                        [
+                            pos2(retry_x, underline_y),
+                            pos2(retry_x + retry_galley.size().x, underline_y),
+                        ],
+                        Stroke::new(1.0_f32, theme::ACCENT_STRONG),
                     );
                     if retry_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);

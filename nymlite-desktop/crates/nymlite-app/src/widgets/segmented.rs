@@ -72,6 +72,17 @@ pub fn segmented_at(
         if fill != Color32::TRANSPARENT {
             painter.rect_filled(seg_rect, CornerRadius::same(theme::RADIUS_SEGMENT), fill);
         }
+        if active {
+            // `.segmented button.active { box-shadow: 0 1px 0 rgba(255,255,255,.04) inset }`
+            let y = seg_rect.top() + 1.0;
+            painter.line_segment(
+                [
+                    pos2(seg_rect.left() + 8.0, y),
+                    pos2(seg_rect.right() - 8.0, y),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 10)),
+            );
+        }
         let fg = if active {
             if accent {
                 theme::ACCENT_STRONG

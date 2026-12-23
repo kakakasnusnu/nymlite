@@ -565,11 +565,12 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
     let mut actions: Vec<Action> = Vec::new();
 
     egui::CentralPanel::default()
-        .frame(
-            Frame::NONE
-                .fill(theme::BG)
-                .inner_margin(Margin::symmetric(32, 26)),
-        )
+        .frame(Frame::NONE.fill(theme::BG).inner_margin(Margin {
+            left: 32,
+            right: 32,
+            top: 26,
+            bottom: 36,
+        }))
         .show(ctx, |ui| {
             widget_scroll(ui, |ui| {
                 // Centered 820px column (legacy `.container` margin auto).
@@ -720,11 +721,12 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
 
 fn render_unavailable(ctx: &egui::Context) {
     egui::CentralPanel::default()
-        .frame(
-            Frame::NONE
-                .fill(theme::BG)
-                .inner_margin(Margin::symmetric(32, 26)),
-        )
+        .frame(Frame::NONE.fill(theme::BG).inner_margin(Margin {
+            left: 32,
+            right: 32,
+            top: 26,
+            bottom: 36,
+        }))
         .show(ctx, |ui| {
             widget_scroll(ui, |ui| {
                 // Same centered 820px column as the populated screen.

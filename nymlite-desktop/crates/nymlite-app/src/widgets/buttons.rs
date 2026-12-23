@@ -300,16 +300,25 @@ pub fn refresh_button_at(ui: &Ui, rect: Rect, busy: bool, time: f64) -> Response
     let response = ui.interact(rect, Id::new("top-refresh"), sense);
     let hovered = enabled && response.hovered();
     let painter = ui.painter();
-    let fill = if hovered {
-        theme::SURFACE_2
-    } else {
-        theme::CONTROL_SOFT
-    };
-    let border = if hovered {
-        theme::LINE_STRONG
-    } else {
-        theme::LINE
-    };
+    let (mut fill, mut border, mut fg) = (
+        if hovered {
+            theme::SURFACE_2
+        } else {
+            theme::CONTROL_SOFT
+        },
+        if hovered {
+            theme::LINE_STRONG
+        } else {
+            theme::LINE
+        },
+        if hovered { theme::TEXT } else { theme::TEXT_2 },
+    );
+    if !enabled {
+        // `.top-refresh:disabled { opacity: 0.7 }` dims the whole pill.
+        fill = disabled(fill, 0.7);
+        border = disabled(border, 0.7);
+        fg = disabled(fg, 0.7);
+    }
     painter.rect(
         rect,
         CornerRadius::same(theme::RADIUS_PILL),
@@ -317,7 +326,6 @@ pub fn refresh_button_at(ui: &Ui, rect: Rect, busy: bool, time: f64) -> Response
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
-    let fg = if hovered { theme::TEXT } else { theme::TEXT_2 };
     let icon_center = Pos2::new(rect.left() + 14.0 + 7.5, rect.center().y);
     if busy {
         paint_spinner(painter, icon_center, 15.0, fg, time);
@@ -337,7 +345,7 @@ pub fn refresh_button_at(ui: &Ui, rect: Rect, busy: bool, time: f64) -> Response
         Align2::LEFT_CENTER,
         label,
         theme::font(12.5),
-        if busy { disabled(fg, 0.7) } else { fg },
+        fg,
     );
     if hovered {
         response.on_hover_cursor(CursorIcon::PointingHand)
@@ -377,6 +385,17 @@ pub fn nav_button_at(
         Color32::TRANSPARENT
     };
     painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_PILL), fill);
+    if active {
+        // `.top-nav-btn.active { box-shadow: 0 1px 0 rgba(255,255,255,.05) inset }`
+        let y = rect.top() + 1.0;
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + 17.0, y),
+                Pos2::new(rect.right() - 17.0, y),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 13)),
+        );
+    }
     let fg = if active {
         theme::TEXT
     } else if hovered {
@@ -384,7 +403,12 @@ pub fn nav_button_at(
     } else {
         theme::TEXT_2
     };
-    let icon_color = if active { theme::ACCENT } else { fg };
+    let icon_color = if active {
+        theme::ACCENT
+    } else {
+        // `.top-nav-btn svg { opacity: 0.85 }`
+        fg.gamma_multiply(0.85)
+    };
     let text_font = theme::font(13.0);
     let text_w = text_width(painter, label, text_font.clone());
     let dot_w = if live_dot { 6.0 + 8.0 } else { 0.0 };
