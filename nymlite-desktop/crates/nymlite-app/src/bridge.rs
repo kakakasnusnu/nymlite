@@ -22,6 +22,9 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -550,68 +553,135 @@ fn daemon_autostart_disabled() -> bool {
 
 /// Launch-time auto-start decision: only when the pipe was unreachable, the
 /// daemon has never been reached in this process (launch, not a mid-session
-/// drop), it has not already been tried once, and the kill-switch is off.
+/// drop), it has not already been tried once, the kill-switch is off, and
+/// autostart is not suppressed (binary missing or a recent attempt).
 fn should_autostart_daemon(
     ever_connected: bool,
     already_tried: bool,
     pipe_unreachable: bool,
     disabled: bool,
+    suppressed: bool,
 ) -> bool {
-    pipe_unreachable && !ever_connected && !already_tried && !disabled
+    pipe_unreachable && !ever_connected && !already_tried && !disabled && !suppressed
 }
 
-/// Elevated `sc start nym-vpnd` invocation: an outer non-elevated PowerShell
-/// uses `Start-Process -Verb RunAs` (UAC prompt) and `-Wait`s for it, so the
-/// bridge only reconnects after the service start was attempted. The service
-/// is never stopped or restarted here — `sc start` on a running service is a
-/// no-op and this path is only reached when the pipe refused to connect.
+/// How long after an autostart attempt a relaunch must not prompt again.
+const AUTOSTART_SUPPRESS_SECS: u64 = 600;
+
+/// Pure suppression decision: never prompt when the service binary is
+/// missing (sc start can only fail — the setup/repair card is the fix),
+/// and not within the window after a previous attempt.
+fn autostart_suppressed(binary_exists: bool, last_attempt_age_secs: Option<u64>) -> bool {
+    if !binary_exists {
+        return true;
+    }
+    last_attempt_age_secs.is_some_and(|age| age < AUTOSTART_SUPPRESS_SECS)
+}
+
+fn autostart_stamp_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|d| d.join("NymLite").join("daemon-autostart.stamp"))
+}
+
+/// Seconds since the persisted last autostart attempt, if any.
+fn last_autostart_age_secs() -> Option<u64> {
+    let text = std::fs::read_to_string(autostart_stamp_path()?).ok()?;
+    let then: u64 = text.trim().split_whitespace().next()?.parse().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(now.saturating_sub(then))
+}
+
+fn record_autostart_attempt(running: bool) {
+    if let Some(path) = autostart_stamp_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            let _ = std::fs::write(
+                &path,
+                format!(
+                    "{} {}\n",
+                    now.as_secs(),
+                    if running { "running" } else { "failed" }
+                ),
+            );
+        }
+    }
+}
+
+/// Hidden elevation launcher (VBScript) for the autostart `sc start`:
+/// wscript (GUI subsystem — no console window at any point)
+/// ShellExecutes a hidden-window PowerShell elevated (`runas`, style 0)
+/// to run `sc.exe start`. The service is never stopped or restarted
+/// here — this path is only reached when the pipe refused to connect
+/// and the binary is present.
 #[cfg(windows)]
-fn daemon_start_command() -> (String, Vec<String>) {
-    (
-        "powershell.exe".to_owned(),
-        vec![
-            "-NoProfile".to_owned(),
-            "-NonInteractive".to_owned(),
-            "-WindowStyle".to_owned(),
-            "Hidden".to_owned(),
-            "-Command".to_owned(),
-            format!(
-                "Start-Process -FilePath sc.exe -ArgumentList 'start','{DAEMON_SERVICE_NAME}' -Verb RunAs -Wait"
-            ),
-        ],
+fn daemon_start_vbs() -> String {
+    // NB: VBScript has no backslash escaping — the inner command takes
+    // no quoted arguments (plain tokens only).
+    format!(
+        "CreateObject(\"Shell.Application\").ShellExecute \"powershell.exe\", \"-NoProfile -NonInteractive -WindowStyle Hidden -Command sc.exe start {DAEMON_SERVICE_NAME}\", \"\", \"runas\", 0\n"
     )
 }
 
 #[cfg(windows)]
-fn start_daemon_service() -> std::io::Result<std::process::ExitStatus> {
-    let (program, args) = daemon_start_command();
-    std::process::Command::new(program).args(args).status()
+fn start_daemon_service() -> Result<bool, String> {
+    let vbs_path = std::env::temp_dir().join("nymlite-start-daemon.vbs");
+    std::fs::write(&vbs_path, daemon_start_vbs())
+        .map_err(|e| format!("could not write the elevation launcher: {e}"))?;
+    let mut cmd = std::process::Command::new("wscript.exe");
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.arg("//B") // batch mode: never pop a Script Host error dialog
+        .arg(&vbs_path)
+        .status()
+        .map_err(|e| format!("could not launch the elevation helper: {e}"))?;
+    // ShellExecute gives us no handle: poll for RUNNING (a cancelled
+    // UAC simply never reaches it and the poll times out).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if crate::shell::daemon_install::daemon_service_running() {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(crate::shell::daemon_install::daemon_service_running())
 }
 
 #[cfg(not(windows))]
-fn start_daemon_service() -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "daemon auto-start is Windows-only",
-    ))
+fn start_daemon_service() -> Result<bool, String> {
+    Err("daemon auto-start is Windows-only".to_owned())
 }
 
 /// Attempts the one-shot elevated service start on a blocking thread (the
-/// UAC wait must not stall the bridge runtime) and traces the outcome.
+/// UAC wait must not stall the bridge runtime), traces the outcome, and
+/// persists a stamp so a relaunch does not prompt again immediately.
 async fn autostart_daemon_once(emit: &Emitter) {
     emit.trace(format_args!(
         "daemon unreachable at launch; attempting elevated start of {DAEMON_SERVICE_NAME}"
     ));
     match tokio::task::spawn_blocking(start_daemon_service).await {
-        Ok(Ok(status)) => emit.trace(format_args!(
-            "elevated {DAEMON_SERVICE_NAME} start finished: {status}"
-        )),
-        Ok(Err(err)) => emit.trace(format_args!(
-            "elevated {DAEMON_SERVICE_NAME} start failed: {err}"
-        )),
-        Err(err) => emit.trace(format_args!(
-            "elevated {DAEMON_SERVICE_NAME} start task failed: {err}"
-        )),
+        Ok(Ok(running)) => {
+            record_autostart_attempt(running);
+            emit.trace(format_args!(
+                "elevated {DAEMON_SERVICE_NAME} start finished: running={running}"
+            ));
+        }
+        Ok(Err(err)) => {
+            record_autostart_attempt(false);
+            emit.trace(format_args!(
+                "elevated {DAEMON_SERVICE_NAME} start failed: {err}"
+            ));
+        }
+        Err(err) => {
+            record_autostart_attempt(false);
+            emit.trace(format_args!(
+                "elevated {DAEMON_SERVICE_NAME} start task failed: {err}"
+            ));
+        }
     }
 }
 
@@ -682,11 +752,20 @@ async fn supervise(
             }
             ConnectOutcome::Shutdown => return,
             ConnectOutcome::Retry(pipe_unreachable) => {
+                let binary_exists = crate::shell::daemon_install::service_binary_exists();
+                // Latch: binary missing at launch means this process
+                // never autostarts (a repair install started from the
+                // setup card starts the service itself; re-checking
+                // later would race it and double-prompt).
+                if pipe_unreachable && !ever_connected && !binary_exists {
+                    autostart_tried = true;
+                }
                 if should_autostart_daemon(
                     ever_connected,
                     autostart_tried,
                     pipe_unreachable,
                     daemon_autostart_disabled(),
+                    autostart_suppressed(binary_exists, last_autostart_age_secs()),
                 ) {
                     autostart_tried = true;
                     autostart_daemon_once(&emit).await;
@@ -2112,30 +2191,46 @@ mod tests {
     #[test]
     fn autostart_only_at_launch_when_pipe_unreachable() {
         // Launch + unreachable + not tried + enabled -> start.
-        assert!(should_autostart_daemon(false, false, true, false));
+        assert!(should_autostart_daemon(false, false, true, false, false));
         // Daemon already reached this process (mid-session drop): never.
-        assert!(!should_autostart_daemon(true, false, true, false));
+        assert!(!should_autostart_daemon(true, false, true, false, false));
         // One attempt only.
-        assert!(!should_autostart_daemon(false, true, true, false));
+        assert!(!should_autostart_daemon(false, true, true, false, false));
         // AuthDenied (service up, pipe refused): never prompt.
-        assert!(!should_autostart_daemon(false, false, false, false));
+        assert!(!should_autostart_daemon(false, false, false, false, false));
         // Kill-switch.
-        assert!(!should_autostart_daemon(false, false, true, true));
+        assert!(!should_autostart_daemon(false, false, true, true, false));
+        // Suppressed (binary missing / recent attempt): never prompt.
+        assert!(!should_autostart_daemon(false, false, true, false, true));
+    }
+
+    #[test]
+    fn autostart_suppression_rules() {
+        // Binary missing: always suppressed (repair card, no UAC loop).
+        assert!(autostart_suppressed(false, None));
+        assert!(autostart_suppressed(false, Some(999_999)));
+        // Recent attempt: suppressed; old attempt: prompt again.
+        assert!(autostart_suppressed(true, Some(10)));
+        assert!(!autostart_suppressed(
+            true,
+            Some(AUTOSTART_SUPPRESS_SECS + 1)
+        ));
+        assert!(!autostart_suppressed(true, None));
     }
 
     #[cfg(windows)]
     #[test]
-    fn autostart_command_is_elevated_sc_start_only() {
-        let (program, args) = daemon_start_command();
-        assert_eq!(program, "powershell.exe");
-        let joined = args.join(" ");
-        assert!(joined.contains("-Verb RunAs"), "{joined}");
-        assert!(joined.contains("sc.exe"), "{joined}");
-        assert!(joined.contains("'start'"), "{joined}");
-        assert!(joined.contains(DAEMON_SERVICE_NAME), "{joined}");
+    fn autostart_launcher_is_hidden_elevated_sc_start_only() {
+        let vbs = daemon_start_vbs();
+        assert!(vbs.contains("ShellExecute"), "{vbs}");
+        assert!(vbs.contains("\"runas\""), "{vbs}");
+        assert!(vbs.contains(", 0"), "{vbs}"); // hidden window style
+        assert!(vbs.contains("sc.exe start"), "{vbs}");
+        assert!(!vbs.contains("\\\""), "{vbs}"); // VBScript: no \" escaping
+        assert!(vbs.contains(DAEMON_SERVICE_NAME), "{vbs}");
         // Never stop/restart an (about-to-be) running service.
-        assert!(!joined.contains("stop"), "{joined}");
-        assert!(!joined.contains("restart"), "{joined}");
+        assert!(!vbs.contains("stop"), "{vbs}");
+        assert!(!vbs.contains("restart"), "{vbs}");
     }
 
     struct FakeEvents {

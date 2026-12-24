@@ -36,6 +36,7 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0"
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "nsDialogs.nsh"
+!include "FileFunc.nsh"
 
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "Welcome to NymLite Setup"
@@ -65,11 +66,16 @@ Page custom ComponentsPageCreate ComponentsPageLeave
 !insertmacro MUI_LANGUAGE "English"
 
 Function .onInit
+  ; "Existing daemon" requires the registered binary to actually exist
+  ; on disk — a delete-pending/stale registration left by an uninstall
+  ; (registry queryable, files gone) must not suppress installation.
   ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\nym-vpnd" "ImagePath"
+  StrCpy $DaemonDetected 0
   ${If} $0 != ""
-    StrCpy $DaemonDetected 1
-  ${Else}
-    StrCpy $DaemonDetected 0
+    ${If} ${FileExists} "$PROGRAMFILES64\NymLite\nym-vpnd.exe"
+    ${OrIf} ${FileExists} "$PROGRAMFILES64\NymVPN\nym-vpnd.exe"
+      StrCpy $DaemonDetected 1
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -140,10 +146,13 @@ Section "NymLite" SecApp
     DetailPrint "Installing Nym daemon service (bundled)..."
     nsExec::ExecToLog '"$INSTDIR\NymLite.exe" --install-daemon'
     Pop $0
+    ; --install-daemon exits 0 only when the service is RUNNING with
+    ; its binary on disk. Verify both before claiming success.
     ${If} $0 == 0
+    ${AndIf} ${FileExists} "$INSTDIR\nym-vpnd.exe"
       WriteRegStr HKLM "Software\NymLite" "DaemonInstalledByUs" "1"
     ${Else}
-      DetailPrint "Daemon installation failed (exit $0). NymLite can retry from its setup screen."
+      MessageBox MB_ICONSTOP|MB_OK "The Nym daemon service could not be installed (exit $0). NymLite was installed without it; open NymLite and use its setup screen to install the daemon."
     ${EndIf}
   ${EndIf}
 

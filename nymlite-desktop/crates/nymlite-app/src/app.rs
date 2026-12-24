@@ -911,15 +911,17 @@ impl NymLiteApp {
         }
     }
 
-    /// Whether the `nym-vpnd` service exists (cached, re-checked at most
-    /// every 5s on a blocking-free `sc query`).
+    /// Whether a *healthy* daemon is installed (cached, re-checked at
+    /// most every 5s): service registered AND its binary on disk. A
+    /// stale registration with a missing binary counts as not present,
+    /// so the setup/repair card shows instead of a dead "offline" pill.
     pub fn daemon_service_present_cached(&mut self) -> Option<bool> {
         let fresh = self
             .daemon_service_checked_at
             .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5));
         if !fresh {
             self.daemon_service_present =
-                Some(crate::shell::daemon_install::daemon_service_present());
+                Some(crate::shell::daemon_install::daemon_service_healthy());
             self.daemon_service_checked_at = Some(Instant::now());
         }
         self.daemon_service_present

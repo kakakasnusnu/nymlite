@@ -171,6 +171,132 @@ pub fn daemon_service_present() -> bool {
     }
 }
 
+/// Extracts the service binary path from `sc.exe qc` output
+/// (`BINARY_PATH_NAME   : "C:\...\nym-vpnd.exe" -v run-as-service`).
+/// Pure and unit-tested.
+pub fn parse_binary_path(qc_output: &str) -> Option<String> {
+    for line in qc_output.lines() {
+        if let Some(rest) = line.split("BINARY_PATH_NAME").nth(1) {
+            let rest = rest.trim_start_matches([':', ' ', '\t']);
+            let rest = rest.trim();
+            let unquoted = rest.strip_prefix('"').unwrap_or(rest);
+            if let Some(end) = unquoted.to_ascii_lowercase().find(".exe") {
+                return Some(unquoted[..end + 4].to_owned());
+            }
+            if !unquoted.is_empty() {
+                return Some(unquoted.split_whitespace().next().unwrap_or("").to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Runs `sc.exe qc nym-vpnd` and returns the registered binary path.
+pub fn service_binary_path() -> Option<PathBuf> {
+    let output = quiet_command("sc.exe")
+        .args(["qc", DAEMON_SERVICE_NAME])
+        .output()
+        .ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_binary_path(&text).map(PathBuf::from)
+}
+
+/// Whether the binary the service registration points at exists. False
+/// when the service is absent, unparsable, or its binary is missing
+/// (the stale/ghost registration left by a partial uninstall).
+pub fn service_binary_exists() -> bool {
+    service_binary_path().is_some_and(|p| p.is_file())
+}
+
+/// A daemon install is only "present" for our purposes when the service
+/// is registered AND its binary is actually on disk. A registration
+/// whose binary was deleted (uninstall race) must be repaired, not
+/// treated as installed.
+pub fn daemon_service_healthy() -> bool {
+    daemon_service_present() && service_binary_exists()
+}
+
+/// Interprets `sc.exe query` output: STATE 4 means RUNNING. Pure.
+pub fn query_says_running(output: &str) -> bool {
+    output
+        .lines()
+        .any(|l| l.contains("STATE") && l.contains("RUNNING"))
+}
+
+/// Whether the `nym-vpnd` service is currently RUNNING.
+pub fn daemon_service_running() -> bool {
+    let output = quiet_command("sc.exe")
+        .args(["query", DAEMON_SERVICE_NAME])
+        .output();
+    match output {
+        Ok(out) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            query_says_running(&text)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether this process already holds an elevated (admin) token. Used
+/// by `--install-daemon` under the NSIS installer, which runs elevated:
+/// the install then runs inline instead of asking for a second UAC.
+pub fn process_is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        unsafe extern "system" {
+            fn OpenProcessToken(
+                process_handle: HANDLE,
+                desired_access: u32,
+                token_handle: *mut HANDLE,
+            ) -> i32;
+            fn GetTokenInformation(
+                token_handle: HANDLE,
+                token_class: u32,
+                token_information: *mut u8,
+                token_information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+        }
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        unsafe {
+            let mut token: HANDLE = std::mem::zeroed();
+            if OpenProcessToken(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                TOKEN_QUERY,
+                &mut token,
+            ) == 0
+            {
+                return false;
+            }
+            let mut elevation: u32 = 0;
+            let mut returned: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                &mut elevation as *mut u32 as *mut u8,
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// SHA-256 of a file, computed in-process (no helper processes).
 fn sha256_file(path: &std::path::Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
@@ -604,9 +730,12 @@ pub fn wants_install_daemon(args: &[String]) -> bool {
 }
 
 /// Blocking variant of the one-click bundled install for headless CLI
-/// use (`--install-daemon`). Returns whether the service exists after.
+/// use (`--install-daemon`). Returns whether the service is RUNNING
+/// with its binary on disk afterwards. A stale registration whose
+/// binary is missing (uninstall race) is repaired by the full install,
+/// not treated as already installed.
 pub fn install_bundled_blocking() -> bool {
-    if daemon_service_present() {
+    if daemon_service_healthy() && daemon_service_running() {
         return true;
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -617,7 +746,45 @@ pub fn install_bundled_blocking() -> bool {
     });
     install_bundled_direct(tx);
     let _ = drain.join();
-    daemon_service_present()
+    daemon_service_running()
+}
+
+/// Reports the outcome of the elevated daemon-only install script from
+/// its markers plus a live service check. Success requires the service
+/// RUNNING; a fail marker surfaces the script's own error; neither
+/// marker means the UAC was cancelled or the script never ran.
+fn report_install_outcome(
+    send: std::sync::mpsc::Sender<DaemonInstallEvent>,
+    marker: &std::path::Path,
+    fail_marker: &std::path::Path,
+) {
+    let running = daemon_service_running();
+    crate::shell::logger::info(&format!(
+        "daemon-only install outcome: running={running} marker={} fail_marker={}",
+        marker.is_file(),
+        fail_marker.is_file()
+    ));
+    if running {
+        let _ = send.send(DaemonInstallEvent::Installed {
+            service_present: true,
+        });
+        return;
+    }
+    if fail_marker.is_file() {
+        let detail = std::fs::read_to_string(fail_marker)
+            .unwrap_or_else(|_| "unknown error".to_owned())
+            .trim()
+            .to_owned();
+        let _ = send.send(DaemonInstallEvent::Failed(format!(
+            "Daemon installation failed: {detail} (see daemon-install.log next to the install script in Downloads\\NymLite)."
+        )));
+        return;
+    }
+    let _ = send.send(DaemonInstallEvent::Failed(
+        "Daemon installation did not finish (the Windows prompt may have been cancelled). \
+         The nym-vpnd service is not running."
+            .to_owned(),
+    ));
 }
 
 /// Background worker: daemon-only install. Extracts the service payload
@@ -660,24 +827,72 @@ pub fn install_daemon_only(
         r#"sc create nym-vpnd binPath= "\"{dst}\nym-vpnd.exe\" -v run-as-service" start= auto depend= BFE/NSI DisplayName= "NymVPN Service""#
     );
     let lit = |s: &str| s.replace('\'', "''");
-    // Elevated via a hidden WScript ShellExecute (window style 0): no
-    // console window at any point. The script drops a marker file when
-    // done, which we poll below (ShellExecute gives us no handle).
+    // The script is strict: it transcripts to daemon-install.log,
+    // aborts on the first failing step, repairs a stale registration
+    // whose binary is missing, verifies the service reaches RUNNING,
+    // and only then writes the success marker. Failures land in the
+    // fail marker with the PowerShell error message.
     let marker = download_dir().join("daemon-install.done");
+    let fail_marker = download_dir().join("daemon-install.fail");
+    let files_lit = DAEMON_FILES
+        .iter()
+        .map(|f| format!("'{f}'"))
+        .collect::<Vec<_>>()
+        .join(",");
     let script = format!(
-        "$ErrorActionPreference='Continue'\n\
+        "$ErrorActionPreference='Stop'\n\
          $dst='{dst_lit}'\n\
+         $marker='{marker_lit}'\n\
+         $failmarker='{failmarker_lit}'\n\
+         try {{ Start-Transcript -Path '{log_lit}' -Force | Out-Null }} catch {{}}\n\
+         try {{\n\
          New-Item -ItemType Directory -Force -Path $dst | Out-Null\n\
-         Copy-Item '{stage_lit}\\' $dst -Force\n\
-         pnputil.exe /add-driver \"$dst\\nymvpn-split-tunnel.inf\" /install | Out-Null\n\
-         cmd.exe /c '{create_lit}'\n\
-         sc.exe failure nym-vpnd reset= 900 actions= restart/3000/restart/30000/restart/600000\n\
-         sc.exe start nym-vpnd\n\
-         Set-Content -Path '{marker_lit}' -Value 'done'\n",
+         $needCreate=$true\n\
+         $qc = sc.exe qc nym-vpnd 2>$null\n\
+         if ($LASTEXITCODE -eq 0) {{\n\
+           $exe=$null\n\
+           foreach ($line in ($qc -split \"`n\")) {{ if ($line -match 'BINARY_PATH_NAME' -and $line -match '\"([^\"]+\\.exe)\"') {{ $exe=$Matches[1] }} }}\n\
+           if ($exe -and (Test-Path $exe)) {{ $needCreate=$false }}\n\
+         }}\n\
+         if ($needCreate) {{\n\
+           Write-Output 'no healthy service registration; clearing stale processes/registration, copying payload, then creating'\n\
+           try {{ Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -like \"$dst\\nym-*\" }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }} }} catch {{}}\n\
+           sc.exe stop nym-vpnd | Out-Null\n\
+           sc.exe delete nym-vpnd | Out-Null\n\
+           for ($i=0; $i -lt 15; $i++) {{ $q = sc.exe query nym-vpnd 2>$null | Out-String; if ($q -match '1060') {{ break }}; Start-Sleep -Seconds 2 }}\n\
+           foreach ($f in @({files_lit})) {{\n\
+             $copied=$false\n\
+             for ($i=0; $i -lt 12; $i++) {{ try {{ Copy-Item '{stage_lit}\\$f' \"$dst\\$f\" -Force; $copied=$true; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}\n\
+             if (-not $copied) {{ throw \"could not copy payload file (in use?): $f\" }}\n\
+           }}\n\
+           try {{ pnputil.exe /add-driver \"$dst\\nymvpn-split-tunnel.inf\" /install | Out-Null }} catch {{ Write-Output \"pnputil skipped: $_\" }}\n\
+           $created=$false\n\
+           for ($i=0; $i -lt 10; $i++) {{\n\
+             cmd.exe /c '{create_lit}'\n\
+             if ($LASTEXITCODE -eq 0) {{ $created=$true; break }}\n\
+             if ($LASTEXITCODE -ne 1073) {{ throw \"sc create failed ($LASTEXITCODE)\" }}\n\
+             Start-Sleep -Seconds 2\n\
+           }}\n\
+           if (-not $created) {{ throw 'sc create failed (1073) after delete and retries' }}\n\
+           sc.exe failure nym-vpnd reset= 900 actions= restart/3000/restart/30000/restart/600000 | Out-Null\n\
+           if ($LASTEXITCODE -ne 0) {{ throw \"sc failure failed ($LASTEXITCODE)\" }}\n\
+         }}\n\
+         sc.exe start nym-vpnd | Out-Null\n\
+         $running=$false\n\
+         for ($i=0; $i -lt 30; $i++) {{ Start-Sleep -Milliseconds 500; $q = sc.exe query nym-vpnd 2>$null | Out-String; if ($q -match 'RUNNING') {{ $running=$true; break }} }}\n\
+         if (-not $running) {{ throw 'nym-vpnd did not reach RUNNING state after start' }}\n\
+         Set-Content -Path $marker -Value 'done'\n\
+         }} catch {{\n\
+         Set-Content -Path $failmarker -Value $_.Exception.Message\n\
+         }} finally {{\n\
+         try {{ Stop-Transcript | Out-Null }} catch {{}}\n\
+         }}\n",
         dst_lit = lit(&dst),
         stage_lit = lit(&staging.to_string_lossy()),
         create_lit = lit(&create_cmd),
         marker_lit = lit(&marker.to_string_lossy()),
+        failmarker_lit = lit(&fail_marker.to_string_lossy()),
+        log_lit = lit(&download_dir().join("daemon-install.log").to_string_lossy()),
     );
     let script_path = download_dir().join("daemon-only-install.ps1");
     if let Err(e) = std::fs::write(&script_path, &script) {
@@ -685,6 +900,35 @@ pub fn install_daemon_only(
         return;
     }
     let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_file(&fail_marker);
+    // Already elevated (the NSIS `--install-daemon` case): run inline
+    // and capture the outcome — no second UAC, no blind marker poll.
+    if process_is_elevated() {
+        match quiet_command("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .output()
+        {
+            Ok(out) => {
+                crate::shell::logger::info(&format!(
+                    "daemon-only install (elevated, inline) finished; running: {}; stdout: {}",
+                    daemon_service_running(),
+                    String::from_utf8_lossy(&out.stdout).trim()
+                ));
+                report_install_outcome(send, &marker, &fail_marker);
+            }
+            Err(e) => fail(format!(
+                "The daemon-only install script could not be run: {e}"
+            )),
+        }
+        return;
+    }
     // Hidden elevation launcher: wscript (GUI subsystem, no console)
     // ShellExecutes PowerShell elevated with window style 0 (hidden).
     // Start-Process -Verb RunAs -WindowStyle Hidden still flashes its
@@ -698,21 +942,18 @@ pub fn install_daemon_only(
         fail(format!("could not write the elevation launcher: {e}"));
         return;
     }
-    match quiet_command("wscript.exe").arg(&vbs_path).status() {
+    match quiet_command("wscript.exe").arg("//B").arg(&vbs_path).status() {
         Ok(_) => {
-            // Poll the marker the elevated script leaves when done
-            // (also covers a cancelled UAC: marker never appears).
+            // Poll for the success/fail marker the elevated script
+            // leaves (a cancelled UAC leaves neither -> timeout).
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-            while !marker.is_file() && std::time::Instant::now() < deadline {
+            while !marker.is_file()
+                && !fail_marker.is_file()
+                && std::time::Instant::now() < deadline
+            {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            let present = daemon_service_present();
-            crate::shell::logger::info(&format!(
-                "daemon-only install finished; service present: {present}"
-            ));
-            let _ = send.send(DaemonInstallEvent::Installed {
-                service_present: present,
-            });
+            report_install_outcome(send, &marker, &fail_marker);
         }
         Err(e) => fail(format!(
             "The daemon-only install could not be started (it may have been cancelled at the UAC prompt): {e}"
@@ -786,6 +1027,32 @@ mod tests {
         assert!(service_query_says_missing(missing));
         let present = "SERVICE_NAME: nym-vpnd\n        STATE              : 4  RUNNING\n";
         assert!(!service_query_says_missing(present));
+    }
+
+    #[test]
+    fn binary_path_parsing_from_qc_output() {
+        let qc = "        BINARY_PATH_NAME   : \"C:\\Program Files\\NymLite\\nym-vpnd.exe\" -v run-as-service\n";
+        assert_eq!(
+            parse_binary_path(qc).as_deref(),
+            Some(r"C:\Program Files\NymLite\nym-vpnd.exe")
+        );
+        let unquoted = "BINARY_PATH_NAME : C:\\Apps\\nym-vpnd.exe -v run-as-service";
+        assert_eq!(
+            parse_binary_path(unquoted).as_deref(),
+            Some(r"C:\Apps\nym-vpnd.exe")
+        );
+        assert_eq!(parse_binary_path("[SC] 1060 not found"), None);
+    }
+
+    #[test]
+    fn running_state_parsing() {
+        assert!(query_says_running(
+            "        STATE              : 4  RUNNING"
+        ));
+        assert!(!query_says_running(
+            "        STATE              : 1  STOPPED"
+        ));
+        assert!(!query_says_running(""));
     }
 
     #[test]
