@@ -21,7 +21,9 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Sense, Shadow,
     Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use nym_vpn_lib_types::{EntryPoint, EstablishConnectionState, Gateway, TunnelState};
+use nym_vpn_lib_types::{
+    EntryPoint, ErrorStateReason, EstablishConnectionState, Gateway, TunnelState,
+};
 
 use crate::app::{NymLiteApp, RouteKey};
 use crate::bridge::ExitClass;
@@ -29,7 +31,8 @@ use crate::flags::FlagAtlas;
 use crate::icons::{Icon, paint_icon};
 use crate::map::{self, MapView, view_for_points};
 use crate::nodes::{
-    self, Hop, NodeClass, NodeKind, PowerAction, RouteDisplay, RouteMarker, TunnelKind, VpnMode,
+    self, Hop, NodeClass, NodeKind, NodeView, PowerAction, RouteDisplay, RouteMarker, TunnelKind,
+    VpnMode,
 };
 use crate::status;
 use crate::theme;
@@ -124,7 +127,151 @@ struct Snapshot {
     entry_marker: Option<RouteMarker>,
     exit_marker: Option<RouteMarker>,
     error: Option<String>,
+    /// Daemon error reason behind `error` (when it came from tunnel state),
+    /// so performance failures can offer contextual recovery actions.
+    error_reason: Option<ErrorStateReason>,
+    /// Advisory pre-flight hint: the current selection has no gateway above
+    /// the Low score band, so Connect would likely fail with a performance
+    /// error. Only set while disconnected/errored and no error is showing.
+    preflight_hint: Option<String>,
 }
+
+/// True when every gateway the current selection could pick scores Low (or
+/// has no score yet). Advisory only: the client's bands need not match the
+/// daemon's "performant" threshold exactly, so this never blocks Connect.
+fn selection_all_slow(
+    view: &NodeView<'_>,
+    gateways: &[Gateway],
+    mixnet: bool,
+    class: Option<ExitClass>,
+) -> bool {
+    if view.kind == NodeKind::Address {
+        return false;
+    }
+    let mut any_candidate = false;
+    for gw in gateways {
+        let in_selection = match view.kind {
+            NodeKind::Gateway => view
+                .gateway
+                .is_some_and(|pinned| pinned.identity_key == gw.identity_key),
+            NodeKind::Country => view.country_code.as_deref().is_some_and(|code| {
+                nodes::gateway_country_code(gw).is_some_and(|cc| cc.eq_ignore_ascii_case(code))
+            }),
+            NodeKind::Region => gw
+                .location
+                .as_ref()
+                .is_some_and(|loc| loc.region == view.title),
+            NodeKind::Auto | NodeKind::Random | NodeKind::Address => true,
+        };
+        if !in_selection {
+            continue;
+        }
+        if let Some(cls) = class.filter(|c| !c.is_any()) {
+            let want = match cls {
+                ExitClass::Residential => NodeClass::Residential,
+                ExitClass::Datacenter => NodeClass::Datacenter,
+                ExitClass::Any => NodeClass::Unknown,
+            };
+            if nodes::gateway_class(gw) != want {
+                continue;
+            }
+        }
+        any_candidate = true;
+        if nodes::score_rank(nodes::gateway_score(gw, mixnet)) > 1 {
+            return false;
+        }
+    }
+    if any_candidate {
+        return true;
+    }
+    // Zero matching candidates: warn for scoped selections (country/region/
+    // pinned gateway, or a class filter that matches nothing). An unfiltered
+    // Automatic/Random with no candidates just means the list is still
+    // loading — suppress that case.
+    matches!(
+        view.kind,
+        NodeKind::Country | NodeKind::Region | NodeKind::Gateway
+    ) || class.is_some_and(|c| !c.is_any())
+}
+
+/// Restriction-aware copy for performance errors, e.g. "No exit gateway in
+/// Russia with Residential only is fast enough right now."
+fn performance_detail(
+    hop_word: &str,
+    view: &NodeView<'_>,
+    class_only: Option<ExitClass>,
+) -> String {
+    let place = match view.kind {
+        NodeKind::Country | NodeKind::Region => format!(" in {}", view.title),
+        NodeKind::Gateway => " selected".to_owned(),
+        _ => String::new(),
+    };
+    let class_part = class_only
+        .filter(|c| !c.is_any())
+        .map(|c| format!(" with {} only", c.label()))
+        .unwrap_or_default();
+    format!("No {hop_word} gateway{place}{class_part} is fast enough right now.")
+}
+
+/// One-click recovery for a performance error banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryAction {
+    /// Clear the exit-class restriction to Any, then connect.
+    ConnectWithAny,
+    OpenLocations(Hop),
+    RetryConnect,
+}
+
+/// Recovery buttons for the error banner: (label, action, is_primary).
+/// Empty unless the failure is a performance error. Never auto-applied —
+/// every action happens only when the user clicks its button.
+fn recovery_actions(
+    reason: Option<&ErrorStateReason>,
+    exit_class_only: Option<ExitClass>,
+) -> Vec<(&'static str, RecoveryAction, bool)> {
+    match reason {
+        Some(ErrorStateReason::PerformantExitGatewayUnavailable) => {
+            if exit_class_only.is_some_and(|c| !c.is_any()) {
+                vec![
+                    (
+                        "Connect with Any exit class",
+                        RecoveryAction::ConnectWithAny,
+                        true,
+                    ),
+                    (
+                        "Pick another exit",
+                        RecoveryAction::OpenLocations(Hop::Exit),
+                        false,
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "Pick another exit",
+                        RecoveryAction::OpenLocations(Hop::Exit),
+                        true,
+                    ),
+                    ("Try again", RecoveryAction::RetryConnect, false),
+                ]
+            }
+        }
+        Some(ErrorStateReason::PerformantEntryGatewayUnavailable) => vec![
+            (
+                "Pick another entry",
+                RecoveryAction::OpenLocations(Hop::Entry),
+                true,
+            ),
+            ("Try again", RecoveryAction::RetryConnect, false),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+const RECOVERY_BTN_H: f32 = 30.0;
+const RECOVERY_GAP: f32 = 8.0;
+const RECOVERY_TOP_MARGIN: f32 = 10.0;
+const PREFLIGHT_MARGIN: f32 = 10.0;
+const PREFLIGHT_H: f32 = 18.0;
 
 fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
     let config = app.config.as_ref()?;
@@ -196,10 +343,50 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
         .connecting_stage_since_ms
         .map(|since| (now_ms - since).max(0))
         .unwrap_or(0);
-    let error = match app.tunnel.as_ref() {
-        Some(TunnelState::Error(reason)) => Some(status::describe_tunnel_error(reason)),
-        _ => app.tunnel_error.clone(),
+    let (error_reason, error) = match app.tunnel.as_ref() {
+        Some(TunnelState::Error(reason)) => {
+            let text = match reason {
+                ErrorStateReason::PerformantExitGatewayUnavailable => {
+                    performance_detail("exit", &exit_view, exit_class_only)
+                }
+                ErrorStateReason::PerformantEntryGatewayUnavailable => {
+                    performance_detail("entry", &entry_view, None)
+                }
+                _ => status::describe_tunnel_error(reason),
+            };
+            (Some(reason.clone()), Some(text))
+        }
+        _ => (None, app.tunnel_error.clone()),
     };
+
+    // Pre-flight (advisory): while disconnected, warn before the attempt
+    // when the selection has no gateway above the Low band. Exit wins over
+    // entry when both are slow; suppressed while an error banner shows.
+    let preflight_hint =
+        if error.is_none() && matches!(kind, TunnelKind::Disconnected | TunnelKind::Error) {
+            let mixnet = mode == VpnMode::Mixnet;
+            if selection_all_slow(&exit_view, exit_gateways, mixnet, exit_class_only) {
+                Some(format!(
+                    "All matching exits look slow right now — Connect may fail. {}",
+                    match exit_class_only {
+                        Some(cls) if !cls.is_any() => {
+                            format!("Try Any class or another country.")
+                        }
+                        _ => "Try another country.".to_owned(),
+                    }
+                ))
+            } else if selection_all_slow(&entry_view, entry_gateways, mixnet, None) {
+                Some(
+                    "All matching entries look slow right now — Connect may fail. \
+                 Try another country."
+                        .to_owned(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
     Some(Snapshot {
         mode,
@@ -219,7 +406,71 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
         entry_marker,
         exit_marker,
         error,
+        error_reason,
+        preflight_hint,
     })
+}
+
+/// Small painted button used for error-banner recovery actions.
+fn paint_recovery_button(
+    ui: &Ui,
+    painter: &Painter,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+) -> bool {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return false;
+    }
+    let resp = ui.interact(
+        rect,
+        Id::new(("connect-recovery", label)),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let hovered = enabled && resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let (fill, stroke, fg) = if primary {
+        let fill = if hovered {
+            theme::ACCENT
+        } else {
+            theme::ACCENT.gamma_multiply(0.85)
+        };
+        let fill = if enabled {
+            fill
+        } else {
+            fill.gamma_multiply(0.5)
+        };
+        (fill, Stroke::NONE, theme::BG)
+    } else {
+        let fill = if hovered {
+            crate::widgets::mix(theme::SURFACE, theme::ACCENT, 0.08)
+        } else {
+            Color32::TRANSPARENT
+        };
+        (fill, Stroke::new(1.0_f32, theme::LINE_STRONG), theme::TEXT)
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(theme::RADIUS),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::font_semibold(12.5),
+        fg,
+    );
+    enabled && resp.clicked()
 }
 
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
@@ -255,6 +506,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     let mut picked_hop: Option<Hop> = None;
     let mut picked_mode: Option<VpnMode> = None;
     let mut power_click: Option<PowerAction> = None;
+    let mut recovery_click: Option<RecoveryAction> = None;
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(theme::BG))
@@ -278,6 +530,14 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 .as_deref()
                 .map(|text| badges::error_banner_height(&painter, content_w, ERROR_STRONG, text))
                 .unwrap_or(0.0);
+            let recovery_actions =
+                recovery_actions(snap.error_reason.as_ref(), snap.exit_class_only);
+            let recovery_h = if recovery_actions.is_empty() {
+                0.0
+            } else {
+                RECOVERY_TOP_MARGIN + RECOVERY_BTN_H
+            };
+            let preflight_shown = snap.preflight_hint.is_some() && snap.error.is_none();
             let route_card_h = route_card_height();
             // Segmented establish-progress bar sits under the sub-line only
             // while connecting; reserve its height dynamically so other
@@ -294,9 +554,12 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 content_h += STAGE_BAR_GAP + STAGE_BAR_H;
             }
             if snap.error.is_some() {
-                content_h += ERROR_MARGIN + error_h;
+                content_h += ERROR_MARGIN + error_h + recovery_h;
             }
             content_h += ROUTE_MARGIN + route_card_h;
+            if preflight_shown {
+                content_h += PREFLIGHT_MARGIN + PREFLIGHT_H;
+            }
             content_h += CTA_MARGIN + CTA_H;
             content_h += MODE_MARGIN + MODE_RULE_AND_PAD + seg_size.y;
             // CSS border-box: the 1px card border is inside card_w/card_h.
@@ -532,12 +795,36 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 y += STAGE_BAR_H;
             }
 
-            // Error banner.
+            // Error banner (+ recovery actions for performance failures).
             if let Some(error) = snap.error.as_deref() {
                 y += ERROR_MARGIN;
                 let banner = Rect::from_min_size(pos2(content_left, y), vec2(content_w, error_h));
                 badges::paint_error_banner(&painter, banner, ERROR_STRONG, error);
                 y += error_h;
+                if !recovery_actions.is_empty() {
+                    y += RECOVERY_TOP_MARGIN;
+                    let btn_font = theme::font_semibold(12.5);
+                    let mut btn_x = content_left;
+                    for (label, action, primary) in &recovery_actions {
+                        let btn_w = widgets::text_width(&painter, label, btn_font.clone()) + 26.0;
+                        let btn_rect = Rect::from_min_size(
+                            pos2(btn_x, y),
+                            vec2(btn_w.min(content_right - btn_x).max(0.0), RECOVERY_BTN_H),
+                        );
+                        if paint_recovery_button(
+                            ui,
+                            &painter,
+                            btn_rect,
+                            label,
+                            *primary,
+                            !app.busy_connect,
+                        ) {
+                            recovery_click = Some(*action);
+                        }
+                        btn_x += btn_w + RECOVERY_GAP;
+                    }
+                    y += RECOVERY_BTN_H;
+                }
             }
 
             // Route switch: entry card | chevron | exit card.
@@ -597,6 +884,22 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             }
             y += route_card_h;
 
+            // Advisory pre-flight hint (all matching gateways look slow).
+            if preflight_shown {
+                y += PREFLIGHT_MARGIN;
+                let hint = snap.preflight_hint.as_deref().unwrap_or_default();
+                let hint_shown =
+                    widgets::truncate_text(&painter, hint, theme::font(12.5), content_w);
+                painter.text(
+                    pos2(card_rect.center().x, y + PREFLIGHT_H * 0.5),
+                    Align2::CENTER_CENTER,
+                    hint_shown,
+                    theme::font(12.5),
+                    theme::WARN_TEXT,
+                );
+                y += PREFLIGHT_H;
+            }
+
             // Connect / Disconnect action.
             y += CTA_MARGIN;
             let cta_rect = Rect::from_min_size(pos2(content_left, y), vec2(content_w, CTA_H));
@@ -654,6 +957,20 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     }
     if let Some(hop) = picked_hop {
         app.open_locations(hop);
+    }
+    // Performance-error recovery: only ever on an explicit button click.
+    // ConnectWithAny queues SetExitClass ahead of Connect on the same
+    // bridge channel, so the daemon applies the relaxed class first.
+    match recovery_click {
+        Some(RecoveryAction::ConnectWithAny) => {
+            if app.locations_ui.pending_class.is_none() {
+                app.select_exit_class(ExitClass::Any);
+            }
+            app.connect();
+        }
+        Some(RecoveryAction::OpenLocations(hop)) => app.open_locations(hop),
+        Some(RecoveryAction::RetryConnect) => app.connect(),
+        None => {}
     }
 
     // Keepalive repaint policy: while connected the session timer ticks and
@@ -732,17 +1049,36 @@ fn paint_page_glow(painter: &Painter, rect: Rect) {
 /// shrunk) when it is taller than the stage. The legacy 1060px cap is dropped
 /// so large windows use the full stage instead of leaving dead space at both
 /// sides.
+///
+/// Cover-fit refinement: when the stage is taller than the width-driven map,
+/// the map is scaled up to the stage height instead (clipped horizontally),
+/// so no empty band shows above/below the world. When the map overflows
+/// vertically, only 40% of the overflow is cropped from the top (60% from
+/// the bottom) so the empty southern ocean does not sit as a dead band
+/// above the dock card, while route markers near the bottom of the framed
+/// view stay clear of the dock. Same triangle count — the stage clip is
+/// GPU-side, so this costs nothing measurable.
 fn connect_stage_and_map(rect: Rect, card_top: f32, _viewport_h: f32) -> (Rect, Rect) {
     let stage_bottom = (card_top + 10.0).max(rect.top());
     let stage_rect = Rect::from_min_max(
         pos2(rect.left(), rect.top()),
         pos2(rect.right(), stage_bottom),
     );
-    let map_w = (rect.width() - 32.0).max(0.0);
-    let map_h = map_w / map::map_aspect();
     let stage_content_h = (stage_bottom - rect.top() - 4.0).max(0.0);
-    let map_center = pos2(rect.center().x, rect.top() + 4.0 + stage_content_h * 0.5);
-    let map_rect = Rect::from_center_size(map_center, vec2(map_w, map_h));
+    let mut map_w = (rect.width() - 32.0).max(0.0);
+    let mut map_h = map_w / map::map_aspect();
+    if map_h < stage_content_h {
+        map_h = stage_content_h;
+        map_w = map_h * map::map_aspect();
+    }
+    let content_top = rect.top() + 4.0;
+    let overflow_y = (map_h - stage_content_h).max(0.0);
+    let map_top = content_top - overflow_y * 0.40;
+    let cx = rect.center().x;
+    let map_rect = Rect::from_min_max(
+        pos2(cx - map_w * 0.5, map_top),
+        pos2(cx + map_w * 0.5, map_top + map_h),
+    );
     (stage_rect, map_rect)
 }
 
@@ -1376,16 +1712,28 @@ mod tests {
         assert!(map.height() > stage.height());
         assert!((map.center().x - rect.center().x).abs() < 0.01);
 
-        // Vertically centered inside stage content box (padding-top 4px).
-        let content_center = rect.top() + 4.0 + (stage.bottom() - rect.top() - 4.0) * 0.5;
-        assert!((map.center().y - content_center).abs() < 0.01);
+        // Cover-fit anchor: 40% of the vertical overflow is cropped from
+        // the top (60% at the bottom) so the empty southern ocean does not
+        // sit as a dead band above the dock card, while bottom-of-view
+        // markers stay clear of the dock.
+        let content_h = stage.bottom() - rect.top() - 4.0;
+        let overflow = map.height() - content_h;
+        assert!((map.top() - (rect.top() + 4.0 - overflow * 0.40)).abs() < 0.01);
+        assert!((map.bottom() - (stage.bottom() + overflow * 0.60)).abs() < 0.05);
+
+        // Tall stage (narrow window): cover-fit grows the map to the stage
+        // height instead of leaving empty bands above/below the world.
+        let narrow = Rect::from_min_size(pos2(0.0, 60.0), vec2(800.0, 740.0));
+        let (_, tall_map) = connect_stage_and_map(narrow, 700.0, 800.0);
+        let tall_content_h = (700.0 + 10.0) - narrow.top() - 4.0;
+        assert!((tall_map.height() - tall_content_h).abs() < 0.01);
+        assert!(tall_map.width() > narrow.width() - 32.0);
         assert!(
             (stage.bottom() - 430.0).abs() < 0.01,
             "stage overlaps dock by 10px"
         );
 
         // Narrower window: 32px horizontal stage padding is respected.
-        let narrow = Rect::from_min_size(pos2(0.0, 60.0), vec2(800.0, 740.0));
         let (_, narrow_map) = connect_stage_and_map(narrow, 380.0, 800.0);
         assert!((narrow_map.width() - 768.0).abs() < 0.01);
         assert!((narrow_map.height() - 768.0 / map::map_aspect()).abs() < 0.05);
@@ -1615,6 +1963,173 @@ mod tests {
             lewes_protocol_details: None,
             node_family_name: None,
         }
+    }
+
+    fn scored_gateway(id: &str, code: &str, score: nym_vpn_lib_types::Score) -> Gateway {
+        let mut gw = located_gateway(id, code, 0.0, 0.0);
+        gw.performance = Some(nym_vpn_lib_types::Performance {
+            last_updated_utc: "2026-01-01T00:00:00Z".into(),
+            score,
+            mixnet_score: score,
+            load: score,
+            uptime_percentage_last_24_hours: 0.99,
+        });
+        gw
+    }
+
+    fn bare_view(kind: NodeKind, title: &str) -> NodeView<'static> {
+        NodeView {
+            kind,
+            title: title.to_owned(),
+            detail: String::new(),
+            country_code: None,
+            gateway: None,
+        }
+    }
+
+    #[test]
+    fn performance_detail_names_the_restriction() {
+        let country = bare_view(NodeKind::Country, "Russian Federation");
+        assert_eq!(
+            performance_detail("exit", &country, Some(ExitClass::Residential)),
+            "No exit gateway in Russian Federation with Residential only is fast enough right now."
+        );
+        assert_eq!(
+            performance_detail("exit", &country, None),
+            "No exit gateway in Russian Federation is fast enough right now."
+        );
+        let auto = bare_view(NodeKind::Auto, "Automatic");
+        assert_eq!(
+            performance_detail("entry", &auto, None),
+            "No entry gateway is fast enough right now."
+        );
+        let gw = scored_gateway("gw1", "RU", nym_vpn_lib_types::Score::Low);
+        let pinned = NodeView {
+            kind: NodeKind::Gateway,
+            title: "gw1".to_owned(),
+            detail: String::new(),
+            country_code: Some("RU".to_owned()),
+            gateway: Some(&gw),
+        };
+        assert_eq!(
+            performance_detail("exit", &pinned, None),
+            "No exit gateway selected is fast enough right now."
+        );
+    }
+
+    #[test]
+    fn recovery_actions_match_the_failure_shape() {
+        let exit_perf = ErrorStateReason::PerformantExitGatewayUnavailable;
+        let actions = recovery_actions(Some(&exit_perf), Some(ExitClass::Residential));
+        assert_eq!(
+            actions,
+            vec![
+                (
+                    "Connect with Any exit class",
+                    RecoveryAction::ConnectWithAny,
+                    true
+                ),
+                (
+                    "Pick another exit",
+                    RecoveryAction::OpenLocations(Hop::Exit),
+                    false
+                ),
+            ]
+        );
+        // Any-class / pinned failures: pick another exit, never class-relax.
+        let actions = recovery_actions(Some(&exit_perf), None);
+        assert_eq!(actions[0].1, RecoveryAction::OpenLocations(Hop::Exit));
+        assert_eq!(actions[1].1, RecoveryAction::RetryConnect);
+        let entry_perf = ErrorStateReason::PerformantEntryGatewayUnavailable;
+        let actions = recovery_actions(Some(&entry_perf), Some(ExitClass::Datacenter));
+        assert_eq!(actions[0].1, RecoveryAction::OpenLocations(Hop::Entry));
+        // Non-performance failures get no recovery buttons.
+        assert!(recovery_actions(None, Some(ExitClass::Residential)).is_empty());
+        assert!(
+            recovery_actions(
+                Some(&ErrorStateReason::SetDns),
+                Some(ExitClass::Residential)
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn selection_all_slow_checks_only_matching_candidates() {
+        use nym_vpn_lib_types::Score;
+        let mut ru_view = bare_view(NodeKind::Country, "Russian Federation");
+        ru_view.country_code = Some("RU".to_owned());
+        let slow = vec![
+            scored_gateway("a", "RU", Score::Low),
+            scored_gateway("b", "RU", Score::Low),
+        ];
+        assert!(selection_all_slow(&ru_view, &slow, false, None));
+        // One Medium gateway is enough to not warn.
+        let mut mixed = slow.clone();
+        mixed[1].performance.as_mut().unwrap().score = Score::Medium;
+        assert!(!selection_all_slow(&ru_view, &mixed, false, None));
+        // No candidates in a scoped (country) selection: warn — there is
+        // nothing for the daemon to pick.
+        let de_view = NodeView {
+            country_code: Some("DE".to_owned()),
+            ..bare_view(NodeKind::Country, "Germany")
+        };
+        assert!(selection_all_slow(&de_view, &slow, false, None));
+        // Unfiltered Automatic with an empty (still loading) list: no warn.
+        let auto = bare_view(NodeKind::Auto, "Automatic");
+        assert!(!selection_all_slow(&auto, &[], false, None));
+        // Unscored gateways count as slow.
+        let unscored = vec![located_gateway("c", "RU", 0.0, 0.0)];
+        assert!(selection_all_slow(&ru_view, &unscored, false, None));
+        // Class filter excludes non-matching gateways; with none left in
+        // the country that is itself the warning case.
+        assert!(selection_all_slow(
+            &ru_view,
+            &slow,
+            false,
+            Some(ExitClass::Residential)
+        ));
+        // Address (private exit) selections never warn.
+        let address = bare_view(NodeKind::Address, "Private exit");
+        assert!(!selection_all_slow(&address, &slow, false, None));
+    }
+
+    #[test]
+    fn snapshot_contextualizes_performance_errors_and_preflight() {
+        use nym_vpn_lib_types::{Asn, AsnKind, GatewayType, Score};
+        let mut config = VpnServiceConfig::default();
+        config.exit_point = ExitPoint::Country {
+            two_letter_iso_country_code: "RU".to_owned(),
+        };
+        let (mut app, _commands, _events) = test_app(config);
+        app.exit_class_pref = ExitClass::Residential;
+        let mut slow_ru = scored_gateway("ru1", "RU", Score::Low);
+        slow_ru.location.as_mut().unwrap().asn = Some(Asn {
+            asn: "AS64500".to_owned(),
+            name: "Example Net".to_owned(),
+            kind: AsnKind::Residential,
+        });
+        app.gateways.insert(GatewayType::Wg, vec![slow_ru]);
+
+        // Disconnected + all matching exits slow: pre-flight hint, no error.
+        let snap = take_snapshot(&app).expect("snapshot");
+        assert!(snap.error.is_none());
+        let hint = snap.preflight_hint.expect("preflight hint");
+        assert!(hint.contains("slow"), "hint: {hint}");
+        assert!(hint.contains("Any class"), "hint: {hint}");
+
+        // Daemon performance error: contextual text + reason retained.
+        app.tunnel = Some(TunnelState::Error(
+            ErrorStateReason::PerformantExitGatewayUnavailable,
+        ));
+        let snap = take_snapshot(&app).expect("snapshot");
+        assert_eq!(
+            snap.error_reason,
+            Some(ErrorStateReason::PerformantExitGatewayUnavailable)
+        );
+        let text = snap.error.expect("error text");
+        assert!(text.contains("Residential only"), "error: {text}");
+        assert!(snap.preflight_hint.is_none());
     }
 
     #[test]

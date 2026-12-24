@@ -49,6 +49,13 @@ pub enum NoticeKind {
 /// How long a notice toast stays up before it dismisses itself (all kinds).
 pub const NOTICE_TTL_MS: i64 = 5_000;
 
+/// How long a fetched gateway list is trusted before `ensure_gateways_*`
+/// refetches it. The daemon refreshes its own cache every ~10 minutes and
+/// gateways join/leave (and ASN classifications change) in between; without
+/// a client-side refetch a long-running app keeps showing the launch-time
+/// list (e.g. a newly-residential RU gateway missing until restart).
+pub const GATEWAY_LIST_TTL_MS: i64 = 120_000;
+
 #[derive(Debug, Clone)]
 pub struct Notice {
     pub kind: NoticeKind,
@@ -346,6 +353,8 @@ pub struct NymLiteApp {
     pub gateways: HashMap<GatewayType, Vec<Gateway>>,
     pub gateways_loading: HashSet<GatewayType>,
     pub gateways_error: HashMap<GatewayType, String>,
+    /// Last successful (or empty) list fetch per type, for `GATEWAY_LIST_TTL_MS`.
+    gateways_fetched_at: HashMap<GatewayType, i64>,
     pending_gateways: HashMap<RequestId, GatewayType>,
     pub recent: Option<(TunnelType, RecentGateways)>,
     pending_recent: Option<(RequestId, TunnelType)>,
@@ -470,6 +479,7 @@ impl NymLiteApp {
             gateways: HashMap::new(),
             gateways_loading: HashSet::new(),
             gateways_error: HashMap::new(),
+            gateways_fetched_at: HashMap::new(),
             pending_gateways: HashMap::new(),
             recent: None,
             pending_recent: None,
@@ -846,7 +856,19 @@ impl NymLiteApp {
 
     pub(crate) fn ensure_gateways_for_mode(&mut self, mode: VpnMode) {
         for gw_type in mode.gateway_types() {
-            if self.gateways.contains_key(&gw_type) || self.gateways_loading.contains(&gw_type) {
+            if self.gateways_loading.contains(&gw_type) {
+                continue;
+            }
+            // Refetch when the cached list is older than the TTL so a
+            // long-running app picks up gateways that joined (or changed
+            // ASN class) since launch. The old list keeps rendering until
+            // the reply lands.
+            let fresh = self.gateways.contains_key(&gw_type)
+                && self
+                    .gateways_fetched_at
+                    .get(&gw_type)
+                    .is_some_and(|at| Self::now_ms() - *at < GATEWAY_LIST_TTL_MS);
+            if fresh {
                 continue;
             }
             self.gateways_loading.insert(gw_type);
@@ -1078,9 +1100,13 @@ impl NymLiteApp {
                 Ok(CommandOutput::Gateways { gateways, .. }) if !gateways.is_empty() => {
                     self.gateways_error.remove(&gw_type);
                     self.gateways.insert(gw_type, gateways);
+                    self.gateways_fetched_at.insert(gw_type, Self::now_ms());
                     loaded = true;
                 }
                 Ok(_) => {
+                    // Stamp even an empty reply so per-frame ensure calls do
+                    // not hammer the daemon while it has no list yet.
+                    self.gateways_fetched_at.insert(gw_type, Self::now_ms());
                     self.gateways_error.insert(
                         gw_type,
                         "Exit locations are not available yet. Try again in a moment.".to_owned(),
@@ -3314,6 +3340,7 @@ pub(crate) mod tests {
             gateways: HashMap::new(),
             gateways_loading: HashSet::new(),
             gateways_error: HashMap::new(),
+            gateways_fetched_at: HashMap::new(),
             pending_gateways: HashMap::new(),
             recent: None,
             pending_recent: None,
@@ -3373,6 +3400,29 @@ pub(crate) mod tests {
         assert!(app.refresh_wait.is_none());
         assert!(app.refresh_watchdog.is_none());
         assert_eq!(app.gateways_for(GatewayType::Wg).len(), 1);
+    }
+
+    #[test]
+    fn stale_gateway_list_is_refetched_after_ttl() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.gateways
+            .insert(GatewayType::Wg, vec![gateway("wg1", "DE")]);
+        app.gateways_fetched_at.insert(
+            GatewayType::Wg,
+            NymLiteApp::now_ms() - GATEWAY_LIST_TTL_MS - 1,
+        );
+        app.ensure_gateways_for_mode(VpnMode::Wg);
+        let list = commands.try_recv().expect("stale list must refetch");
+        assert!(matches!(
+            list.command,
+            Command::ListGateways(GatewayType::Wg)
+        ));
+        // Fresh stamp: no refetch queued.
+        app.gateways_loading.clear();
+        app.gateways_fetched_at
+            .insert(GatewayType::Wg, NymLiteApp::now_ms());
+        app.ensure_gateways_for_mode(VpnMode::Wg);
+        assert!(commands.try_recv().is_err(), "fresh list must not refetch");
     }
 
     #[test]
