@@ -862,7 +862,7 @@ pub fn install_daemon_only(
            for ($i=0; $i -lt 15; $i++) {{ $q = sc.exe query nym-vpnd 2>$null | Out-String; if ($q -match '1060') {{ break }}; Start-Sleep -Seconds 2 }}\n\
            foreach ($f in @({files_lit})) {{\n\
              $copied=$false\n\
-             for ($i=0; $i -lt 12; $i++) {{ try {{ Copy-Item '{stage_lit}\\$f' \"$dst\\$f\" -Force; $copied=$true; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}\n\
+             for ($i=0; $i -lt 12; $i++) {{ try {{ Copy-Item \"{stage_lit}\\$f\" \"$dst\\$f\" -Force; $copied=$true; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}\n\
              if (-not $copied) {{ throw \"could not copy payload file (in use?): $f\" }}\n\
            }}\n\
            try {{ pnputil.exe /add-driver \"$dst\\nymvpn-split-tunnel.inf\" /install | Out-Null }} catch {{ Write-Output \"pnputil skipped: $_\" }}\n\
