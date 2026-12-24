@@ -574,6 +574,11 @@ impl NymLiteApp {
     /// cannot leak. Capped backoff: 2s, 5s, 10s, 20s, 30s (max 5 attempts);
     /// a manual Disconnect (see `disconnect`) cancels the cycle.
     fn maybe_drop_reconnect(&mut self, now: i64) {
+        // Defense in depth: an intentional disconnect must never be
+        // resurrected here, whatever the caller/keying state.
+        if self.disconnect_requested {
+            return;
+        }
         if !self.was_connected || self.busy_connect {
             return;
         }
@@ -698,8 +703,18 @@ impl NymLiteApp {
                 self.connecting_retry_attempt = 0;
                 self.connect_watchdog_fired = false;
                 self.connect_auto_reconnect = false;
-                self.disconnect_requested = false;
-                self.was_connected = true;
+                // While a user disconnect is in flight the daemon may
+                // still report Connected for a few frames — including
+                // after the Disconnect RPC result has already been
+                // processed. Clearing `disconnect_requested` (and
+                // re-arming `was_connected`) here would make the
+                // eventual Disconnected look like an unexpected drop
+                // and auto-reconnect. The flag is consumed by the
+                // Disconnected/Error branches (or cleared by connect()
+                // / a failed-disconnect result), never here.
+                if !self.disconnect_requested {
+                    self.was_connected = true;
+                }
                 self.drop_reconnect_attempts = 0;
                 self.drop_reconnect_at_ms = None;
             }
@@ -1343,6 +1358,13 @@ impl NymLiteApp {
             if let Err(err) = result {
                 let text = friendly_error(command, &err);
                 self.push_notice(NoticeKind::Danger, text);
+                // The tunnel is still up: drop the intentional-
+                // disconnect intent and restore drop detection so a
+                // later genuine drop still auto-reconnects.
+                if self.disconnect_requested {
+                    self.disconnect_requested = false;
+                    self.was_connected = true;
+                }
             }
             return;
         }
@@ -4832,6 +4854,136 @@ pub(crate) mod tests {
         assert_eq!(app.config.as_ref().unwrap().custom_dns.dns_servers, servers);
         app.handle_command_result(set.id, "Set DNS servers", Ok(CommandOutput::Unit));
         assert!(app.account_ui.pending_chain.is_none());
+    }
+
+    fn connected_tunnel() -> TunnelState {
+        let node = || nym_vpn_lib_types::WireguardNode {
+            endpoint: "1.2.3.4:51820".parse().unwrap(),
+            public_key: "x".to_owned(),
+            private_ipv4: "10.0.0.2".parse().unwrap(),
+            private_ipv6: None,
+        };
+        TunnelState::Connected {
+            connection_data: nym_vpn_lib_types::ConnectionData {
+                entry_gateway: nym_vpn_lib_types::GatewayLightInfo::new(
+                    "entry1".to_owned(),
+                    Some("JP".to_owned()),
+                ),
+                exit_gateway: nym_vpn_lib_types::GatewayLightInfo::new(
+                    "exit1".to_owned(),
+                    Some("KR".to_owned()),
+                ),
+                connected_at: time::OffsetDateTime::now_utc(),
+                tunnel: nym_vpn_lib_types::TunnelConnectionData::Wireguard(
+                    nym_vpn_lib_types::WireguardConnectionData {
+                        entry_bridge_addr: None,
+                        entry: node(),
+                        exit: node(),
+                    },
+                ),
+            },
+        }
+    }
+
+    #[test]
+    fn manual_disconnect_is_not_resurrected_as_unexpected_drop() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.tunnel = Some(connected_tunnel());
+        app.track_connecting();
+        assert!(app.was_connected);
+
+        app.disconnect();
+        let disc = commands.try_recv().expect("Disconnect queued");
+        assert!(matches!(disc.command, Command::Disconnect));
+        assert!(app.disconnect_requested);
+
+        // Daemon still reports Connected for a few frames while the
+        // disconnect is in flight: the intent must survive them.
+        app.track_connecting();
+        app.track_connecting();
+        assert!(
+            app.disconnect_requested,
+            "intent cleared by Connected frames"
+        );
+        assert!(!app.was_connected);
+
+        // The RPC result lands before the tunnel-state event: frames
+        // in between still report Connected and must not clear it.
+        app.handle_command_result(disc.id, "Disconnect", Ok(CommandOutput::Unit));
+        app.track_connecting();
+        assert!(
+            app.disconnect_requested,
+            "intent cleared between RPC result and tunnel state"
+        );
+        assert!(!app.was_connected);
+
+        // The disconnect lands: no auto-reconnect, no drop attempts.
+        app.tunnel = Some(TunnelState::Disconnected);
+        app.track_connecting();
+        assert_eq!(app.drop_reconnect_attempts, 0);
+        assert!(!app.disconnect_requested);
+        assert!(!app.was_connected);
+        assert!(commands.try_recv().is_err(), "no reconnect may be queued");
+    }
+
+    #[test]
+    fn genuine_drop_still_auto_reconnects() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.tunnel = Some(connected_tunnel());
+        app.track_connecting();
+        assert!(app.was_connected);
+
+        app.tunnel = Some(TunnelState::Disconnected);
+        app.track_connecting();
+        assert_eq!(app.drop_reconnect_attempts, 1);
+        let connect = commands.try_recv().expect("auto-reconnect Connect queued");
+        assert!(matches!(connect.command, Command::Connect));
+    }
+
+    #[test]
+    fn watchdog_restart_still_reconnects_after_its_disconnect() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.tunnel = Some(connected_tunnel());
+        app.disconnect();
+        let disc = commands.try_recv().expect("Disconnect queued");
+        // Watchdog re-arms right after calling disconnect().
+        app.connect_auto_reconnect = true;
+        app.handle_command_result(disc.id, "Disconnect", Ok(CommandOutput::Unit));
+
+        app.tunnel = Some(TunnelState::Disconnected);
+        app.track_connecting();
+        assert_eq!(
+            app.drop_reconnect_attempts, 0,
+            "watchdog path, not drop path"
+        );
+        let connect = commands.try_recv().expect("watchdog Connect queued");
+        assert!(matches!(connect.command, Command::Connect));
+    }
+
+    #[test]
+    fn failed_disconnect_restores_drop_detection() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.tunnel = Some(connected_tunnel());
+        app.track_connecting();
+        app.disconnect();
+        let disc = commands.try_recv().expect("Disconnect queued");
+        app.handle_command_result(
+            disc.id,
+            "Disconnect",
+            Err(crate::bridge::SETTINGS_RPC_FAILED_CODE.to_owned()),
+        );
+        assert!(!app.disconnect_requested);
+        assert!(
+            app.was_connected,
+            "tunnel still up after a failed disconnect"
+        );
+
+        // A later genuine drop still auto-reconnects.
+        app.tunnel = Some(TunnelState::Disconnected);
+        app.track_connecting();
+        assert_eq!(app.drop_reconnect_attempts, 1);
+        let connect = commands.try_recv().expect("auto-reconnect Connect queued");
+        assert!(matches!(connect.command, Command::Connect));
     }
 
     #[test]
