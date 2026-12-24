@@ -1,0 +1,47 @@
+name: nymlite
+
+on:
+  push:
+    paths:
+      - "nymlite-desktop/**"
+      - "nym-vpn-core/crates/nym-vpn-lib-types/**"
+      - "nym-vpn-core/crates/nym-vpn-proto/**"
+      - ".github/workflows/nymlite.yml"
+  pull_request:
+    paths:
+      - "nymlite-desktop/**"
+      - "nym-vpn-core/crates/nym-vpn-lib-types/**"
+      - "nym-vpn-core/crates/nym-vpn-proto/**"
+      - ".github/workflows/nymlite.yml"
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: nymlite-desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc and MinGW windres
+        shell: pwsh
+        run: choco install protoc mingw -y --no-progress
+
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Unit tests
+        run: cargo test -p nymlite-app
+
+      - name: Release build
+        run: cargo build --release -p nymlite-app
+
+      - name: Upload release exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: NymLite
+          path: target/release/NymLite.exe
+          if-no-files-found: error
