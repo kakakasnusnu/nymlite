@@ -673,6 +673,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                     paint_route_arc(&stage_painter, from, to, map_rect, false);
                 }
                 paint_stage_bottom_fade(&stage_painter, stage_rect);
+                paint_stage_side_fades(&stage_painter, stage_rect);
                 let hollow = !matches!(snap.kind, TunnelKind::Connected | TunnelKind::Connecting);
                 if let (Some(marker), Some(pos)) = (snap.entry_marker.as_ref(), entry_pos) {
                     if paint_marker(
@@ -1445,6 +1446,12 @@ fn paint_circle_glow(painter: &Painter, center: Pos2, diameter: f32, blur: u8, c
 /// it softens the crop edge above the dock, it must not dim a band of map.
 const STAGE_FADE_H: f32 = 80.0;
 
+/// Width of the Connect stage left/right edge fades (points). Symmetric
+/// treatment of both horizontal crop edges so a landmass cut on one side
+/// and open ocean on the other reads as deliberate framing, not uneven
+/// cropping.
+const STAGE_SIDE_FADE_W: f32 = 70.0;
+
 /// Fades the bottom of the Connect map stage into the window background so
 /// the cropped map edge (and the ocean areas flanking the dock card) blend
 /// out instead of ending in a hard line. Eased three-stop gradient (barely
@@ -1479,6 +1486,44 @@ fn paint_stage_bottom_fade(painter: &Painter, stage_rect: Rect) {
     mesh.add_triangle(2, 4, 5);
     mesh.add_triangle(2, 5, 3);
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Fades both horizontal edges of the Connect map stage into the window
+/// background, mirroring `paint_stage_bottom_fade` rotated 90°. The cover-fit
+/// map crops land on one side while the other side is ocean; identical eased
+/// fades on both edges make the crop read as intentional framing. Painted
+/// after world+arc but before markers, so pins stay crisp.
+fn paint_stage_side_fades(painter: &Painter, stage_rect: Rect) {
+    let w = STAGE_SIDE_FADE_W.min(stage_rect.width() * 0.25);
+    if w <= 0.0 || stage_rect.height() <= 0.0 {
+        return;
+    }
+    let bg = theme::BG;
+    let vertex = |pos: Pos2, a: u8| egui::epaint::Vertex {
+        pos,
+        uv: egui::epaint::WHITE_UV,
+        color: Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a),
+    };
+    // (distance from the stage edge, alpha) stops: full at the edge, eased
+    // out to nothing at the inner boundary.
+    let stops = [(0.0_f32, 255_u8), (w * 0.45, 70), (w, 0)];
+    for left_side in [true, false] {
+        let mut mesh = egui::Mesh::default();
+        for &(d, a) in &stops {
+            let x = if left_side {
+                stage_rect.left() + d
+            } else {
+                stage_rect.right() - d
+            };
+            mesh.vertices.push(vertex(pos2(x, stage_rect.top()), a));
+            mesh.vertices.push(vertex(pos2(x, stage_rect.bottom()), a));
+        }
+        mesh.add_triangle(0, 2, 3);
+        mesh.add_triangle(0, 3, 1);
+        mesh.add_triangle(2, 4, 5);
+        mesh.add_triangle(2, 5, 3);
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }
 
 /// Vertical shift for the cover-fit map rect so the route markers land
