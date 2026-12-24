@@ -152,8 +152,11 @@ truncated by the shell wrapper (this bit once).
 The owner granted full self-verification (scripted input + screenshots) for
 the Connect parity / Locations / polish rounds; all were verified against the
 legacy build at 1600×1000 (Connect drag+wheel: 0 differing map pixels;
-Locations wheel: identical 400%, double-click 180%). Current build:
-`%CARGO_TARGET_DIR%\release\NymLite.exe` (main checkout `CARGO_TARGET_DIR`).
+Locations wheel: identical 400%, double-click 180%). Current build (241 tests): `%CARGO_TARGET_DIR%\release\NymLite.exe`
+(main checkout `CARGO_TARGET_DIR`); release asset is the NSIS installer
+`NymLite_<version>_x64-setup.exe` (see `installer/NymLite.nsi`), which
+installs the app plus the bundled `nym-vpnd` daemon service only — the
+official Nym GUI app is never installed.
 Launch with `nym-vpnd` Running verified live ("Service connected", no UAC).
 Daemon-down auto-start also live-tested with owner permission (service
 stopped while disconnected → one UAC → Running → "Service connected");
@@ -163,7 +166,7 @@ with stage+elapsed progress likewise verified live, agent unaffected.
 ## If resuming from scratch
 
 1. Read this file + `nymlite-desktop/README.md`; verify branch
-   `nymlite/native-shell`, HEAD `29ae5e0` (or newer), `git status --short` clean.
+   `nymlite/native-shell` at latest `main`, `git status --short` clean.
 2. Ask the owner which pending verification items passed/failed.
 3. Failed items → one OpenCode fix run (brief via file, new worktree,
    `%CARGO_TARGET_DIR%`), gate, hard-reviewer, ff-merge, ask owner again.

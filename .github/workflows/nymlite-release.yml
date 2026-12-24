@@ -59,7 +59,8 @@ jobs:
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
           if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
           $setup = "NymLite_${version}_x64-setup.exe"
-          & $makensis "-DSRCDIR=D:/release-assets/src" "-DVERSION=$version" "-DOUTFILE=D:/release-assets/$setup" installer/NymLite.nsi
+          $nsi = Join-Path $PWD "installer/NymLite.nsi"
+          & $makensis "-DSRCDIR=D:/release-assets/src" "-DVERSION=$version" "-DOUTFILE=D:/release-assets/$setup" $nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
           $hash = (Get-FileHash "D:/release-assets/$setup" -Algorithm SHA256).Hash.ToLower()
           "$hash  $setup" | Set-Content -Encoding ascii D:/release-assets/SHA256SUMS.txt
