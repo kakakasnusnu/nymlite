@@ -489,11 +489,25 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         snap.entry_marker.as_ref().map(|m| (m.lat, m.lon, m.ghost)),
         snap.exit_marker.as_ref().map(|m| (m.lat, m.lon, m.ghost)),
     );
-    let marker_points: Vec<Pos2> = [snap.entry_marker.as_ref(), snap.exit_marker.as_ref()]
-        .into_iter()
-        .flatten()
-        .map(|m| map::project(m.lat as f32, m.lon as f32))
-        .collect();
+    // Wrap-aware: place the exit point on the dateline copy nearest the
+    // entry point so Pacific routes frame across the seam instead of
+    // spanning the whole world.
+    let marker_points: Vec<Pos2> = {
+        let entry_pt = snap
+            .entry_marker
+            .as_ref()
+            .map(|m| map::project(m.lat as f32, m.lon as f32));
+        let mut pts: Vec<Pos2> = entry_pt.into_iter().collect();
+        if let Some(exit) = snap.exit_marker.as_ref() {
+            let exit_pt = map::project(exit.lat as f32, exit.lon as f32);
+            let exit_pt = match pts.first() {
+                Some(&e) => map::wrap_point_near(exit_pt, e.x),
+                None => exit_pt,
+            };
+            pts.push(exit_pt);
+        }
+        pts
+    };
     let target_view = view_for_points(&marker_points);
     app.connect_route_key = Some(route_key);
     app.connect_view = Some(target_view);
@@ -576,38 +590,57 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             // an oversized `.connect-map` frame: width min(100% - 32px, 1060),
             // aspect ratio from the map, centered vertically in the stage.
             // It is NOT shrunk to fit the stage height.
-            let (stage_rect, mut map_rect) =
+            let (stage_rect, map_rect) =
                 connect_stage_and_map(rect, card_top, ctx.screen_rect().height());
             let map_ok =
                 map_rect.width() > 1.0 && map_rect.height() > 1.0 && stage_rect.height() > 0.0;
 
-            // Baseline marker positions for hit-testing and painting.
-            let (entry_pos, exit_pos) = markers_screen_points(
+            // Baseline marker positions for hit-testing and painting, with
+            // the marker-aware vertical anchor applied.
+            let mut view = view;
+            let base_map_rect = map_rect;
+            let (mut map_rect, mut entry_pos, mut exit_pos) = project_and_anchor(
                 map_rect,
+                stage_rect,
                 view,
                 snap.entry_marker.as_ref(),
                 snap.exit_marker.as_ref(),
             );
-            // Marker-aware vertical anchor: shift the cover-fit map so the
-            // marker pair sits centered in the visible stage (and the lower
-            // marker clears the dock/fade), then re-project.
-            let marker_ys: Vec<f32> = [entry_pos, exit_pos]
-                .iter()
-                .flatten()
-                .map(|p| p.y)
-                .collect();
-            let dy = marker_anchor_offset(map_rect, stage_rect, &marker_ys);
-            let (entry_pos, exit_pos) = if dy.abs() > 0.01 {
-                map_rect = map_rect.translate(vec2(0.0, dy));
-                markers_screen_points(
-                    map_rect,
-                    view,
-                    snap.entry_marker.as_ref(),
-                    snap.exit_marker.as_ref(),
-                )
-            } else {
-                (entry_pos, exit_pos)
-            };
+            // Guaranteed fit: if either anchored marker sits outside the
+            // visible stage box (e.g. a tall route inflated the view to
+            // full-world so the wrapped dateline copy falls off-edge),
+            // reframe on the wrapped midpoint and re-project once.
+            if let (Some(e), Some(x)) = (entry_pos, exit_pos) {
+                let box_left = stage_rect.left() + 24.0;
+                let box_right = stage_rect.right() - 24.0;
+                let box_top = stage_rect.top() + 28.0;
+                let box_bottom = stage_rect.bottom() - STAGE_FADE_H - 24.0;
+                let outside = |p: Pos2| {
+                    p.x < box_left || p.x > box_right || p.y < box_top || p.y > box_bottom
+                };
+                if outside(e) || outside(x) {
+                    if let (Some(em), Some(xm)) =
+                        (snap.entry_marker.as_ref(), snap.exit_marker.as_ref())
+                    {
+                        let entry_pt = map::project(em.lat as f32, em.lon as f32);
+                        let exit_pt = map::wrap_point_near(
+                            map::project(xm.lat as f32, xm.lon as f32),
+                            entry_pt.x,
+                        );
+                        view = ensure_route_fits(view, stage_rect, entry_pt, exit_pt);
+                        let (mr, ep, xp) = project_and_anchor(
+                            base_map_rect,
+                            stage_rect,
+                            view,
+                            snap.entry_marker.as_ref(),
+                            snap.exit_marker.as_ref(),
+                        );
+                        map_rect = mr;
+                        entry_pos = ep;
+                        exit_pos = xp;
+                    }
+                }
+            }
             let stage_painter = painter.with_clip_rect(stage_rect);
 
             // Draw the world, route arc and markers. The Connect map is the
@@ -1118,15 +1151,28 @@ fn markers_screen_points(
     {
         return (None, None);
     }
-    let to_pct = |marker: &RouteMarker| -> (f32, f32) {
-        let p = map::project(marker.lat as f32, marker.lon as f32);
+    let to_pct = |p: Pos2| -> (f32, f32) {
         (
             (p.x - view.x) / view.width * 100.0,
             (p.y - view.y) / view.height * 100.0,
         )
     };
-    let mut entry_pct = entry.map(to_pct);
-    let mut exit_pct = exit.map(to_pct);
+    // Wrap-aware: entry on the dateline copy nearest the view center
+    // (the view may itself cross the seam, e.g. x=670 width=740), exit on
+    // the copy nearest that entry copy. Without this the unwrapped entry
+    // projects far off-screen whenever the framing view wraps.
+    let view_cx = view.x + view.width * 0.5;
+    let entry_pt =
+        entry.map(|m| map::wrap_point_near(map::project(m.lat as f32, m.lon as f32), view_cx));
+    let exit_pt = exit.map(|m| {
+        let p = map::project(m.lat as f32, m.lon as f32);
+        match entry_pt {
+            Some(e) => map::wrap_point_near(p, e.x),
+            None => map::wrap_point_near(p, view_cx),
+        }
+    });
+    let mut entry_pct = entry_pt.map(to_pct);
+    let mut exit_pct = exit_pt.map(to_pct);
     if let (Some(a), Some(b)) = (entry_pct, exit_pct)
         && (a.0 - b.0).abs() < 2.0
         && (a.1 - b.1).abs() < 2.0
@@ -1429,7 +1475,91 @@ fn marker_anchor_offset(map_rect: Rect, stage_rect: Rect, marker_ys: &[f32]) -> 
     // cannot fit both.
     let marker_ceiling = stage_bottom - STAGE_FADE_H - MARKER_PIN_RADIUS - 9.0;
     dy = dy.min(marker_ceiling - bottom_y).max(lo);
+    // Hard stage clip beats the soft fade: if the top marker is still
+    // above the stage top (tall spans at full-world zoom cannot fit the
+    // fade-adjusted box), pull it back inside the stage and let the
+    // bottom marker intrude into the fade instead of losing the top pin
+    // entirely off-stage.
+    let top_pin_dy = content_top + MARKER_PIN_RADIUS + 9.0 - top_y;
+    if top_y + dy < content_top + MARKER_PIN_RADIUS + 9.0 {
+        let bottom_limit_dy = stage_bottom - MARKER_PIN_RADIUS - 2.0 - bottom_y;
+        dy = if bottom_limit_dy >= top_pin_dy {
+            top_pin_dy
+        } else {
+            (top_pin_dy + bottom_limit_dy) * 0.5
+        };
+        dy = dy.max(lo);
+    }
     dy
+}
+
+/// Projects markers into `map_rect` and shifts the rect vertically by the
+/// marker-anchor offset. Returns the (possibly shifted) rect and points.
+fn project_and_anchor(
+    map_rect: Rect,
+    stage_rect: Rect,
+    view: MapView,
+    entry: Option<&RouteMarker>,
+    exit: Option<&RouteMarker>,
+) -> (Rect, Option<Pos2>, Option<Pos2>) {
+    let (entry_pos, exit_pos) = markers_screen_points(map_rect, view, entry, exit);
+    let marker_ys: Vec<f32> = [entry_pos, exit_pos]
+        .iter()
+        .flatten()
+        .map(|p| p.y)
+        .collect();
+    let dy = marker_anchor_offset(map_rect, stage_rect, &marker_ys);
+    if dy.abs() > 0.01 {
+        let shifted = map_rect.translate(vec2(0.0, dy));
+        let (e2, x2) = markers_screen_points(shifted, view, entry, exit);
+        (shifted, e2, x2)
+    } else {
+        (map_rect, entry_pos, exit_pos)
+    }
+}
+
+/// Reframe `view` on the wrapped marker midpoint at the smallest width
+/// that keeps BOTH markers inside the visible stage box. The cover-fit
+/// screen rect is stage-derived, so the visible fractions of the map
+/// rect come from the stage alone: `map_h_px = max(stage_h,
+/// stage_w/aspect)`, `map_w_px = map_h_px * aspect`. Required view width
+/// follows from each axis's span / (visible fraction * margin). This may
+/// zoom IN from a full-width view (tall routes whose dateline copy would
+/// otherwise fall off-edge) or out from a tight one. Map-space points:
+/// `exit_pt` is already the dateline copy nearest `entry_pt` (span_x
+/// <= MAP_WIDTH/2 by construction, so a fitting width always exists on X).
+fn ensure_route_fits(_view: MapView, stage_rect: Rect, entry_pt: Pos2, exit_pt: Pos2) -> MapView {
+    let aspect = map::map_aspect();
+    let stage_w = stage_rect.width().max(1.0);
+    let stage_h = stage_rect.height().max(1.0);
+    let map_h_px = (stage_w / aspect).max(stage_h);
+    let map_w_px = map_h_px * aspect;
+    let visible_top = stage_rect.top() + 28.0;
+    let visible_bottom = stage_rect.bottom() - STAGE_FADE_H - 24.0;
+    let fw = ((stage_w - 48.0) / map_w_px).clamp(0.05, 1.0);
+    let fh = ((visible_bottom - visible_top) / map_h_px).clamp(0.05, 1.0);
+    let span_x = (exit_pt.x - entry_pt.x).abs();
+    let span_y = (exit_pt.y - entry_pt.y).abs();
+    let req_w = span_x / (fw * 0.92);
+    let req_h_w = (span_y / (fh * 0.92)) * aspect;
+    // Cap just below full width: `MapView::clamp` forces x=0 at width >=
+    // MAP_WIDTH, which would silently un-wrap a midpoint-centered view
+    // (painters/markers would disagree). 999 keeps the wrapped window.
+    let width = req_w
+        .max(req_h_w)
+        .clamp(map::MIN_VIEW_WIDTH, map::MAP_WIDTH - 1.0);
+    let height = width / aspect;
+    let cx = (entry_pt.x + exit_pt.x) * 0.5;
+    let cy = (entry_pt.y + exit_pt.y) * 0.5;
+    MapView {
+        // Even at full width, center on the wrapped midpoint (not x=0):
+        // painters draw the +MAP_WIDTH copy, and the nearest-copy pair
+        // (span_x <= 500) stays inside a 1000-wide window centered here.
+        x: map::wrap_x(cx - width * 0.5),
+        y: (cy - height * 0.5).clamp(0.0, (map::map_height() - height).max(0.0)),
+        width,
+        height,
+    }
 }
 
 /// Paints a clickable entry/exit pin matching legacy `.map-marker` /
@@ -1642,8 +1772,13 @@ fn paint_route_side(
     let icon_left = left;
     let (icon_w, text_left) = match display.code.as_deref() {
         Some(code) => {
+            // Optical alignment: flag height tracks the title's cap height
+            // (FONT_ROUTE_MAIN ~20px → ~15px caps) and stays centered on
+            // the same row center as the text and kicker dot.
+            const FLAG_W: f32 = 21.0;
+            const FLAG_H: f32 = 15.0;
             let flag_rect =
-                Rect::from_min_size(pos2(icon_left, main_y - 17.0 * 0.5), vec2(24.0, 17.0));
+                Rect::from_min_size(pos2(icon_left, main_y - FLAG_H * 0.5), vec2(FLAG_W, FLAG_H));
             let painted = flags.is_some_and(|f| f.paint(painter, flag_rect, code));
             if painted {
                 painter.rect_stroke(
@@ -1664,7 +1799,7 @@ fn paint_route_side(
                     fg,
                 );
             }
-            (24.0, icon_left + 24.0 + 9.0)
+            (FLAG_W, icon_left + FLAG_W + 9.0)
         }
         None => {
             paint_icon(
@@ -1881,10 +2016,13 @@ mod tests {
         let dy = marker_anchor_offset(map_rect, stage, &[140.0, 220.0]);
         assert!((dy - 48.7).abs() < 0.1, "dy={dy}");
         // Wide pair (100/420): centering alone (dy=-31.3) would leave the
-        // lowest marker at 389, inside the fade (top = 430-80=350). The
-        // marker clamp pulls it up: dy = 350 - 7 - 9 - 420 = -86.
+        // lowest marker at 389, inside the fade (top = 430-80=350), so the
+        // marker clamp pulls it up to dy=-86 — but that would clip the top
+        // marker above the stage, so the hard-clip override wins instead:
+        // top pin at content_top+16 (dy=-20), bottom pin at 400 sits in the
+        // fade but stays on stage above the dock.
         let dy = marker_anchor_offset(map_rect, stage, &[100.0, 420.0]);
-        assert!((dy - (-86.0)).abs() < 0.01, "dy={dy}");
+        assert!((dy - (-20.0)).abs() < 0.01, "dy={dy}");
         // Coverage clamp: a huge desired shift stops at the coverage edge
         // (map top may rise only to content top 64: dy_max = 64-(-50)=114).
         let dy = marker_anchor_offset(map_rect, stage, &[0.0, 10.0]);
@@ -2468,5 +2606,58 @@ mod tests {
             (entry_pos.y - exit_pos.y).abs() < 0.5,
             "same latitude stays aligned"
         );
+    }
+
+    #[test]
+    fn ensure_route_fits_keeps_wrapped_us_au_pair_visible() {
+        // Live geometry (175% DPI): logical window ~1067x711, stage
+        // 1053x306 below the top bar, dock card top at y=356. Entry/exit
+        // are the real US/AU country-centroid markers.
+        let rect = Rect::from_min_max(pos2(0.0, 60.0), pos2(1067.0, 660.0));
+        let (stage_rect, map_rect) = connect_stage_and_map(rect, 356.0, 711.0);
+        let entry = RouteMarker {
+            hop: Hop::Entry,
+            lat: 41.106824561403506,
+            lon: -97.59323859649123,
+            code: Some("US".to_owned()),
+            name: "entry".to_owned(),
+            ghost: false,
+        };
+        let exit = RouteMarker {
+            hop: Hop::Exit,
+            lat: -33.86828461538461,
+            lon: 151.20423076923078,
+            code: Some("AU".to_owned()),
+            name: "exit".to_owned(),
+            ghost: false,
+        };
+        let entry_pt = map::project(entry.lat as f32, entry.lon as f32);
+        let exit_pt =
+            map::wrap_point_near(map::project(exit.lat as f32, exit.lon as f32), entry_pt.x);
+        let view0 = map::view_for_points(&[entry_pt, exit_pt]);
+        let fitted = ensure_route_fits(view0, stage_rect, entry_pt, exit_pt);
+        let (map_rect2, e, x) =
+            project_and_anchor(map_rect, stage_rect, fitted, Some(&entry), Some(&exit));
+        let _ = map_rect2;
+        let (e, x) = (e.expect("entry on screen"), x.expect("exit on screen"));
+        // Both pins must be inside the hard stage clip (pin radius inset);
+        // for this tall span the exit pin may sit in the bottom fade.
+        let inside = |p: Pos2| {
+            p.x >= stage_rect.left() + MARKER_PIN_RADIUS
+                && p.x <= stage_rect.right() - MARKER_PIN_RADIUS
+                && p.y >= stage_rect.top() + MARKER_PIN_RADIUS
+                && p.y <= stage_rect.bottom() - MARKER_PIN_RADIUS
+        };
+        assert!(
+            inside(e),
+            "entry {e:?} outside stage {stage_rect:?}, view {fitted:?}"
+        );
+        assert!(
+            inside(x),
+            "exit {x:?} outside stage {stage_rect:?}, view {fitted:?}"
+        );
+        // Arc endpoints are the projected (possibly wrapped-copy) points:
+        // both must be the wrapped pair, i.e. close in x, not across the map.
+        assert!((e.x - x.x).abs() < stage_rect.width() * 0.6);
     }
 }

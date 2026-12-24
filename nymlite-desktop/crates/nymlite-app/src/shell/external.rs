@@ -7,6 +7,8 @@
 //! hosts/ports are rejected before reaching the shell.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(any(windows, test))]
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlError {
@@ -192,6 +194,45 @@ pub fn open_url(url: &str) -> Result<(), String> {
     Err("opening external links is only implemented on Windows".to_owned())
 }
 
+#[cfg(any(windows, test))]
+fn log_folder_target(dir: &Path) -> PathBuf {
+    dir.to_path_buf()
+}
+
+/// Opens the app log folder (see `crate::shell::logger::log_dir`) in the OS
+/// file manager. The path is resolved internally; no caller-supplied path
+/// is accepted.
+#[cfg(windows)]
+pub fn open_log_folder() -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let dir = log_folder_target(&crate::shell::logger::log_dir());
+    std::fs::create_dir_all(&dir).map_err(|err| format!("create log folder: {err}"))?;
+    let operation = wide_null("open");
+    let target = wide_null(&dir.to_string_lossy());
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err("the log folder could not be opened".to_owned())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_log_folder() -> Result<(), String> {
+    Err("unsupported platform".to_owned())
+}
+
 /// Convenience for the Onboarding notice: success or a safe error message.
 pub fn open_external(url: &str) -> String {
     match open_url(url) {
@@ -301,6 +342,14 @@ mod tests {
 
         let too_long = format!("https://example.com/{}", "a".repeat(2048));
         assert_eq!(validate_https_url(&too_long), Err(UrlError::TooLong));
+    }
+
+    #[test]
+    fn log_folder_target_returns_given_dir() {
+        assert_eq!(
+            log_folder_target(Path::new("some/logs")),
+            std::path::PathBuf::from("some/logs")
+        );
     }
 
     #[test]

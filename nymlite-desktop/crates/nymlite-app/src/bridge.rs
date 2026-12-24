@@ -31,9 +31,9 @@ use std::time::Duration;
 use nym_vpn_lib_types::{
     AccountCommandError, AccountControllerState, BridgeMode, BridgeTransport, DnsServer,
     EntryPoint, ExitPoint, FrontingMode, Gateway, GatewayType, GetRecentGatewaysParams,
-    ListGatewaysOptions, MixnetTrafficConfig, ParsedAccountLinks, RecentGateways, SplitApp,
-    TunnelEvent, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig, VpnServiceInfo,
-    ZeroizingStoreAccountRequest,
+    HttpRpcSettings, ListGatewaysOptions, MixnetTrafficConfig, ParsedAccountLinks, RecentGateways,
+    Socks5Settings, Socks5Status, SplitApp, TunnelEvent, TunnelState, TunnelType,
+    VpnAccountSummary, VpnServiceConfig, VpnServiceInfo, ZeroizingStoreAccountRequest,
 };
 use nym_vpn_proto::rpc_client::{Error as RpcError, RpcClient};
 use tokio::sync::Notify;
@@ -214,6 +214,11 @@ pub enum Command {
     SetGatewayIndependenceNotifications(bool),
     NetworkStatsSetEnabled(bool),
     NetworkStatsAllowDisconnected(bool),
+    NetworkStatsResetSeed,
+    SetEnableQuad9(bool),
+    EnableSocks5(Socks5Settings, HttpRpcSettings, ExitPoint),
+    DisableSocks5,
+    GetSocks5Status,
     SplitTunnelSetEnabled(bool),
     SplitTunnelAddApp(String),
     SplitTunnelRemoveApp(String),
@@ -265,6 +270,11 @@ impl Command {
             }
             Self::NetworkStatsSetEnabled(_) => "Set network statistics",
             Self::NetworkStatsAllowDisconnected(_) => "Set statistics when disconnected",
+            Self::NetworkStatsResetSeed => "Reset statistics identity",
+            Self::SetEnableQuad9(_) => "Set Quad9 DNS",
+            Self::EnableSocks5(..) => "Enable SOCKS5 proxy",
+            Self::DisableSocks5 => "Disable SOCKS5 proxy",
+            Self::GetSocks5Status => "Load SOCKS5 status",
             Self::SplitTunnelSetEnabled(_) => "Set split tunneling",
             Self::SplitTunnelAddApp(_) => "Add split tunnel app",
             Self::SplitTunnelRemoveApp(_) => "Remove split tunnel app",
@@ -303,6 +313,11 @@ impl Command {
                 | Self::SetGatewayIndependenceNotifications(_)
                 | Self::NetworkStatsSetEnabled(_)
                 | Self::NetworkStatsAllowDisconnected(_)
+                | Self::NetworkStatsResetSeed
+                | Self::SetEnableQuad9(_)
+                | Self::EnableSocks5(..)
+                | Self::DisableSocks5
+                | Self::GetSocks5Status
                 | Self::SplitTunnelSetEnabled(_)
                 | Self::SplitTunnelAddApp(_)
                 | Self::SplitTunnelRemoveApp(_)
@@ -332,6 +347,7 @@ pub enum CommandOutput {
     AccountId(Option<String>),
     AccountSummary(Option<VpnAccountSummary>),
     AccountLinks(ParsedAccountLinks),
+    Socks5Status(Socks5Status),
 }
 
 /// What the bridge thread sends to the UI thread.
@@ -756,6 +772,16 @@ trait SessionClient {
     async fn set_gateway_independence_notifications(&mut self, enable: bool) -> Result<(), String>;
     async fn network_stats_set_enabled(&mut self, enabled: bool) -> Result<(), String>;
     async fn network_stats_allow_disconnected(&mut self, allow: bool) -> Result<(), String>;
+    async fn network_stats_reset_seed(&mut self) -> Result<(), String>;
+    async fn set_enable_quad9(&mut self, enable: bool) -> Result<(), String>;
+    async fn enable_socks5(
+        &mut self,
+        socks5_settings: Socks5Settings,
+        http_rpc_settings: HttpRpcSettings,
+        exit_point: ExitPoint,
+    ) -> Result<(), String>;
+    async fn disable_socks5(&mut self) -> Result<(), String>;
+    async fn get_socks5_status(&mut self) -> Result<Socks5Status, String>;
     async fn is_split_tunnel_supported(&mut self) -> Result<bool, String>;
     async fn set_enable_split_tunnel(&mut self, enable: bool) -> Result<(), String>;
     async fn add_split_tunnel_app(&mut self, app: SplitApp) -> Result<(), String>;
@@ -973,6 +999,37 @@ impl SessionClient for RpcClient {
         RpcClient::network_stats_allow_disconnected(self, allow)
             .await
             .map_err(rpc_error)
+    }
+
+    async fn network_stats_reset_seed(&mut self) -> Result<(), String> {
+        RpcClient::network_stats_reset_seed(self, None)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn set_enable_quad9(&mut self, enable: bool) -> Result<(), String> {
+        RpcClient::set_enable_quad9(self, enable)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn enable_socks5(
+        &mut self,
+        socks5_settings: Socks5Settings,
+        http_rpc_settings: HttpRpcSettings,
+        exit_point: ExitPoint,
+    ) -> Result<(), String> {
+        RpcClient::enable_socks5(self, socks5_settings, http_rpc_settings, exit_point)
+            .await
+            .map_err(rpc_error)
+    }
+
+    async fn disable_socks5(&mut self) -> Result<(), String> {
+        RpcClient::disable_socks5(self).await.map_err(rpc_error)
+    }
+
+    async fn get_socks5_status(&mut self) -> Result<Socks5Status, String> {
+        RpcClient::get_socks5_status(self).await.map_err(rpc_error)
     }
 
     async fn is_split_tunnel_supported(&mut self) -> Result<bool, String> {
@@ -1656,6 +1713,35 @@ async fn execute_command_inner<C: SessionClient>(
         )
         .await
         .map(|()| CommandOutput::Unit),
+        Command::NetworkStatsResetSeed => rpc_timeout(
+            timeout,
+            "reset statistics identity",
+            client.network_stats_reset_seed(),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::SetEnableQuad9(enabled) => {
+            rpc_timeout(timeout, "set Quad9 DNS", client.set_enable_quad9(enabled))
+                .await
+                .map(|()| CommandOutput::Unit)
+        }
+        Command::EnableSocks5(socks5_settings, http_rpc_settings, exit_point) => rpc_timeout(
+            timeout,
+            "enable SOCKS5 proxy",
+            client.enable_socks5(socks5_settings, http_rpc_settings, exit_point),
+        )
+        .await
+        .map(|()| CommandOutput::Unit),
+        Command::DisableSocks5 => {
+            rpc_timeout(timeout, "disable SOCKS5 proxy", client.disable_socks5())
+                .await
+                .map(|()| CommandOutput::Unit)
+        }
+        Command::GetSocks5Status => {
+            rpc_timeout(timeout, "load SOCKS5 status", client.get_socks5_status())
+                .await
+                .map(CommandOutput::Socks5Status)
+        }
         Command::SplitTunnelSetEnabled(enabled) => rpc_timeout(
             timeout,
             "set split tunneling",
@@ -2313,6 +2399,46 @@ mod tests {
             Ok(())
         }
 
+        async fn network_stats_reset_seed(&mut self) -> Result<(), String> {
+            self.record("network_stats_reset_seed").await;
+            Ok(())
+        }
+
+        async fn set_enable_quad9(&mut self, _enable: bool) -> Result<(), String> {
+            self.record("set_enable_quad9").await;
+            Ok(())
+        }
+
+        async fn enable_socks5(
+            &mut self,
+            _socks5_settings: Socks5Settings,
+            _http_rpc_settings: HttpRpcSettings,
+            _exit_point: ExitPoint,
+        ) -> Result<(), String> {
+            self.record("enable_socks5").await;
+            Ok(())
+        }
+
+        async fn disable_socks5(&mut self) -> Result<(), String> {
+            self.record("disable_socks5").await;
+            Ok(())
+        }
+
+        async fn get_socks5_status(&mut self) -> Result<Socks5Status, String> {
+            self.record("get_socks5_status").await;
+            Ok(Socks5Status {
+                state: nym_vpn_lib_types::Socks5State::Disabled,
+                socks5_settings: Socks5Settings {
+                    listen_address: None,
+                },
+                http_rpc_settings: HttpRpcSettings {
+                    listen_address: None,
+                },
+                error_message: None,
+                active_connections: 0,
+            })
+        }
+
         async fn is_split_tunnel_supported(&mut self) -> Result<bool, String> {
             self.record("is_split_tunnel_supported").await;
             Ok(true)
@@ -2824,13 +2950,30 @@ mod tests {
                 Command::GeoExclusionSetEnabled(true),
                 Command::GeoExclusionSetListenPort(1081),
                 Command::GeoExclusionSetCountries(vec!["CN".to_owned()]),
+                Command::NetworkStatsResetSeed,
+                Command::SetEnableQuad9(true),
+                Command::EnableSocks5(
+                    Socks5Settings {
+                        listen_address: "127.0.0.1:1080".parse().ok(),
+                    },
+                    HttpRpcSettings {
+                        listen_address: None,
+                    },
+                    ExitPoint::Country {
+                        two_letter_iso_country_code: "AU".to_owned(),
+                    },
+                ),
+                Command::DisableSocks5,
+                Command::GetSocks5Status,
             ] {
                 let output = execute_command(&mut fake, command, timeout)
                     .await
                     .expect("wave 5 settings command");
                 assert!(matches!(
                     output,
-                    CommandOutput::Unit | CommandOutput::Bool(true)
+                    CommandOutput::Unit
+                        | CommandOutput::Bool(true)
+                        | CommandOutput::Socks5Status(_)
                 ));
             }
 
@@ -2858,6 +3001,11 @@ mod tests {
                     "set_geo_exclusion_enabled",
                     "set_geo_exclusion_listen_port",
                     "set_geo_exclusion_excluded_countries",
+                    "network_stats_reset_seed",
+                    "set_enable_quad9",
+                    "enable_socks5",
+                    "disable_socks5",
+                    "get_socks5_status",
                 ]
             );
         });

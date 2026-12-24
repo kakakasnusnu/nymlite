@@ -63,8 +63,9 @@ pub struct PendingApply {
     /// `BridgeEvent::Config`), never for in-place optimistic UI mutations.
     pub config_revision: u64,
     pub error: Option<String>,
-    /// Tunnel was active at apply time: reconnect after the chain succeeds
-    /// so the new selection takes effect on the live tunnel.
+    /// "Apply & reconnect": after the chain succeeds, reconnect the live
+    /// tunnel (or connect fresh when disconnected) so the new selection
+    /// takes effect immediately.
     pub reconnect: bool,
 }
 
@@ -251,6 +252,37 @@ pub fn save_exit_class_pref(cls: ExitClass) {
     write_pref_lines(&with_exit_class_line(&read_pref_lines(), cls));
 }
 
+fn reset_used_from_lines(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("reset_used_on_refresh="))
+        .last()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+/// Loads the "reset used servers on Refresh" preference (`reset_used_on_refresh=1|0`).
+pub fn load_reset_used_on_refresh() -> bool {
+    reset_used_from_lines(&read_pref_lines())
+}
+
+fn with_reset_used_line(lines: &[String], value: bool) -> Vec<String> {
+    let mut out: Vec<String> = lines
+        .iter()
+        .filter(|line| !line.starts_with("reset_used_on_refresh="))
+        .cloned()
+        .collect();
+    out.push(format!(
+        "reset_used_on_refresh={}",
+        if value { 1 } else { 0 }
+    ));
+    out
+}
+
+/// Persists the reset-used preference, preserving all other pref lines.
+pub fn save_reset_used_on_refresh(value: bool) {
+    write_pref_lines(&with_reset_used_line(&read_pref_lines(), value));
+}
+
 /// Parses a `region_mark` value: `<hop>:<gateway_id>:<country>:<region>`.
 /// Region names may contain `:` (split into at most 4 parts).
 fn parse_region_mark(value: &str) -> Option<(Hop, ClientRegionMark)> {
@@ -324,7 +356,11 @@ impl LocationsUi {
         // and exit-class preference).
         let preserved: Vec<String> = read_pref_lines()
             .into_iter()
-            .filter(|line| line.starts_with("exit_history=") || line.starts_with("exit_class="))
+            .filter(|line| {
+                line.starts_with("exit_history=")
+                    || line.starts_with("exit_class=")
+                    || line.starts_with("reset_used_on_refresh=")
+            })
             .collect();
         write_pref_lines(&self.build_pref_lines(&preserved));
     }
@@ -504,7 +540,9 @@ pub fn apply_location(
         prev_datacenter,
         config_revision,
         error: None,
-        reconnect: app.tunnel_active(),
+        // "Apply & reconnect" always connects after a successful apply:
+        // reconnect the live tunnel, or connect fresh when disconnected.
+        reconnect: true,
     });
 }
 
@@ -647,9 +685,14 @@ fn finish_pending_apply(app: &mut NymLiteApp, pending: PendingApply) {
         app.locations_ui.draft = None;
     }
     // "Apply & reconnect": the daemon only stores the new node on
-    // SetEntry/ExitPoint, so cycle the live tunnel to apply it now.
-    if pending.reconnect && app.tunnel_active() {
-        app.request_reconnect();
+    // SetEntry/ExitPoint, so cycle the live tunnel to apply it now — or
+    // start a fresh connection when disconnected, as the label promises.
+    if pending.reconnect {
+        if app.tunnel_active() {
+            app.request_reconnect();
+        } else {
+            app.connect();
+        }
     }
 }
 
@@ -2809,6 +2852,7 @@ fn paint_rail(
                         });
                 },
             );
+            paint_scroll_bottom_fade(&rail_clip, body_rect);
             if let Some(event) = staged_event {
                 match event {
                     RegionEvent::SelectRegion {
@@ -3043,6 +3087,7 @@ fn paint_rail_favorites(
                 });
         },
     );
+    paint_scroll_bottom_fade(&clip, body);
     if let Some(id) = unpinned {
         toggle_favorite(ui_state, hop, &id);
     } else if let Some(id) = staged {
@@ -3056,6 +3101,33 @@ fn paint_rail_favorites(
         );
     }
     true
+}
+
+/// Soft fade at the bottom of a Locations scroll viewport so a partially
+/// visible last row dissolves into the panel instead of hard-cutting
+/// against the apply bar / panel border (which read as misalignment).
+fn paint_scroll_bottom_fade(painter: &egui::Painter, rect: Rect) {
+    const FADE_H: f32 = 26.0;
+    if rect.height() <= FADE_H || rect.width() <= 0.0 {
+        return;
+    }
+    let bg = theme::SURFACE;
+    let bottom = rect.bottom() - 1.5;
+    let top = bottom - FADE_H;
+    let vertex = |pos: Pos2, a: u8| egui::epaint::Vertex {
+        pos,
+        uv: egui::epaint::WHITE_UV,
+        color: Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a),
+    };
+    let clip = painter.with_clip_rect(rect);
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.push(vertex(pos2(rect.left(), top), 0));
+    mesh.vertices.push(vertex(pos2(rect.right(), top), 0));
+    mesh.vertices.push(vertex(pos2(rect.left(), bottom), 255));
+    mesh.vertices.push(vertex(pos2(rect.right(), bottom), 255));
+    mesh.add_triangle(0, 2, 3);
+    mesh.add_triangle(0, 3, 1);
+    clip.add(egui::Shape::mesh(mesh));
 }
 
 fn paint_rail_empty(painter: &egui::Painter, rect: Rect) {
@@ -3145,7 +3217,7 @@ fn show_apply_bar(
     let apply_tip = if reconnect {
         "Apply this selection and reconnect the active tunnel"
     } else {
-        "Apply this selection (reconnects when a tunnel is active)"
+        "Apply this selection and connect"
     };
     if rail {
         let left = rect.left() + 14.0;
@@ -3328,6 +3400,7 @@ fn show_list_view(
                 ui.set_height(inner.height());
                 ScrollArea::vertical()
                     .id_salt("loc-list-scroll")
+                    .max_height(inner.height())
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let row_w = ui.available_width();
@@ -4611,6 +4684,16 @@ mod tests {
             exit_class_from_lines(&["exit_class=garbage".to_owned()]),
             None
         );
+
+        // Reset-used writer round-trips and preserves other writers' lines.
+        let with_reset = with_reset_used_line(&swapped, true);
+        assert!(with_reset.contains(&"reset_used_on_refresh=1".to_owned()));
+        assert!(with_reset.contains(&"exit_class=datacenter".to_owned()));
+        assert!(reset_used_from_lines(&with_reset));
+        let cleared = with_reset_used_line(&with_reset, false);
+        assert!(cleared.contains(&"reset_used_on_refresh=0".to_owned()));
+        assert!(!reset_used_from_lines(&cleared));
+        assert!(!reset_used_from_lines(&[]));
     }
 
     #[test]

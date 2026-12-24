@@ -212,6 +212,40 @@ pub fn log_dir() -> PathBuf {
     crate::shell::window_state::data_dir().join("logs")
 }
 
+/// Reads the tail of `<dir>/nymlite.log`: only the last `max_lines` lines and
+/// at most `max_bytes` bytes. Missing/unreadable log yields an empty string.
+/// Plain read without `APPEND_LOCK` (the file is bounded by construction).
+pub fn recent_tail(dir: &Path, max_lines: usize, max_bytes: usize) -> String {
+    if max_lines == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    let Ok(bytes) = fs::read(dir.join(LOG_FILE)) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let mut out = lines[start..].join("\n");
+    if text.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    if out.len() > max_bytes {
+        let mut cut = out.len() - max_bytes;
+        while cut < out.len() && !out.is_char_boundary(cut) {
+            cut += 1;
+        }
+        out = out[cut..].to_owned();
+    }
+    out
+}
+
+/// Returns (current log path, current size or 0, old-log size or 0).
+pub fn log_file_info(dir: &Path) -> (PathBuf, u64, u64) {
+    let size = |path: &Path| fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let path = dir.join(LOG_FILE);
+    (path.clone(), size(&path), size(&dir.join(OLD_LOG_FILE)))
+}
+
 /// Initializes the process-wide logger. Failure is non-fatal (the app keeps
 /// running without file logging).
 pub fn init() -> Result<PathBuf, String> {
@@ -380,6 +414,51 @@ mod tests {
         append_line_limited(&dir, &line, 64).unwrap();
         let size = fs::metadata(dir.join(LOG_FILE)).unwrap().len();
         assert!(size <= 64, "size was {size}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_tail_missing_file_is_empty() {
+        let dir = temp_dir("tail-missing");
+        assert_eq!(recent_tail(&dir, 10, 1024), "");
+        assert_eq!(
+            log_file_info(&dir),
+            (dir.join(LOG_FILE), 0, 0),
+            "missing logs report zero sizes"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_tail_keeps_only_last_n_lines() {
+        let dir = temp_dir("tail-lines");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LOG_FILE), "one\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(recent_tail(&dir, 2, 1024), "three\nfour\n");
+        assert_eq!(recent_tail(&dir, 0, 1024), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_tail_respects_byte_cap() {
+        let dir = temp_dir("tail-bytes");
+        fs::create_dir_all(&dir).unwrap();
+        // Multi-byte chars pin the char-boundary cut.
+        fs::write(dir.join(LOG_FILE), "αααααααα").unwrap();
+        let tail = recent_tail(&dir, 10, 5);
+        assert!(tail.len() <= 5, "tail was {tail:?} ({} bytes)", tail.len());
+        assert!(tail.ends_with('α'));
+        assert_eq!(recent_tail(&dir, 10, 0), "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_file_info_reports_current_and_old_sizes() {
+        let dir = temp_dir("log-info");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LOG_FILE), "abc\n").unwrap();
+        fs::write(dir.join(OLD_LOG_FILE), "old\n").unwrap();
+        assert_eq!(log_file_info(&dir), (dir.join(LOG_FILE), 4, 4));
         let _ = fs::remove_dir_all(&dir);
     }
 }

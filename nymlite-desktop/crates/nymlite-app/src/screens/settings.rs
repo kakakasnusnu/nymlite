@@ -35,8 +35,8 @@ use eframe::egui::{
 use nym_vpn_lib_types::{
     AccountControllerErrorStateReason, AccountControllerState, BridgeMode, BridgeTransport,
     CustomDnsSettings, DnsServer, ExitPoint, FrontingMode, GeoExclusionSettings,
-    MixnetTrafficConfig, NymVpnSubscriptionKind, NymVpnSubscriptionStatus, VpnAccountSummary,
-    VpnServiceConfig,
+    MixnetTrafficConfig, NymVpnSubscriptionKind, NymVpnSubscriptionStatus, Socks5State,
+    Socks5Status, VpnAccountSummary, VpnServiceConfig,
 };
 
 use crate::app::{ChainKind, NoticeKind, NymLiteApp};
@@ -301,6 +301,11 @@ pub struct SettingsUiState {
     pub split_icons: crate::widgets::app_icon::AppIconCache,
     pub geo_draft: Option<GeoDraft>,
     pub geo_error: Option<String>,
+    /// Local-logs card: viewer open state, last loaded tail, copy feedback.
+    pub logs_open: bool,
+    pub logs_tail: Option<String>,
+    pub logs_copy_label: &'static str,
+    pub logs_copy_until: Option<Instant>,
 }
 
 impl Default for SettingsUiState {
@@ -320,6 +325,10 @@ impl Default for SettingsUiState {
             split_icons: crate::widgets::app_icon::AppIconCache::default(),
             geo_draft: None,
             geo_error: None,
+            logs_open: false,
+            logs_tail: None,
+            logs_copy_label: "Copy recent",
+            logs_copy_until: None,
         }
     }
 }
@@ -480,20 +489,28 @@ struct Snapshot {
     chain: Option<ChainKind>,
     /// Current authoritative config revision (draft freshness).
     config_revision: u64,
+    /// App-side "reset used servers on Refresh" preference.
+    reset_used_on_refresh: bool,
+    /// Last daemon-reported SOCKS5 status, if fetched.
+    socks5_status: Option<Socks5Status>,
+    /// Local log directory display path + total bytes (current + previous).
+    log_dir: String,
+    log_bytes: u64,
 }
 
 const CONNECTION_KEYWORDS: &str = "Connection vpn mode wireguard mixnet two-hop exit class \
     residential datacenter allow lan ipv6 ad blocking tracker conflict detection bridge \
     censorship auto layered encryption metadata gateway country region pinning fast second \
     automatic selection pinned specific overrides next local devices reach machine \
+    refresh reset used servers exit history rotation fresh 24h clear \
     route support known domains warn another firewall interceptor detected entry plain first";
 const STARTUP_KEYWORDS: &str = "Startup launch windows autostart sign in connect on startup \
     auto-connect auto_connect lockdown kill switch block traffic disconnected service tunnel \
     shell run key automatically";
 const DNS_KEYWORDS: &str = "Custom DNS dns resolver resolvers server servers plain tls https \
-    quic doh dot ip port server name sni query path apply revert";
+    quic doh dot ip port server name sni query path apply revert quad9 default allow";
 const PRIVACY_KEYWORDS: &str = "Privacy network statistics stats anonymous usage share \
-    disconnected geo-location geo location filter gateway country";
+    disconnected geo-location geo location filter gateway country seed identity reset";
 const SPLIT_TUNNEL_KEYWORDS: &str = "Split tunneling split tunnel applications apps bypass \
     executable path add remove listed application";
 const ADVANCED_KEYWORDS: &str = "Advanced network settings netstack userspace gateway \
@@ -506,6 +523,8 @@ const ACCOUNT_KEYWORDS: &str = "Account status active refresh account id copy cl
     out usage";
 const ABOUT_KEYWORDS: &str = "About version nymvpn nymlite daemon service network gplv3 \
     licence license trademark open-source";
+const LOGS_KEYWORDS: &str = "Local logs log logs file files troubleshooting diagnostics \
+    debug tail view copy open folder recent entries";
 
 enum Action {
     SetMode(VpnMode),
@@ -539,6 +558,13 @@ enum Action {
     RemoveSplitApp(String),
     ApplyGeo(GeoExclusionSettings),
     RevertGeo,
+    SetResetUsedOnRefresh(bool),
+    SetEnableQuad9(bool),
+    ResetStatsSeed,
+    SetSocks5Enabled(bool),
+    ToggleLogs,
+    OpenLogsFolder,
+    CopyLogs(String),
     RefreshAccount,
     CopyAccountId(String),
     StartForget,
@@ -549,6 +575,7 @@ enum Action {
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
     app.ensure_account_details();
     app.ensure_split_tunnel_supported();
+    app.ensure_socks5_status();
 
     if let Some(until) = app.account_ui.settings_ui.copy_until
         && Instant::now() >= until
@@ -558,7 +585,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
     }
 
     let Some(config) = app.config.as_ref().map(|config| config.as_ref().clone()) else {
-        render_unavailable(ctx);
+        render_unavailable(app, ctx);
         return;
     };
 
@@ -584,6 +611,14 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
         split_busy: app.split_tunnel_apps_busy(),
         chain: app.pending_chain_kind(),
         config_revision,
+        reset_used_on_refresh: app.reset_used_on_refresh,
+        socks5_status: app.socks5_status.clone(),
+        log_dir: crate::shell::logger::log_dir().display().to_string(),
+        log_bytes: {
+            let (_, cur, old) =
+                crate::shell::logger::log_file_info(&crate::shell::logger::log_dir());
+            cur + old
+        },
     };
     let mut actions: Vec<Action> = Vec::new();
 
@@ -630,6 +665,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                         let show_advanced = search_matches(query, ADVANCED_KEYWORDS);
                         let show_account = search_matches(query, ACCOUNT_KEYWORDS);
                         let show_about = search_matches(query, ABOUT_KEYWORDS);
+                        let show_logs = search_matches(query, LOGS_KEYWORDS);
                         let any_matched = show_connection
                             || show_startup
                             || show_dns
@@ -637,7 +673,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                             || show_split
                             || show_advanced
                             || show_account
-                            || show_about;
+                            || show_about
+                            || show_logs;
                         let mut first = true;
                         if show_connection {
                             connection_card(ui, grid_w, &snapshot, &mut actions);
@@ -690,6 +727,20 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                                 ui.add_space(18.0);
                             }
                             about_card(ui, grid_w, &snapshot);
+                            first = false;
+                        }
+                        if show_logs {
+                            if !first {
+                                ui.add_space(18.0);
+                            }
+                            logs_card(
+                                ui,
+                                grid_w,
+                                &snapshot.log_dir,
+                                snapshot.log_bytes,
+                                ui_state,
+                                &mut actions,
+                            );
                         }
                         if searching && !any_matched {
                             let text = format!("No settings match \"{}\"", snapshot.search_query);
@@ -793,6 +844,13 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                 ui.geo_draft = Some(geo_draft_from_config(&snapshot.config, config_revision));
                 ui.geo_error = None;
             }
+            Action::SetResetUsedOnRefresh(value) => app.set_reset_used_on_refresh(value),
+            Action::SetEnableQuad9(value) => app.set_enable_quad9(value),
+            Action::ResetStatsSeed => app.reset_network_stats_seed(),
+            Action::SetSocks5Enabled(value) => app.set_socks5_enabled(value),
+            Action::ToggleLogs => toggle_logs(app),
+            Action::OpenLogsFolder => open_logs_folder(app),
+            Action::CopyLogs(text) => copy_logs(app, ctx, text),
             Action::RefreshAccount => app.refresh_account(),
             Action::CopyAccountId(text) => {
                 ctx.copy_text(text);
@@ -814,9 +872,25 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
             app.account_ui.settings_ui.copy_until = None;
         }
     }
+    if let Some(until) = app.account_ui.settings_ui.logs_copy_until {
+        let now = Instant::now();
+        if until > now {
+            ctx.request_repaint_after(until - now);
+        } else {
+            app.account_ui.settings_ui.logs_copy_label = "Copy recent";
+            app.account_ui.settings_ui.logs_copy_until = None;
+        }
+    }
 }
 
-fn render_unavailable(ctx: &egui::Context) {
+fn render_unavailable(app: &mut NymLiteApp, ctx: &egui::Context) {
+    // Local logs stay accessible while the daemon is down — exactly when
+    // they matter most. Daemon-backed cards remain hidden behind the banner.
+    let log_dir = crate::shell::logger::log_dir();
+    let (_, cur, old) = crate::shell::logger::log_file_info(&log_dir);
+    let log_bytes = cur + old;
+    let log_dir_text = log_dir.display().to_string();
+    let mut actions: Vec<Action> = Vec::new();
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(theme::BG).inner_margin(Margin {
             left: 32,
@@ -848,10 +922,119 @@ fn render_unavailable(ctx: &egui::Context) {
                             None,
                             "Settings are unavailable until the VPN service is reachable.",
                         );
+                        ui.add_space(18.0);
+                        let ui_state = &mut app.account_ui.settings_ui;
+                        logs_card(ui, grid_w, &log_dir_text, log_bytes, ui_state, &mut actions);
                     },
                 );
             });
         });
+    for action in actions {
+        match action {
+            Action::ToggleLogs => toggle_logs(app),
+            Action::OpenLogsFolder => open_logs_folder(app),
+            Action::CopyLogs(text) => copy_logs(app, ctx, text),
+            _ => {}
+        }
+    }
+}
+
+fn toggle_logs(app: &mut NymLiteApp) {
+    let ui = &mut app.account_ui.settings_ui;
+    ui.logs_open = !ui.logs_open;
+    if ui.logs_open {
+        let tail =
+            crate::shell::logger::recent_tail(&crate::shell::logger::log_dir(), 100, 256 * 1024);
+        ui.logs_tail = Some(tail);
+    }
+}
+
+fn open_logs_folder(app: &mut NymLiteApp) {
+    if let Err(err) = crate::shell::external::open_log_folder() {
+        app.push_notice(NoticeKind::Danger, err);
+    }
+}
+
+fn copy_logs(app: &mut NymLiteApp, ctx: &egui::Context, text: String) {
+    ctx.copy_text(text);
+    let ui = &mut app.account_ui.settings_ui;
+    ui.logs_copy_label = "Copied";
+    ui.logs_copy_until = Some(Instant::now() + COPY_FEEDBACK);
+}
+
+/// Local logs card: path/size, open-folder, recent-tail viewer and copy.
+/// App-shell log only (daemon service logs are not reachable via the bridge).
+fn logs_card(
+    ui: &mut Ui,
+    width: f32,
+    log_dir: &str,
+    log_bytes: u64,
+    ui_state: &mut SettingsUiState,
+    actions: &mut Vec<Action>,
+) {
+    card(ui, "Local logs", width, |ui| {
+        block(ui, width, |ui| {
+            row_label(ui, "Local logs");
+            row_desc(
+                ui,
+                &format!(
+                    "{} ({:.0} KB on disk; keeps the last ~4 MB). \
+                     For troubleshooting — don't share publicly.",
+                    log_dir,
+                    log_bytes as f32 / 1024.0
+                ),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if buttons::small_button(ui, "Open logs folder", ButtonStyle::Secondary).clicked() {
+                    actions.push(Action::OpenLogsFolder);
+                }
+                let view_label = if ui_state.logs_open {
+                    "Hide recent"
+                } else {
+                    "View recent"
+                };
+                if buttons::small_button(ui, view_label, ButtonStyle::Secondary).clicked() {
+                    actions.push(Action::ToggleLogs);
+                }
+                if ui_state.logs_open
+                    && let Some(tail) = ui_state.logs_tail.clone()
+                    && !tail.is_empty()
+                    && buttons::small_button(ui, ui_state.logs_copy_label, ButtonStyle::Ghost)
+                        .clicked()
+                {
+                    actions.push(Action::CopyLogs(tail));
+                }
+            });
+        });
+        if ui_state.logs_open {
+            block(ui, width, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings-logs")
+                    .stick_to_bottom(true)
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match ui_state.logs_tail.as_deref() {
+                        Some(tail) if !tail.is_empty() => {
+                            ui.label(
+                                RichText::new(tail)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::TEXT_2),
+                            );
+                        }
+                        _ => {
+                            ui.label(
+                                RichText::new("No log entries yet.")
+                                    .size(12.5)
+                                    .color(theme::TEXT_DIM),
+                            );
+                        }
+                    });
+            });
+        }
+    });
 }
 
 fn widget_scroll(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -1130,6 +1313,39 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
                     if picked != snapshot.exit_class_pref {
                         actions.push(Action::SelectExitClass(picked));
                     }
+                }
+            },
+        );
+
+        // Reset used servers on Refresh (app-side preference, persisted
+        // with the Locations prefs; clears the 24h exit rotation history
+        // on each successful Refresh — current exit still excluded).
+        filtered_row(
+            ui,
+            width,
+            40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Reset used servers on Refresh refresh reset used servers exit history \
+                 rotation fresh 24h clear picked again",
+            ),
+            |ui| {
+                row_label(ui, "Reset used servers on Refresh");
+                row_desc(
+                    ui,
+                    "Clear the 24-hour exit rotation history each time you press \
+                     Refresh, so a recently used exit country can be picked again \
+                     (your current exit is still excluded).",
+                );
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    snapshot.reset_used_on_refresh,
+                    "Reset used servers on Refresh",
+                    "Clear the exit rotation history on each successful Refresh.",
+                ) {
+                    actions.push(Action::SetResetUsedOnRefresh(value));
                 }
             },
         );
@@ -1540,6 +1756,30 @@ fn dns_card(
             },
         );
 
+        row(
+            ui,
+            width,
+            40.0,
+            |ui| {
+                row_label(ui, "Allow Quad9 in default DNS");
+                row_desc(
+                    ui,
+                    "Include Quad9 resolvers when using the default DNS servers \
+                     (has no effect while custom DNS is on).",
+                );
+            },
+            |ui| {
+                if let Some(value) = toggle_control(
+                    ui,
+                    snapshot.config.default_dns.enable_quad9,
+                    "Allow Quad9 in default DNS",
+                    "Include Quad9 resolvers in the default DNS servers.",
+                ) {
+                    actions.push(Action::SetEnableQuad9(value));
+                }
+            },
+        );
+
         for index in 0..draft.rows.len() {
             let kind_salt = format!("settings-dns-kind-{index}");
             block(ui, width, |ui| {
@@ -1692,6 +1932,24 @@ fn privacy_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
                     "Use your country for gateway location filtering.",
                 ) {
                     actions.push(Action::SetGeoLocationFilter(value));
+                }
+            },
+        );
+        row(
+            ui,
+            width,
+            170.0,
+            |ui| {
+                row_label(ui, "Statistics identity");
+                row_desc(
+                    ui,
+                    "Reset the anonymous statistics seed so future statistics \
+                     use a new identity.",
+                );
+            },
+            |ui| {
+                if buttons::small_button(ui, "Reset identity", ButtonStyle::Secondary).clicked() {
+                    actions.push(Action::ResetStatsSeed);
                 }
             },
         );
@@ -1900,6 +2158,53 @@ fn advanced_card(
                 }
             },
         );
+        // SOCKS5 proxy: daemon-side service outside VpnServiceConfig.
+        // Enabling listens on 127.0.0.1:1080 routed via the configured exit.
+        {
+            let status = snapshot.socks5_status.as_ref();
+            let enabled = status.is_some_and(|s| s.state != Socks5State::Disabled);
+            let desc = match status {
+                None => {
+                    "Local SOCKS5 proxy (127.0.0.1:1080 via your exit). Loading status…".to_owned()
+                }
+                Some(s) => {
+                    let addr = s
+                        .socks5_settings
+                        .listen_address
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "127.0.0.1:1080".to_owned());
+                    format!(
+                        "Local SOCKS5 proxy at {addr}: {} ({} active connections).",
+                        s.state, s.active_connections
+                    )
+                }
+            };
+            row(
+                ui,
+                width,
+                40.0,
+                |ui| {
+                    row_label(ui, "SOCKS5 proxy");
+                    row_desc(ui, &desc);
+                    if let Some(s) = status
+                        && let Some(err) = &s.error_message
+                    {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err.clone()).size(12.0).color(theme::WARN));
+                    }
+                },
+                |ui| {
+                    if let Some(value) = toggle_control(
+                        ui,
+                        enabled,
+                        "SOCKS5 proxy",
+                        "Run a local SOCKS5 proxy via the configured exit.",
+                    ) {
+                        actions.push(Action::SetSocks5Enabled(value));
+                    }
+                },
+            );
+        }
         row(
             ui,
             width,

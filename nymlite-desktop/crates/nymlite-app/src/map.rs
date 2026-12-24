@@ -11,6 +11,8 @@ use eframe::egui::{Pos2, Rect, Vec2, pos2};
 use crate::assets::COUNTRIES;
 
 pub const MAP_WIDTH: f32 = 1000.0;
+/// Minimum Connect framing width (≈2.8× zoom-out limit from `viewForPoints`).
+pub const MIN_VIEW_WIDTH: f32 = 360.0;
 pub const MAP_LAT_TOP: f32 = 84.0;
 pub const MAP_LAT_BOTTOM: f32 = -72.0;
 /// Deepest interactive zoom (10× relative to the full world).
@@ -239,7 +241,6 @@ pub fn view_for_points(points: &[Pos2]) -> MapView {
     if points.is_empty() {
         return MapView::full();
     }
-    const MIN_VIEW_WIDTH: f32 = 360.0;
     const PAD_X: f32 = 280.0;
     const PAD_Y: f32 = 190.0;
 
@@ -264,11 +265,32 @@ pub fn view_for_points(points: &[Pos2]) -> MapView {
     let cx = (min_x + max_x) * 0.5;
     let cy = (min_y + max_y) * 0.5;
     MapView {
-        x: (cx - width * 0.5).clamp(0.0, MAP_WIDTH - width),
+        // No right-edge clamp: callers may pass dateline-wrapped points
+        // (exit copy past x=1000) whose midpoint sits past the edge.
+        // `wrap_x` normalizes into [0, MAP_WIDTH) and painters draw the
+        // +MAP_WIDTH offset copy when the viewport extends past the edge.
+        x: if width >= MAP_WIDTH {
+            0.0
+        } else {
+            wrap_x(cx - width * 0.5)
+        },
         y: (cy - height * 0.5).clamp(0.0, map_height() - height),
         width,
         height,
     }
+}
+
+/// Shift `p.x` by ±MAP_WIDTH (choosing the copy nearest `anchor_x`) so
+/// dateline-crossing pairs project next to each other instead of spanning
+/// the whole world. Used by the Connect screen's route framing/projection.
+pub fn wrap_point_near(p: Pos2, anchor_x: f32) -> Pos2 {
+    let mut x = p.x;
+    if x - anchor_x > MAP_WIDTH * 0.5 {
+        x -= MAP_WIDTH;
+    } else if anchor_x - x > MAP_WIDTH * 0.5 {
+        x += MAP_WIDTH;
+    }
+    pos2(x, p.y)
 }
 
 /// A cropped view framing `bbox`, with a little breathing room.

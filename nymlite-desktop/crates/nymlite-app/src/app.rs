@@ -12,8 +12,9 @@ use eframe::egui::{
 use nym_vpn_lib_types::{
     AccountControllerState, BridgeMode, BridgeTransport, CustomDnsSettings, DnsServer,
     EstablishConnectionState, ExitPoint, FrontingMode, Gateway, GatewayIndependence, GatewayType,
-    GeoExclusionSettings, MixnetTrafficConfig, NetworkStatisticsConfig, ParsedAccountLinks,
-    RecentGateways, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig,
+    GeoExclusionSettings, HttpRpcSettings, MixnetTrafficConfig, NetworkStatisticsConfig,
+    ParsedAccountLinks, RecentGateways, Socks5Settings, Socks5Status, TunnelState, TunnelType,
+    VpnAccountSummary, VpnServiceConfig,
 };
 
 use crate::bridge::{
@@ -141,6 +142,7 @@ enum SettingField {
     GeoExclusionEnabled,
     GeoExclusionListenPort,
     GeoExclusionCountries,
+    EnableQuad9,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +282,9 @@ struct PendingRefresh {
     error: Option<String>,
     /// Tunnel was active at Refresh time: reconnect after the exit change.
     reconnect: bool,
+    /// "Reset used servers on Refresh" was on at click time: clear the 24h
+    /// exit history on success (before recording the new exit).
+    reset_used: bool,
 }
 
 pub struct NymLiteApp {
@@ -347,6 +352,11 @@ pub struct NymLiteApp {
     exit_history_persist: bool,
     /// Persist `exit_class_pref` to locations-prefs.ini (false in unit tests).
     exit_class_persist: bool,
+    /// "Reset used servers on Refresh": clear the 24h exit history each
+    /// successful Refresh so a recently used exit can be picked again.
+    pub reset_used_on_refresh: bool,
+    /// Persist `reset_used_on_refresh` to locations-prefs.ini (false in tests).
+    reset_used_persist: bool,
 
     // Gateways for the route map and node summaries
     pub exit_class_pref: ExitClass,
@@ -358,6 +368,14 @@ pub struct NymLiteApp {
     pending_gateways: HashMap<RequestId, GatewayType>,
     pub recent: Option<(TunnelType, RecentGateways)>,
     pending_recent: Option<(RequestId, TunnelType)>,
+    /// Last SOCKS5 status reported by the daemon (Settings proxy card).
+    pub socks5_status: Option<Socks5Status>,
+    pending_socks5_status: Option<RequestId>,
+    /// Backoff after a failed SOCKS5 status query (retried after 5s, like
+    /// the split-tunnel support query) so Settings doesn't spin on RPCs.
+    socks5_status_retry_after: Option<Instant>,
+    pending_socks5_action: Option<RequestId>,
+    pending_stats_seed_reset: Option<RequestId>,
 
     // Settings and account (Phase 4)
     pub account_ui: AccountBookkeeping,
@@ -475,6 +493,8 @@ impl NymLiteApp {
             exit_history: crate::screens::locations::load_exit_history(),
             exit_history_persist: true,
             exit_class_persist: true,
+            reset_used_on_refresh: crate::screens::locations::load_reset_used_on_refresh(),
+            reset_used_persist: true,
             exit_class_pref: crate::screens::locations::load_exit_class_pref().unwrap_or_default(),
             gateways: HashMap::new(),
             gateways_loading: HashSet::new(),
@@ -483,6 +503,11 @@ impl NymLiteApp {
             pending_gateways: HashMap::new(),
             recent: None,
             pending_recent: None,
+            socks5_status: None,
+            pending_socks5_status: None,
+            socks5_status_retry_after: None,
+            pending_socks5_action: None,
+            pending_stats_seed_reset: None,
             account_ui: AccountBookkeeping::default(),
             notice: None,
         }
@@ -775,6 +800,11 @@ impl NymLiteApp {
         self.pending_gateways.clear();
         self.gateways_loading.clear();
         self.pending_recent = None;
+        self.pending_socks5_status = None;
+        self.socks5_status = None;
+        self.socks5_status_retry_after = None;
+        self.pending_socks5_action = None;
+        self.pending_stats_seed_reset = None;
         crate::screens::locations::reset_pending(self); // Phase 3 hook
         if let Some((field, previous)) = self.account_ui.reset_pending() {
             self.rollback_setting(field, previous);
@@ -844,10 +874,19 @@ impl NymLiteApp {
         if class_governs && previous_governed && !class_change_pending {
             self.exit_class_pref = nodes::exit_class_from_config(&config);
         }
-        // A daemon config change invalidates any pending gateway-wait refresh.
-        if self.refresh_wait.take().is_some() {
+        // A daemon config event must not silently kill a Refresh that is
+        // only waiting for the gateway list: same-mode events keep the
+        // wait (and its watchdog) alive. Only a mode/exit-type change
+        // cancels it, with a notice instead of silent disappearance.
+        let new_exit_type = mode.gateway_type(Hop::Exit);
+        if self.refresh_wait.is_some_and(|wait| wait != new_exit_type) {
+            self.refresh_wait = None;
             self.refresh_busy = false;
             self.refresh_watchdog = None;
+            self.push_notice(
+                NoticeKind::Warn,
+                "Refresh cancelled — connection mode changed.",
+            );
         }
         self.config = Some(config);
         self.ensure_gateways_for_mode(mode);
@@ -1075,14 +1114,19 @@ impl NymLiteApp {
                         // so it clears any client-side region origin like
                         // legacy `selectNode`.
                         self.locations_ui.client_regions.remove(&Hop::Exit);
+                        if pending.reset_used {
+                            self.exit_history.clear();
+                        }
                         self.record_exit(&pending.code);
-                        self.push_notice(
-                            NoticeKind::Info,
+                        let text = if pending.reconnect {
                             format!(
                                 "Exit changed to {}. It won't be picked again for 24h.",
                                 pending.name
-                            ),
-                        );
+                            )
+                        } else {
+                            format!("Exit changed to {} for your next connection.", pending.name)
+                        };
+                        self.push_notice(NoticeKind::Info, text);
                         // Refresh must take effect on a live tunnel now, not
                         // on the next manual connect.
                         if pending.reconnect && self.tunnel_active() {
@@ -1152,6 +1196,47 @@ impl NymLiteApp {
                 && ty == tunnel_type
             {
                 self.recent = Some((ty, recent));
+            }
+            return;
+        }
+        if self.pending_socks5_status == Some(id) {
+            self.pending_socks5_status = None;
+            match result {
+                Ok(CommandOutput::Socks5Status(status)) => {
+                    self.socks5_status = Some(status);
+                    self.socks5_status_retry_after = None;
+                }
+                _ => {
+                    self.socks5_status_retry_after = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+            return;
+        }
+        if self.pending_socks5_action == Some(id) {
+            self.pending_socks5_action = None;
+            match result {
+                Ok(_) => {
+                    self.socks5_status = None;
+                    self.request_socks5_status();
+                }
+                Err(err) => {
+                    let text = friendly_error(command, &err);
+                    self.push_notice(NoticeKind::Danger, text);
+                }
+            }
+            return;
+        }
+        if self.pending_stats_seed_reset == Some(id) {
+            self.pending_stats_seed_reset = None;
+            match result {
+                Ok(_) => self.push_notice(
+                    NoticeKind::Info,
+                    "Statistics identity reset. A new anonymous seed will be used.",
+                ),
+                Err(err) => {
+                    let text = friendly_error(command, &err);
+                    self.push_notice(NoticeKind::Danger, text);
+                }
             }
             return;
         }
@@ -1531,6 +1616,14 @@ impl NymLiteApp {
         }
     }
 
+    /// Sets "reset used servers on Refresh" and persists it (app-side pref).
+    pub fn set_reset_used_on_refresh(&mut self, value: bool) {
+        self.reset_used_on_refresh = value;
+        if self.reset_used_persist {
+            crate::screens::locations::save_reset_used_on_refresh(value);
+        }
+    }
+
     // ── wave 5 settings actions ─────────────────────────────────────────────
 
     /// Sends one settings command optimistically: `mutate` is applied to the
@@ -1582,6 +1675,7 @@ impl NymLiteApp {
             SettingField::SplitTunnelEnabled => config.split_tunnel.enabled,
             SettingField::GeoExclusionEnabled => config.geo_exclusion.enabled,
             SettingField::CustomDnsEnabled => config.custom_dns.enabled,
+            SettingField::EnableQuad9 => config.default_dns.enable_quad9,
             _ => return,
         };
         let desired = match &command {
@@ -1594,7 +1688,8 @@ impl NymLiteApp {
             | Command::NetworkStatsAllowDisconnected(value)
             | Command::SplitTunnelSetEnabled(value)
             | Command::GeoExclusionSetEnabled(value)
-            | Command::SetEnableCustomDns(value) => *value,
+            | Command::SetEnableCustomDns(value)
+            | Command::SetEnableQuad9(value) => *value,
             _ => return,
         };
         if current == desired {
@@ -1628,6 +1723,7 @@ impl NymLiteApp {
             SettingField::SplitTunnelEnabled => config.split_tunnel.enabled = desired,
             SettingField::GeoExclusionEnabled => config.geo_exclusion.enabled = desired,
             SettingField::CustomDnsEnabled => config.custom_dns.enabled = desired,
+            SettingField::EnableQuad9 => config.default_dns.enable_quad9 = desired,
             _ => {}
         });
     }
@@ -1747,6 +1843,81 @@ impl NymLiteApp {
             Command::NetworkStatsAllowDisconnected(allow),
             "Set statistics when disconnected",
         );
+    }
+
+    pub fn set_enable_quad9(&mut self, enabled: bool) {
+        self.bool_setting(
+            SettingField::EnableQuad9,
+            Command::SetEnableQuad9(enabled),
+            "Set Quad9 DNS",
+        );
+    }
+
+    /// Resets the network-statistics identity seed (new anonymous identity).
+    pub fn reset_network_stats_seed(&mut self) {
+        if self.pending_stats_seed_reset.is_some() {
+            return;
+        }
+        self.pending_stats_seed_reset = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::NetworkStatsResetSeed));
+        if self.pending_stats_seed_reset.is_none() {
+            let text = friendly_error("Reset statistics identity", "Bridge unavailable");
+            self.push_notice(NoticeKind::Danger, text);
+        }
+    }
+
+    /// Fetches SOCKS5 status once (no-op while one is already known/in flight).
+    pub fn ensure_socks5_status(&mut self) {
+        if self.socks5_status.is_some()
+            || self.pending_socks5_status.is_some()
+            || self
+                .socks5_status_retry_after
+                .is_some_and(|retry| Instant::now() < retry)
+        {
+            return;
+        }
+        self.request_socks5_status();
+    }
+
+    fn request_socks5_status(&mut self) {
+        if self.pending_socks5_status.is_some() {
+            return;
+        }
+        self.pending_socks5_status = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::GetSocks5Status));
+    }
+
+    /// Enables the SOCKS5 proxy on the loopback default port (1080) routed
+    /// via the configured exit, or disables it when `enabled` is false.
+    pub fn set_socks5_enabled(&mut self, enabled: bool) {
+        if self.pending_socks5_action.is_some() {
+            return;
+        }
+        let command = if enabled {
+            let Some(config) = self.config.as_ref() else {
+                return;
+            };
+            Command::EnableSocks5(
+                Socks5Settings {
+                    listen_address: "127.0.0.1:1080".parse().ok(),
+                },
+                HttpRpcSettings {
+                    listen_address: None,
+                },
+                config.exit_point.clone(),
+            )
+        } else {
+            Command::DisableSocks5
+        };
+        self.pending_socks5_action = self.bridge.as_ref().and_then(|bridge| bridge.send(command));
+        if self.pending_socks5_action.is_none() {
+            let text = friendly_error("SOCKS5 proxy", "Bridge unavailable");
+            self.push_notice(NoticeKind::Danger, text);
+        }
     }
 
     pub fn set_split_tunnel_enabled(&mut self, enabled: bool) {
@@ -2052,6 +2223,11 @@ impl NymLiteApp {
                     config.geo_exclusion.excluded_countries = value;
                 }
             }
+            (SettingField::EnableQuad9, SettingValue::Bool(value)) => {
+                if let Some(config) = self.config.as_mut() {
+                    config.default_dns.enable_quad9 = value;
+                }
+            }
             _ => {}
         }
     }
@@ -2301,6 +2477,10 @@ impl NymLiteApp {
             return;
         }
         let Some(config) = self.config.as_ref() else {
+            self.push_notice(
+                NoticeKind::Danger,
+                "VPN service not reachable — can't refresh exit.",
+            );
             return;
         };
         let mode = VpnMode::from_config(config);
@@ -2353,13 +2533,26 @@ impl NymLiteApp {
         };
         let now_ms = Self::now_ms();
         nodes::prune_exit_history(&mut self.exit_history, now_ms);
-        let pick = nodes::pick_fresh_exit_location(
-            &candidates,
-            current_code.as_deref(),
-            &self.exit_history,
-            now_ms,
-            random_fraction(),
-        );
+        // With "reset used servers on Refresh" on, pick against a scratch
+        // empty history (current exit still excluded by the picker); the
+        // real history is cleared only when the refresh succeeds.
+        let pick = if self.reset_used_on_refresh {
+            nodes::pick_fresh_exit_location(
+                &candidates,
+                current_code.as_deref(),
+                &HashMap::new(),
+                now_ms,
+                random_fraction(),
+            )
+        } else {
+            nodes::pick_fresh_exit_location(
+                &candidates,
+                current_code.as_deref(),
+                &self.exit_history,
+                now_ms,
+                random_fraction(),
+            )
+        };
         let code = match pick {
             nodes::ExitPick::Fresh { code } => code,
             nodes::ExitPick::NoFresh { retry_in_ms } => {
@@ -2421,6 +2614,7 @@ impl NymLiteApp {
                     exit_done: false,
                     error: None,
                     reconnect: self.tunnel_active(),
+                    reset_used: self.reset_used_on_refresh,
                 });
                 self.refresh_busy = true;
                 self.refresh_watchdog = Some(Instant::now());
@@ -2477,6 +2671,17 @@ impl NymLiteApp {
     pub fn top_bar(&mut self, ctx: &egui::Context, now: f64) {
         let retry_available = self.retry_available();
         let connected = matches!(self.tunnel, Some(TunnelState::Connected { .. }));
+        // While connecting, pulse the Connect tab amber so progress is
+        // visible from Locations/Settings too (the tab is inactive there).
+        let connecting = matches!(self.tunnel, Some(TunnelState::Connecting { .. }));
+        let pulse_phase = 0.5 + 0.5 * (now * std::f64::consts::TAU * 0.8).sin();
+        let connect_pulse =
+            connecting.then(|| theme::WARN.gamma_multiply(0.45 + 0.55 * pulse_phase as f32));
+        if connecting {
+            // ~20fps is plenty for the pulse; avoid a full-rate spin if a
+            // connect attempt wedges in the Connecting state.
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         let mut retry_clicked = false;
         let mut refresh_clicked = false;
         let mut picked_screen = None;
@@ -2549,6 +2754,11 @@ impl NymLiteApp {
                     let btn_rect =
                         Rect::from_min_size(pos2(x, nav_rect.top() + nav_pad), sizes[i]);
                     let live_dot = *screen == Screen::Connect && connected;
+                    let pulse = if *screen == Screen::Connect && self.screen != Screen::Connect {
+                        connect_pulse
+                    } else {
+                        None
+                    };
                     let response = buttons::nav_button_at(
                         ui,
                         btn_rect,
@@ -2556,6 +2766,7 @@ impl NymLiteApp {
                         *icon,
                         self.screen == *screen,
                         live_dot,
+                        pulse,
                     );
                     if response.clicked() {
                         picked_screen = Some(*screen);
@@ -2862,17 +3073,39 @@ impl NymLiteApp {
         // shows the page background through the map and Locations paints its
         // own `.loc-stage` backdrop. The graticule group is rendered after the
         // country group in the legacy SVG, so grid lines sit above the land.
-        update_mesh(
-            &mut self.mesh,
-            &self.world,
-            fit,
-            rect,
-            view,
-            hovered,
-            selected,
-        );
-        painter.add(Shape::mesh(self.mesh.clone()));
-        paint_outlines(&painter, &self.world, hovered, selected, &view, fit, rect);
+        // Dateline wrap: when the viewport extends past the right edge,
+        // draw the world again shifted by +MAP_WIDTH (mesh + outlines), so
+        // routes/markers framed on wrapped copies sit on real land.
+        let offsets = view.wrap_offsets();
+        for (i, off) in offsets.iter().enumerate() {
+            let shifted_fit = if i == 0 {
+                fit
+            } else {
+                MapFit {
+                    offset: fit.offset + vec2(off * fit.scale, 0.0),
+                    ..fit
+                }
+            };
+            update_mesh(
+                &mut self.mesh,
+                &self.world,
+                shifted_fit,
+                rect,
+                view,
+                hovered,
+                selected,
+            );
+            painter.add(Shape::mesh(self.mesh.clone()));
+            paint_outlines(
+                &painter,
+                &self.world,
+                hovered,
+                selected,
+                &view,
+                shifted_fit,
+                rect,
+            );
+        }
         if show_grid {
             paint_grid(&painter, &view, fit, rect);
         }
@@ -3336,6 +3569,8 @@ pub(crate) mod tests {
             exit_history: HashMap::new(),
             exit_history_persist: false,
             exit_class_persist: false,
+            reset_used_on_refresh: false,
+            reset_used_persist: false,
             exit_class_pref: ExitClass::Any,
             gateways: HashMap::new(),
             gateways_loading: HashSet::new(),
@@ -3344,6 +3579,11 @@ pub(crate) mod tests {
             pending_gateways: HashMap::new(),
             recent: None,
             pending_recent: None,
+            socks5_status: None,
+            pending_socks5_status: None,
+            socks5_status_retry_after: None,
+            pending_socks5_action: None,
+            pending_stats_seed_reset: None,
             account_ui: AccountBookkeeping::default(),
             notice: None,
         };
@@ -3455,6 +3695,91 @@ pub(crate) mod tests {
         assert!(!app.refresh_busy);
         assert!(app.refresh_wait.is_none());
         assert!(app.refresh_watchdog.is_none());
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("Refresh cancelled")),
+            "mode-change cancel must not be silent"
+        );
+    }
+
+    #[test]
+    fn same_mode_config_event_keeps_refresh_gateway_wait() {
+        let (mut app, _commands, events) = test_app(VpnServiceConfig::default());
+        app.refresh_exit();
+        assert_eq!(app.refresh_wait, Some(GatewayType::Wg));
+
+        // Same-mode (WireGuard) config event: the wait survives.
+        events
+            .send(BridgeEvent::Config(Box::new(VpnServiceConfig::default())))
+            .unwrap();
+        app.pump_bridge();
+
+        assert!(app.refresh_busy);
+        assert_eq!(app.refresh_wait, Some(GatewayType::Wg));
+        assert!(app.refresh_watchdog.is_some());
+    }
+
+    #[test]
+    fn refresh_without_config_shows_notice() {
+        let (mut app, _commands, _events) = test_app(VpnServiceConfig::default());
+        app.config = None;
+        app.refresh_exit();
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("not reachable")),
+            "refresh with no config must not silently do nothing"
+        );
+    }
+
+    #[test]
+    fn reset_used_on_refresh_clears_history_on_success() {
+        let mut config = VpnServiceConfig::default();
+        config.exit_point = ExitPoint::Country {
+            two_letter_iso_country_code: "DE".to_owned(),
+        };
+        let (mut app, mut commands, _events) = test_app(config);
+        app.gateways.insert(
+            GatewayType::Wg,
+            vec![
+                gateway("us1", "US"),
+                gateway("fr1", "FR"),
+                gateway("de1", "DE"),
+            ],
+        );
+        let now = NymLiteApp::now_ms();
+        app.exit_history.insert("us".to_owned(), now);
+        app.exit_history.insert("fr".to_owned(), now);
+        app.reset_used_on_refresh = true;
+
+        app.refresh_exit();
+        let class_req = commands.try_recv().expect("SetExitClass queued");
+        let exit_req = commands.try_recv().expect("SetExitPoint queued");
+        assert!(matches!(class_req.command, Command::SetExitClass(_)));
+        let picked = match &exit_req.command {
+            Command::SetExitPoint(ExitPoint::Country {
+                two_letter_iso_country_code,
+            }) => two_letter_iso_country_code.clone(),
+            other => panic!("unexpected command {other:?}"),
+        };
+        assert!(picked == "US" || picked == "FR", "picked {picked}");
+
+        app.handle_command_result(class_req.id, "Set exit class", Ok(CommandOutput::Unit));
+        app.handle_command_result(exit_req.id, "Set exit", Ok(CommandOutput::Unit));
+
+        assert_eq!(
+            app.exit_history.len(),
+            1,
+            "history cleared then re-recorded"
+        );
+        assert!(app.exit_history.contains_key(&picked.to_ascii_lowercase()));
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|n| n.text.contains("for your next connection")),
+            "disconnected refresh notice must say when it applies"
+        );
     }
 
     #[test]

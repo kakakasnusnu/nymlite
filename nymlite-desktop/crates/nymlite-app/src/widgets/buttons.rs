@@ -369,6 +369,7 @@ pub fn nav_button_at(
     icon: Icon,
     active: bool,
     live_dot: bool,
+    pulse: Option<Color32>,
 ) -> Response {
     let response = ui.interact(
         rect,
@@ -396,14 +397,18 @@ pub fn nav_button_at(
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 13)),
         );
     }
-    let fg = if active {
+    let fg = if let Some(c) = pulse {
+        c
+    } else if active {
         theme::TEXT
     } else if hovered {
         theme::TEXT
     } else {
         theme::TEXT_2
     };
-    let icon_color = if active {
+    let icon_color = if let Some(c) = pulse {
+        c
+    } else if active {
         theme::ACCENT
     } else {
         // `.top-nav-btn svg { opacity: 0.85 }`
