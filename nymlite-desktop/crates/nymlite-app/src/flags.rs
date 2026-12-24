@@ -1,8 +1,9 @@
 //! Ported flag assets for route cards and future location lists.
 //!
 //! The legacy app renders `/flags/{code}.svg` through `<img>` with
-//! `object-fit: cover`. The SVG tiles are square 512x512 assets with a
-//! circular mask (see `tools/gen-flags.py`), so they are baked into a single
+//! `object-fit: cover`. The SVG tiles are square 512x512 assets (the legacy
+//! circular mask is stripped; see `tools/gen-flags.py`), so they are baked
+//! into a single
 //! 64x64-tile RGBA atlas at build/development time and uploaded once as an
 //! egui texture. Drawing a flag crops the square tile vertically (`cover`),
 //! exactly like the browser did for the 24x17 `.route-flag` box.
@@ -90,7 +91,9 @@ fn flag_index(code: &str) -> Option<usize> {
     if lower.is_empty() {
         return None;
     }
-    FLAG_CODES.binary_search(&lower.as_str()).ok()
+    // Daemon/rust_iso3166 spell Kosovo as KS; the atlas carries it as XK.
+    let normalized = if lower == "ks" { "xk" } else { lower.as_str() };
+    FLAG_CODES.binary_search(&normalized).ok()
 }
 
 fn decode_atlas() -> Option<(u32, u32, Vec<u8>)> {
@@ -122,6 +125,7 @@ mod tests {
         assert!(flag_index("US").is_some());
         assert!(flag_index("de").is_some());
         assert!(flag_index("xk").is_some());
+        assert_eq!(flag_index("KS"), flag_index("xk"));
         assert!(flag_index("zz").is_none());
     }
 }

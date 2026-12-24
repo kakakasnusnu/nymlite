@@ -2723,9 +2723,23 @@ fn paint_rail(
             [pos2(cx.x + s, cx.y - s), pos2(cx.x - s, cx.y + s)],
             Stroke::new(1.8_f32, xc),
         );
-        let close_resp = tooltips::attach_tooltip(close_resp, "Close (Esc)");
-        if close_resp.clicked() {
+        let staged_here = ui_state
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.hop == ctx.hop);
+        let close_resp = tooltips::attach_tooltip(
+            close_resp,
+            if staged_here {
+                "Clear staged change and close"
+            } else {
+                "Close (Esc)"
+            },
+        );
+        if close_resp.clicked() && !ui_state.applying {
             ui_state.active_code = None;
+            if staged_here {
+                ui_state.draft = None;
+            }
         }
         if close_hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2758,9 +2772,11 @@ fn paint_rail(
                     .layout(Layout::top_down(Align::Min)),
                 |ui| {
                     ui.set_width(body_w);
+                    ui.set_height(body_rect.height());
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ScrollArea::vertical()
                         .id_salt(("loc-rail-scroll", &group.code))
+                        .max_height(body_rect.height())
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             // Available width inside the scroll viewport
@@ -2850,6 +2866,17 @@ fn paint_rail(
             actions.push(apply_action_for(draft, ctx.groups, ctx.gateways, ctx.hop));
         }
     }
+
+    // Repaint the panel border last: egui clips are rectangular, so rows
+    // painted by the scroll areas can cross the rounded corners; the border
+    // stroke on top keeps every row visibly inside the box.
+    painter.rect(
+        rail_rect,
+        CornerRadius::same(22),
+        Color32::TRANSPARENT,
+        Stroke::new(1.5_f32, theme::LINE_STRONG),
+        StrokeKind::Inside,
+    );
 }
 
 /// Favorites section shown in the rail when no country is active and the
@@ -2901,9 +2928,11 @@ fn paint_rail_favorites(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             ui.set_width(body.width());
+            ui.set_height(body.height());
             ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::vertical()
                 .id_salt("loc-favorites-scroll")
+                .max_height(body.height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Scroll-viewport width (excludes scrollbar), as above.
@@ -3108,17 +3137,15 @@ fn show_apply_bar(
     let eyebrow = format!("Staged {} change", hop.label().to_uppercase());
     let primary_label = if busy {
         "Applying…"
-    } else if reconnect {
-        "Apply & reconnect"
     } else {
-        "Apply"
+        "Apply & reconnect"
     };
     let mut apply = false;
     let mut cancel = false;
     let apply_tip = if reconnect {
         "Apply this selection and reconnect the active tunnel"
     } else {
-        "Save this selection for the next connection"
+        "Apply this selection (reconnects when a tunnel is active)"
     };
     if rail {
         let left = rect.left() + 14.0;
@@ -5279,7 +5306,8 @@ mod tests {
 
                     let painter = ui.painter();
                     let font = theme::font(12.5);
-                    let apply_w = widgets::text_width(painter, "Apply", font.clone()) + 26.0;
+                    let apply_w =
+                        widgets::text_width(painter, "Apply & reconnect", font.clone()) + 26.0;
                     let cancel_w = widgets::text_width(painter, "Cancel", font) + 26.0;
                     let inner = apply_rect.shrink2(vec2(14.0, 10.0));
                     let actions_left = inner.right() - (apply_w + 6.0 + cancel_w);

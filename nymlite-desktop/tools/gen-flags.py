@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Bake the legacy NymLite SVG flags into one circle-clipped PNG atlas.
+"""Bake the legacy NymLite SVG flags into one rounded-rect PNG atlas.
 
-Development-time only (not part of the Rust build). Mirrors
-`nym-vpn-app/src/components/Flag.tsx`: every flag asset is a square SVG with a
-circular mask (except `xk.svg`, which already draws its own circle), displayed
-with `object-fit: cover` inside a 24x17 box. The atlas stores 64x64 RGBA tiles
-so the UI can crop them the same way.
+Development-time only (not part of the Rust build). The legacy assets are
+square SVGs carrying their own circular mask; the mask is stripped here and
+the tiles get a small rounded-rectangle alpha instead, so the wide 24x17
+flag boxes show rectangular flags. The atlas stores 64x64 RGBA tiles so the
+UI can crop them the same way (`object-fit: cover`).
 
 Usage (from nymlite-desktop/):
     python tools/gen-flags.py
@@ -410,10 +410,10 @@ def render_flag(svg_text):
                 pts = to_px(rect_points(x, y, w, h, rx, ry))
                 draw.polygon(pts, fill=color)
 
-    # Circular mask, matching the legacy 512x512 flag assets.
+    # Rounded-rectangle mask (r=8 at tile scale), matching the shipped atlas.
     mask = Image.new("L", (SIZE, SIZE), 0)
     md = ImageDraw.Draw(mask)
-    md.ellipse((0, 0, SIZE - 1, SIZE - 1), fill=255)
+    md.rounded_rectangle((0, 0, SIZE - 1, SIZE - 1), radius=8 * SUPERSAMPLE, fill=255)
     img.putalpha(mask)
 
     return img.resize((TILE, TILE), Image.LANCZOS)

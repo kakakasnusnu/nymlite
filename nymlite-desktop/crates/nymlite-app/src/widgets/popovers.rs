@@ -8,7 +8,9 @@ use eframe::egui::{
 
 use crate::theme;
 
-/// Paints a dark popover surface (`.help-tip-pop`) anchored above `anchor`.
+/// Paints a dark popover surface (`.help-tip-pop`) anchored above `anchor`,
+/// flipping below it when there is not enough room above (e.g. anchor near
+/// the top bar). Horizontal position is clamped inside the screen rect.
 pub fn popover_above<R>(
     ui: &Ui,
     id_salt: &str,
@@ -16,10 +18,24 @@ pub fn popover_above<R>(
     width: f32,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    let screen = ui.ctx().screen_rect();
+    // Flip below only when above is cramped AND below has room (a short
+    // screen keeps the historical above placement).
+    let below = anchor.y - screen.top() < 170.0 && screen.bottom() - anchor.y > 170.0;
+    let half = width / 2.0;
+    let x = anchor.x.clamp(
+        screen.left() + 8.0 + half,
+        (screen.right() - 8.0 - half).max(screen.left() + 8.0 + half),
+    );
+    let (pivot, y) = if below {
+        (Align2::CENTER_TOP, anchor.y + 10.0)
+    } else {
+        (Align2::CENTER_BOTTOM, anchor.y - 10.0)
+    };
     let area = eframe::egui::Area::new(Id::new(("popover", id_salt)))
         .order(Order::Foreground)
-        .pivot(Align2::CENTER_BOTTOM)
-        .fixed_pos(pos2(anchor.x, anchor.y - 10.0))
+        .pivot(pivot)
+        .fixed_pos(pos2(x, y))
         .constrain(true);
     area.show(ui.ctx(), |ui| {
         ui.set_width(width);

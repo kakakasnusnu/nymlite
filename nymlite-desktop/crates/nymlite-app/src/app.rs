@@ -3026,6 +3026,16 @@ impl eframe::App for NymLiteApp {
             return;
         }
 
+        // Faster scrolling: egui's default wheel delta feels slow in the long
+        // Settings page and the Locations rail. Amplify both the raw and
+        // smoothed deltas once per frame (every ScrollArea reads them this
+        // frame). Trackpad (point) deltas scale the same way; the Locations
+        // map zoom reads MouseWheel events directly and is unaffected.
+        ctx.input_mut(|i| {
+            i.raw_scroll_delta *= 2.5;
+            i.smooth_scroll_delta *= 2.5;
+        });
+
         self.top_bar(ctx, now);
         match self.screen {
             Screen::Connect => crate::screens::connect::show(self, ctx, now),

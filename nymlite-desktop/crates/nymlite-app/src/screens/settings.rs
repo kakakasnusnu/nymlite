@@ -286,6 +286,7 @@ pub struct GeoDraft {
 /// Ephemeral Settings-only UI state (confirmation step, transient copy label,
 /// screen drafts for the DNS / mixnet / split tunnel / geo exclusion editors).
 pub struct SettingsUiState {
+    pub search_query: String,
     pub confirm_forget: bool,
     pub copy_label: &'static str,
     pub copy_until: Option<Instant>,
@@ -305,6 +306,7 @@ pub struct SettingsUiState {
 impl Default for SettingsUiState {
     fn default() -> Self {
         Self {
+            search_query: String::new(),
             confirm_forget: false,
             copy_label: "Copy",
             copy_until: None,
@@ -469,6 +471,8 @@ struct Snapshot {
     advanced_open: bool,
     /// Cached `is_split_tunnel_supported` (`None` while unknown).
     split_supported: Option<bool>,
+    /// Settings search query (last frame's value; cloned before rendering).
+    search_query: String,
     /// True while a split tunnel app add/remove RPC is in flight.
     split_busy: bool,
     /// Kind of the in-flight ordered apply chain, if any (disables the
@@ -477,6 +481,31 @@ struct Snapshot {
     /// Current authoritative config revision (draft freshness).
     config_revision: u64,
 }
+
+const CONNECTION_KEYWORDS: &str = "Connection vpn mode wireguard mixnet two-hop exit class \
+    residential datacenter allow lan ipv6 ad blocking tracker conflict detection bridge \
+    censorship auto layered encryption metadata gateway country region pinning fast second \
+    automatic selection pinned specific overrides next local devices reach machine \
+    route support known domains warn another firewall interceptor detected entry plain first";
+const STARTUP_KEYWORDS: &str = "Startup launch windows autostart sign in connect on startup \
+    auto-connect auto_connect lockdown kill switch block traffic disconnected service tunnel \
+    shell run key automatically";
+const DNS_KEYWORDS: &str = "Custom DNS dns resolver resolvers server servers plain tls https \
+    quic doh dot ip port server name sni query path apply revert";
+const PRIVACY_KEYWORDS: &str = "Privacy network statistics stats anonymous usage share \
+    disconnected geo-location geo location filter gateway country";
+const SPLIT_TUNNEL_KEYWORDS: &str = "Split tunneling split tunnel applications apps bypass \
+    executable path add remove listed application";
+const ADVANCED_KEYWORDS: &str = "Advanced network settings netstack userspace gateway \
+    independence family networks subnets notifications domain fronting camouflage https \
+    bridge transport quic tls ssh mixnet tuning loop cover poisson packet delay message \
+    delay cover traffic mixnode performance floor geo exclusion countries socks5 port \
+    listen gateway selection";
+const ACCOUNT_KEYWORDS: &str = "Account status active refresh account id copy clipboard \
+    traffic usage bandwidth plan subscription forget device remove recovery phrase logged \
+    out usage";
+const ABOUT_KEYWORDS: &str = "About version nymvpn nymlite daemon service network gplv3 \
+    licence license trademark open-source";
 
 enum Action {
     SetMode(VpnMode),
@@ -551,6 +580,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
         launch_with_windows: crate::shell::launch_on_startup(),
         advanced_open: app.account_ui.settings_ui.advanced_open,
         split_supported: app.account_ui.split_tunnel_supported,
+        search_query: app.account_ui.settings_ui.search_query.clone(),
         split_busy: app.split_tunnel_apps_busy(),
         chain: app.pending_chain_kind(),
         config_revision,
@@ -582,23 +612,93 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                         ui.set_width(grid_w);
                         let ui_state = &mut app.account_ui.settings_ui;
                         // No page title: the top bar already labels this tab.
-                        connection_card(ui, grid_w, &snapshot, &mut actions);
+                        inputs::search_input(
+                            ui,
+                            &mut ui_state.search_query,
+                            "Search settings",
+                            grid_w,
+                        );
                         ui.add_space(18.0);
-                        startup_card(ui, grid_w, &snapshot, &mut actions);
-                        ui.add_space(18.0);
-                        dns_card(ui, grid_w, &snapshot, ui_state, &mut actions);
-                        ui.add_space(18.0);
-                        privacy_card(ui, grid_w, &snapshot, &mut actions);
-                        if snapshot.split_supported == Some(true) {
-                            ui.add_space(18.0);
-                            split_tunnel_card(ui, grid_w, &snapshot, ui_state, &mut actions);
+                        let query = &snapshot.search_query;
+                        let searching = !query.trim().is_empty();
+                        let show_connection = search_matches(query, CONNECTION_KEYWORDS);
+                        let show_startup = search_matches(query, STARTUP_KEYWORDS);
+                        let show_dns = search_matches(query, DNS_KEYWORDS);
+                        let show_privacy = search_matches(query, PRIVACY_KEYWORDS);
+                        let show_split = snapshot.split_supported == Some(true)
+                            && search_matches(query, SPLIT_TUNNEL_KEYWORDS);
+                        let show_advanced = search_matches(query, ADVANCED_KEYWORDS);
+                        let show_account = search_matches(query, ACCOUNT_KEYWORDS);
+                        let show_about = search_matches(query, ABOUT_KEYWORDS);
+                        let any_matched = show_connection
+                            || show_startup
+                            || show_dns
+                            || show_privacy
+                            || show_split
+                            || show_advanced
+                            || show_account
+                            || show_about;
+                        let mut first = true;
+                        if show_connection {
+                            connection_card(ui, grid_w, &snapshot, &mut actions);
+                            first = false;
                         }
-                        ui.add_space(18.0);
-                        advanced_card(ui, grid_w, &snapshot, ui_state, &mut actions);
-                        ui.add_space(18.0);
-                        account_card(ui, grid_w, &snapshot, &mut actions);
-                        ui.add_space(18.0);
-                        about_card(ui, grid_w, &snapshot);
+                        if show_startup {
+                            if !first {
+                                ui.add_space(18.0);
+                            }
+                            startup_card(ui, grid_w, &snapshot, &mut actions);
+                            first = false;
+                        }
+                        if show_dns {
+                            if !first {
+                                ui.add_space(18.0);
+                            }
+                            dns_card(ui, grid_w, &snapshot, ui_state, &mut actions);
+                            first = false;
+                        }
+                        if show_privacy {
+                            if !first {
+                                ui.add_space(18.0);
+                            }
+                            privacy_card(ui, grid_w, &snapshot, &mut actions);
+                            first = false;
+                        }
+                        if show_split {
+                            if !first {
+                                ui.add_space(18.0);
+                            }
+                            split_tunnel_card(ui, grid_w, &snapshot, ui_state, &mut actions);
+                            first = false;
+                        }
+                        if show_advanced {
+                            if !first {
+                                ui.add_space(18.0);
+                            }
+                            advanced_card(ui, grid_w, &snapshot, ui_state, &mut actions);
+                            first = false;
+                        }
+                        if show_account {
+                            if !first {
+                                ui.add_space(18.0);
+                            }
+                            account_card(ui, grid_w, &snapshot, &mut actions);
+                            first = false;
+                        }
+                        if show_about {
+                            if !first {
+                                ui.add_space(18.0);
+                            }
+                            about_card(ui, grid_w, &snapshot);
+                        }
+                        if searching && !any_matched {
+                            let text = format!("No settings match \"{}\"", snapshot.search_query);
+                            card(ui, "Search", grid_w, |ui| {
+                                block(ui, grid_w, |ui| {
+                                    ui.label(RichText::new(text).size(12.5).color(theme::TEXT_DIM));
+                                });
+                            });
+                        }
                     },
                 );
             });
@@ -846,6 +946,20 @@ fn row(
         });
 }
 
+/// `row` gated on a settings-search predicate (see `search_matches`).
+fn filtered_row(
+    ui: &mut Ui,
+    width: f32,
+    control_w: f32,
+    visible: bool,
+    add_text: impl FnOnce(&mut Ui),
+    add_control: impl FnOnce(&mut Ui),
+) {
+    if visible {
+        row(ui, width, control_w, add_text, add_control);
+    }
+}
+
 fn row_label(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(13.5).strong().color(theme::TEXT));
 }
@@ -904,10 +1018,15 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
         let mode = VpnMode::from_config(config);
         let mode_index = if mode == VpnMode::Wg { 0 } else { 1 };
         let ctrl_w = segmented_width(ui, &VPN_MODE_OPTIONS);
-        row(
+        filtered_row(
             ui,
             width,
             ctrl_w,
+            search_matches(
+                &snapshot.search_query,
+                "VPN mode WireGuard fast two-hop mixnet layered encryption metadata \
+                 protection routing connection",
+            ),
             |ui| {
                 row_label(ui, "VPN mode");
                 row_desc(
@@ -939,10 +1058,14 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
 
         // Two-hop routing (WireGuard only; the mixnet is always two-hop)
         let mode_is_wg = mode == VpnMode::Wg;
-        row(
+        filtered_row(
             ui,
             width,
             40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Two-hop routing WireGuard second hop mixnet always routes two hops cover",
+            ),
             |ui| {
                 row_label(ui, "Two-hop routing");
                 if mode_is_wg {
@@ -972,10 +1095,15 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
         let ctrl_w = segmented_width(ui, &EXIT_CLASS_OPTIONS);
         let selected = exit_class_index(snapshot.exit_class_pref);
         let overridden = exit_class_note(&config.exit_point);
-        row(
+        filtered_row(
             ui,
             width,
             ctrl_w,
+            search_matches(
+                &snapshot.search_query,
+                "Default exit class automatic exit selection country region residential \
+                 datacenter gateway pinning pinned overridden",
+            ),
             |ui| {
                 row_label(ui, "Default exit class");
                 row_desc(
@@ -1007,10 +1135,14 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
         );
 
         // Allow LAN
-        row(
+        filtered_row(
             ui,
             width,
             40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Allow LAN local network devices reach machine",
+            ),
             |ui| {
                 row_label(ui, "Allow LAN");
                 row_desc(
@@ -1031,10 +1163,14 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
         );
 
         // Enable IPv6 (stored as disable_ipv6)
-        row(
+        filtered_row(
             ui,
             width,
             40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Enable IPv6 route ipv6 tunnel disable network support",
+            ),
             |ui| {
                 row_label(ui, "Enable IPv6");
                 row_desc(
@@ -1056,10 +1192,14 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
         );
 
         // Ad blocking
-        row(
+        filtered_row(
             ui,
             width,
             40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Ad blocking ad tracker domains dns block known",
+            ),
             |ui| {
                 row_label(ui, "Ad blocking");
                 row_desc(
@@ -1080,10 +1220,14 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
         );
 
         // Conflict detection
-        row(
+        filtered_row(
             ui,
             width,
             40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Conflict detection warn another vpn firewall dns interceptor detected",
+            ),
             |ui| {
                 row_label(ui, "Conflict detection");
                 row_desc(
@@ -1106,10 +1250,14 @@ fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut V
         // Bridge mode
         let ctrl_w = segmented_width(ui, &BRIDGE_MODE_OPTIONS);
         let selected = bridge_mode_index(config.bridge_mode);
-        row(
+        filtered_row(
             ui,
             width,
             ctrl_w,
+            search_matches(
+                &snapshot.search_query,
+                "Bridge mode bridge entry connection censorship auto plain needed",
+            ),
             |ui| {
                 row_label(ui, "Bridge mode");
                 row_desc(
@@ -1143,10 +1291,15 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
     let config = &snapshot.config;
     card(ui, "Startup", width, |ui| {
         // Launch with Windows (HKCU Run key, handled by the shell module)
-        row(
+        filtered_row(
             ui,
             width,
             40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Launch with Windows start automatically sign in startup apps windows \
+                 autostart shell run key",
+            ),
             |ui| {
                 row_label(ui, "Launch with Windows");
                 row_desc(
@@ -1168,10 +1321,15 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
         );
 
         // Connect on startup (daemon auto_connect)
-        row(
+        filtered_row(
             ui,
             width,
             40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Connect on startup tunnel automatically service starts auto-connect \
+                 auto_connect account added",
+            ),
             |ui| {
                 row_label(ui, "Connect on startup");
                 row_desc(
@@ -1192,10 +1350,15 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
         );
 
         // Lockdown (daemon-enforced kill switch, including before the UI starts)
-        row(
+        filtered_row(
             ui,
             width,
             40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Lockdown kill switch block non-tunnel traffic disconnected not running \
+                 startup service enforced",
+            ),
             |ui| {
                 row_label(ui, "Lockdown");
                 row_desc(
@@ -1673,32 +1836,48 @@ fn advanced_card(
     actions: &mut Vec<Action>,
 ) {
     let config = &snapshot.config;
+    let searching = !snapshot.search_query.trim().is_empty();
+    let expanded = snapshot.advanced_open || searching;
     card(ui, "Advanced", width, |ui| {
-        let content_w = (width - CARD_PAD_X * 2.0).max(0.0);
-        let (header_rect, header_resp) =
-            ui.allocate_exact_size(vec2(content_w, 30.0), Sense::click());
+        // Header aligned with the rows below: same CARD_PAD_X inset, chevron
+        // inside the pad, label after it (not in the border gutter).
+        let (header_rect, header_resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
         let painter = ui.painter();
         paint_chevron(
             painter,
-            pos2(header_rect.left() + 8.0, header_rect.center().y),
+            pos2(
+                header_rect.left() + CARD_PAD_X + 8.0,
+                header_rect.center().y,
+            ),
             16.0,
             theme::TEXT_DIM,
-            snapshot.advanced_open,
+            expanded,
         );
         painter.text(
-            // Aligned with the row labels below (CARD_PAD_X inset), chevron
-            // sits in the left margin gutter.
-            pos2(header_rect.left() + CARD_PAD_X, header_rect.center().y),
+            pos2(
+                header_rect.left() + CARD_PAD_X + 26.0,
+                header_rect.center().y,
+            ),
             egui::Align2::LEFT_CENTER,
             "Advanced network settings",
             theme::font(13.5),
             theme::TEXT,
         );
         if header_resp.clicked() {
-            actions.push(Action::ToggleAdvanced);
+            if searching {
+                // Force-expanded by the search: clicking the header clears
+                // the query (visible effect) instead of toggling state that
+                // would only take effect once the query is cleared.
+                ui_state.search_query.clear();
+            } else {
+                actions.push(Action::ToggleAdvanced);
+            }
         }
 
-        if !snapshot.advanced_open {
+        if !expanded {
+            // Match the 13px bottom pad of a normal last row so the collapsed
+            // card border does not hug the header text.
+            ui.add_space(13.0);
             return;
         }
 
@@ -2245,6 +2424,16 @@ fn kv_row(ui: &mut Ui, label: &str, value: &str) {
 }
 
 // ── pure formatting helpers ─────────────────────────────────────────────────
+
+/// Settings search predicate: case-insensitive, and every
+/// whitespace-separated query token must be a substring of `haystack`.
+/// An empty (or whitespace-only) query matches everything.
+fn search_matches(query: &str, haystack: &str) -> bool {
+    let haystack = haystack.to_lowercase();
+    query
+        .split_whitespace()
+        .all(|token| haystack.contains(&token.to_lowercase()))
+}
 
 /// Horizontal offset that centers a `width` column inside `avail_w`
 /// (legacy `.container { margin: 0 auto }`); 0 when the column fills or
@@ -3124,5 +3313,16 @@ mod tests {
                 .unwrap()
                 .enabled
         );
+    }
+
+    #[test]
+    fn search_matches_requires_every_token_case_insensitively() {
+        assert!(search_matches("", "Connection vpn mode"));
+        assert!(search_matches("  ", "Connection vpn mode"));
+        assert!(search_matches("VPN", "Connection vpn mode"));
+        assert!(search_matches("vpn mode", "Connection VPN Mode"));
+        assert!(search_matches("con mode", "Connection vpn mode"));
+        assert!(!search_matches("vpn dns", "Connection vpn mode"));
+        assert!(!search_matches("missing", "Connection vpn mode"));
     }
 }
