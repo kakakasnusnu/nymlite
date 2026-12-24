@@ -229,14 +229,19 @@ impl MapFit {
 
 /// Build a cropped view that frames the given points (entry/exit markers).
 /// Mirrors `viewForPoints` in the legacy `src/lib/map.ts`: max zoom ~2.8x
-/// (`MIN_VIEW_WIDTH = 360`) with 180/130 map units of padding.
+/// (`MIN_VIEW_WIDTH = 360`). Padding is deliberately wider than legacy's
+/// 180/130 (280/190): the Connect stage is much wider than the dock card,
+/// and tight framing left the stage's bottom corners as empty ocean.
+/// Zooming out a little puts real coastline (Mexico, Sahara, …) along the
+/// bottom edge; the remaining Pacific/Atlantic corners are softened by the
+/// stage bottom fade in the Connect screen.
 pub fn view_for_points(points: &[Pos2]) -> MapView {
     if points.is_empty() {
         return MapView::full();
     }
     const MIN_VIEW_WIDTH: f32 = 360.0;
-    const PAD_X: f32 = 180.0;
-    const PAD_Y: f32 = 130.0;
+    const PAD_X: f32 = 280.0;
+    const PAD_Y: f32 = 190.0;
 
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;

@@ -605,6 +605,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                         now,
                     );
                 }
+                paint_stage_bottom_fade(&stage_painter, stage_rect);
                 if let (Some(marker), Some(pos)) = (snap.entry_marker.as_ref(), entry_pos) {
                     if paint_marker(
                         ui,
@@ -1290,22 +1291,74 @@ fn gradient_color(t: f32) -> Color32 {
 }
 
 /// Soft CSS `box-shadow: 0 0 <blur>px <color>` approximation around a circle
-/// using egui's blurred rounded rect.
+/// as a radial-gradient disc: full color out to `diameter`, fading to
+/// transparent at `diameter/2 + blur`. (egui's blurred-rect `Shadow` shape
+/// renders spiky corner artifacts on tiny rects — the visible tick marks
+/// around the 6px route-card dots — so it is not used here.)
 fn paint_circle_glow(painter: &Painter, center: Pos2, diameter: f32, blur: u8, color: Color32) {
     if diameter <= 0.0 || color.a() == 0 {
         return;
     }
-    let rect = Rect::from_center_size(center, vec2(diameter, diameter));
-    let radius = CornerRadius::same((diameter * 0.5).round().clamp(1.0, 255.0) as u8);
-    painter.add(
-        Shadow {
-            offset: [0, 0],
-            blur,
-            spread: 0,
-            color,
-        }
-        .as_shape(rect, radius),
-    );
+    const SEGMENTS: usize = 28;
+    let r_in = diameter * 0.5;
+    let r_out = r_in + blur as f32;
+    let vertex = |pos: Pos2, c: Color32| egui::epaint::Vertex {
+        pos,
+        uv: egui::epaint::WHITE_UV,
+        color: c,
+    };
+    let clear = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.push(vertex(center, color));
+    for seg in 0..SEGMENTS {
+        let angle = seg as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+        let dir = vec2(angle.cos(), angle.sin());
+        mesh.vertices.push(vertex(center + dir * r_in, color));
+        mesh.vertices.push(vertex(center + dir * r_out, clear));
+    }
+    for seg in 0..SEGMENTS {
+        let next = (seg + 1) % SEGMENTS;
+        let a = 1 + seg as u32 * 2;
+        let b = a + 1;
+        let a_next = 1 + next as u32 * 2;
+        let b_next = a_next + 1;
+        mesh.add_triangle(0, a, a_next);
+        mesh.add_triangle(a, b, b_next);
+        mesh.add_triangle(a, b_next, a_next);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Height of the Connect stage bottom fade (points).
+const STAGE_FADE_H: f32 = 150.0;
+
+/// Fades the bottom of the Connect map stage into the window background so
+/// the cropped map edge (and the ocean areas flanking the dock card) blend
+/// out instead of ending in a hard line. Painted after world+arc but before
+/// markers, so pins stay crisp.
+fn paint_stage_bottom_fade(painter: &Painter, stage_rect: Rect) {
+    let fade_top = stage_rect.bottom() - STAGE_FADE_H;
+    if fade_top >= stage_rect.bottom() || stage_rect.width() <= 0.0 {
+        return;
+    }
+    let bg = theme::BG;
+    let vertex = |pos: Pos2, a: u8| egui::epaint::Vertex {
+        pos,
+        uv: egui::epaint::WHITE_UV,
+        color: Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a),
+    };
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices
+        .push(vertex(pos2(stage_rect.left(), fade_top), 0));
+    mesh.vertices
+        .push(vertex(pos2(stage_rect.right(), fade_top), 0));
+    mesh.vertices
+        .push(vertex(pos2(stage_rect.left(), stage_rect.bottom()), 255));
+    mesh.vertices
+        .push(vertex(pos2(stage_rect.right(), stage_rect.bottom()), 255));
+    mesh.add_triangle(0, 2, 3);
+    mesh.add_triangle(0, 3, 1);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Paints a clickable entry/exit pin matching legacy `.map-marker` /
