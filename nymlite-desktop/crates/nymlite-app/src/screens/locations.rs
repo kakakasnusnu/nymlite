@@ -92,6 +92,10 @@ pub struct PendingExitClass {
 /// app actions afterwards.
 pub struct LocationsUi {
     pub query: String,
+    /// Last normalized search query that auto-opened its matching country in
+    /// the rail, so closing the rail does not immediately reopen it while
+    /// the query is unchanged.
+    search_opened_for: String,
     pub view_mode: ViewMode,
     pub draft: Option<DraftState>,
     pub applying: bool,
@@ -117,6 +121,7 @@ impl Default for LocationsUi {
     fn default() -> Self {
         Self {
             query: String::new(),
+            search_opened_for: String::new(),
             view_mode: ViewMode::Map,
             draft: None,
             applying: false,
@@ -931,6 +936,20 @@ struct DerivedGroupsResult {
     totals: ClassCounts,
 }
 
+/// Country to auto-open in the rail for a search query: a country-name/
+/// code match wins over any gateway/city match (first group); none when
+/// the query is empty or nothing matches.
+fn best_search_code<'a>(groups: &'a [CountryGroup], query_lower: &str) -> Option<&'a str> {
+    if query_lower.is_empty() {
+        return None;
+    }
+    groups
+        .iter()
+        .find(|g| nodes::country_matches_lower(&g.name, &g.code, query_lower))
+        .or_else(|| groups.first())
+        .map(|g| g.code.as_str())
+}
+
 /// Derives sorted country groups, filtered indices and counts. Gateways are
 /// borrowed from the daemon list (only indices are stored) and the query is
 /// already normalized lowercase.
@@ -1223,12 +1242,25 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     // gateway-list generation, mode, hop, class preference and query.
     let query_lower = nodes::normalize_query(&ui_state.query);
     let mut derived = std::mem::take(&mut ui_state.derived);
-    ui_state.prepare_derived(&mut derived, gateways, mode, hop, pref, query_lower);
+    ui_state.prepare_derived(&mut derived, gateways, mode, hop, pref, query_lower.clone());
     let (groups, available_codes, totals) = derived.current();
     if let Some(code) = ui_state.active_code.as_deref()
         && !available_codes.contains(code)
     {
         ui_state.active_code = None;
+    }
+    // Searching should surface the matching country in the rail directly,
+    // without requiring a map click first. Runs once per distinct query
+    // (so closing the rail sticks until the query changes again); a
+    // country-name/code match wins over a gateway/city match.
+    if query_lower.is_empty() {
+        ui_state.search_opened_for.clear();
+    } else if ui_state.search_opened_for != query_lower {
+        ui_state.search_opened_for = query_lower.clone();
+        let best = best_search_code(&groups, &query_lower).map(str::to_owned);
+        if let Some(code) = best {
+            ui_state.active_code = Some(code);
+        }
     }
     if ui_state.last_active_code != ui_state.active_code {
         // Collapsed regions intentionally survive country selection changes.
@@ -2788,9 +2820,14 @@ fn paint_rail(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
 
-        // Scrollable region/gateway body.
-        let body_rect =
-            Rect::from_min_max(pos2(content_rect.left(), header.bottom()), content_rect.max);
+        // Scrollable region/gateway body. The bottom stops short of the
+        // panel's rounded corner: a square-clipped row sliding under the
+        // arc read as broken (visible after cancelling a staged change,
+        // when the scroll area extends to the panel bottom).
+        let body_rect = Rect::from_min_max(
+            pos2(content_rect.left(), header.bottom()),
+            pos2(content_rect.max.x, content_rect.max.y - 12.0),
+        );
         if body_rect.height() > 1.0 {
             let flags = ctx.flags;
             let active_key = ctx.active_key;
@@ -2958,7 +2995,9 @@ fn paint_rail_favorites(
         [header.left_bottom(), header.right_bottom()],
         Stroke::new(1.0_f32, theme::LINE),
     );
-    let body = Rect::from_min_max(header.left_bottom(), rect.max);
+    // Bottom inset keeps square-clipped rows out of the panel's rounded
+    // corner arc (same treatment as the country rail scroll).
+    let body = Rect::from_min_max(header.left_bottom(), pos2(rect.max.x, rect.max.y - 12.0));
     let hop = ctx.hop;
     let mixnet = ctx.mixnet;
     let current_node = ctx.current_node;
@@ -3033,7 +3072,7 @@ fn paint_rail_favorites(
                             (row_rect.width() - 48.0 - 36.0).max(0.0),
                         );
                         row_clip.text(
-                            pos2(row_rect.left() + 38.0, row_rect.center().y - 8.0),
+                            pos2(row_rect.left() + 38.0, row_rect.center().y - 9.0),
                             Align2::LEFT_CENTER,
                             name,
                             theme::font(13.5),
@@ -3055,7 +3094,7 @@ fn paint_rail_favorites(
                             .unwrap_or_default();
                         if !meta.is_empty() {
                             row_clip.text(
-                                pos2(row_rect.left() + 38.0, row_rect.center().y + 11.0),
+                                pos2(row_rect.left() + 38.0, row_rect.center().y + 10.0),
                                 Align2::LEFT_CENTER,
                                 widgets::truncate_text(
                                     &row_clip,
@@ -3378,7 +3417,12 @@ fn show_list_view(
             Stroke::new(1.0_f32, theme::LINE),
             StrokeKind::Inside,
         );
-        let inner = list_rect.shrink(1.0);
+        // Bottom inset: keep square-clipped rows out of the rounded
+        // corner arc (same treatment as the rail scrolls).
+        let inner = Rect::from_min_max(
+            list_rect.min + vec2(1.0, 1.0),
+            pos2(list_rect.max.x - 1.0, list_rect.max.y - 13.0),
+        );
         let width = inner.width();
         let flags = ctx.flags;
         let gateways = ctx.gateways;
@@ -3978,8 +4022,8 @@ fn show_country_regions(
                 let main_right = score_left - 9.0 - 34.0;
                 let main_w = (main_right - left).max(0.0);
 
-                let name_y = row_rect.top() + pad_top + 8.5;
-                let meta_y = row_rect.top() + pad_top + 17.0 + 3.0 + 7.5;
+                let name_y = row_rect.top() + pad_top + 9.5;
+                let meta_y = row_rect.top() + pad_top + 17.0 + 3.0 + 8.5;
                 let (badge_label, badge_tone) = match nodes::gateway_class(gw) {
                     NodeClass::Residential => ("Residential", BadgeTone::Residential),
                     NodeClass::Datacenter => ("Datacenter", BadgeTone::Datacenter),
@@ -3999,7 +4043,7 @@ fn show_country_regions(
                     &clip,
                     pos2(
                         (name_drawn.right() + 6.0).min(main_right - badge_w),
-                        name_y - 9.0,
+                        name_drawn.center().y - 9.0,
                     ),
                     badge_label,
                     badge_tone,
@@ -4033,23 +4077,28 @@ fn show_country_regions(
                     theme::font(11.5),
                     main_w,
                 );
-                clip.text(
+                let meta_drawn = clip.text(
                     pos2(left, meta_y),
                     Align2::LEFT_CENTER,
                     meta,
                     theme::font(11.5),
                     theme::TEXT_DIM,
                 );
+                // Right-side elements center on the measured two-line text
+                // block (name rect top .. meta rect bottom), not the row
+                // rect: font metrics make glyph centers differ from the
+                // logical anchors, which read as vertical misalignment.
+                let block_center_y = (name_drawn.top() + meta_drawn.bottom()) * 0.5;
                 let score = nodes::gateway_score(gw, mixnet);
                 paint_score_bars(
                     &clip,
-                    pos2(score_left + score_w * 0.5, row_rect.center().y),
+                    pos2(score_left + score_w * 0.5, block_center_y),
                     score,
                 );
                 if pick_w > 0.0 {
                     paint_pick_state_at(
                         &clip,
-                        pos2(pick_left, row_rect.center().y - 9.0),
+                        pos2(pick_left, block_center_y - 9.0),
                         active,
                         staged,
                     );
@@ -4058,7 +4107,7 @@ fn show_country_regions(
                 let fav_key = favorite_key(hop, &gw.identity_key);
                 let is_fav = favorite_gateways.contains(&fav_key);
                 let star_rect = Rect::from_center_size(
-                    pos2(score_left - 9.0 - 15.0, row_rect.center().y),
+                    pos2(score_left - 9.0 - 15.0, block_center_y),
                     vec2(30.0, 30.0),
                 );
                 let star_resp = ui.interact(
@@ -5702,5 +5751,31 @@ mod tests {
         assert!(codes.contains("FR"));
         assert!(!codes.contains("DE"));
         assert_eq!(derived.computations(), 2);
+    }
+
+    #[test]
+    fn search_auto_open_prefers_country_match_then_first_group() {
+        let group = |code: &str, name: &str| CountryGroup {
+            code: code.to_owned(),
+            name: name.to_owned(),
+            all: Vec::new(),
+            filtered: Vec::new(),
+            point: None,
+            counts: ClassCounts::default(),
+        };
+        let groups = vec![
+            group("DE", "Germany"),
+            group("LT", "Lithuania"),
+            group("US", "United States of America"),
+        ];
+        // Country-name match wins even when it is not the first group.
+        assert_eq!(best_search_code(&groups, "lithuania"), Some("LT"));
+        // Code match works too.
+        assert_eq!(best_search_code(&groups, "us"), Some("US"));
+        // Gateway/city-only match (no country match): first group opens.
+        assert_eq!(best_search_code(&groups, "berlin"), Some("DE"));
+        // Empty query / no groups: nothing opens.
+        assert_eq!(best_search_code(&groups, ""), None);
+        assert_eq!(best_search_code(&[], "de"), None);
     }
 }

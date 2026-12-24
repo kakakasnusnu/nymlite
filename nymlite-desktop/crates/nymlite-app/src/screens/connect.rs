@@ -1729,7 +1729,11 @@ fn paint_route_side(
     let meta_y = meta_top + ROUTE_META_H * 0.5;
 
     // Kicker row: hop dot (6px + 8px glow) + uppercase label + "Change ›".
-    let dot_center = pos2(left + 3.0, kicker_y);
+    // The dot sits ~2px above the text rect center: LEFT_CENTER centers
+    // the font's line box (ascent+descent), whose center is below the
+    // all-caps glyphs' optical center, so a dot on the anchor reads low
+    // against "ENTRY"/"EXIT" (measured on screen).
+    let dot_center = pos2(left + 3.0, kicker_y - 2.0);
     paint_circle_glow(
         painter,
         dot_center,
