@@ -1086,6 +1086,16 @@ fn try_stage_node(
     let (Some(current), Some(active_key)) = (current, active_key) else {
         return;
     };
+    // Clicking the already-staged node a second time deselects it (clears
+    // the draft, reverting to the applied selection).
+    if let Some(draft) = ui.draft.as_ref()
+        && draft.hop == hop
+        && draft.region.is_none()
+        && draft.node == node
+    {
+        ui.draft = None;
+        return;
+    }
     ui.draft = nodes::stage_node(hop, current, active_key, active_region_key, node);
 }
 
@@ -1114,6 +1124,16 @@ fn try_stage_region(
     let (Some(current), Some(active_key)) = (current, active_key) else {
         return;
     };
+    // Second click on the staged region deselects it.
+    if let Some(draft) = ui.draft.as_ref()
+        && draft.hop == hop
+        && let Some(region) = draft.region.as_ref()
+        && region.country_code == country_code
+        && region.name == name
+    {
+        ui.draft = None;
+        return;
+    }
     ui.draft = nodes::stage_region(
         hop,
         current,
@@ -1844,7 +1864,13 @@ fn show_map_view(
         if let Some(index) = ctx.world.country_at(map_pos) {
             let code = ctx.world.countries[index].code.to_owned();
             if ctx.available_codes.contains(&code) {
-                ui_state.active_code = Some(code.clone());
+                // Second click on the open country closes the rail (and
+                // deselects via try_stage_node below).
+                if ui_state.active_code.as_deref() == Some(code.as_str()) {
+                    ui_state.active_code = None;
+                } else {
+                    ui_state.active_code = Some(code.clone());
+                }
                 try_stage_node(
                     ui_state,
                     ctx.hop,
@@ -1998,7 +2024,13 @@ fn show_map_view(
             );
             let response = tooltips::attach_tooltip(response, tip);
             if response.clicked() {
-                ui_state.active_code = Some(group.code.clone());
+                // Second click on the open country's dot closes the rail
+                // (and deselects via try_stage_node below).
+                if ui_state.active_code.as_deref() == Some(group.code.as_str()) {
+                    ui_state.active_code = None;
+                } else {
+                    ui_state.active_code = Some(group.code.clone());
+                }
                 try_stage_node(
                     ui_state,
                     ctx.hop,

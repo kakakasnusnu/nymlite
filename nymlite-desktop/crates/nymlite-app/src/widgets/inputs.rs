@@ -86,8 +86,8 @@ pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> 
     );
     if !value.is_empty() {
         let btn_rect = eframe::egui::Rect::from_center_size(
-            Pos2::new(rect.right() - 19.0, rect.center().y),
-            vec2(24.0, 24.0),
+            Pos2::new(rect.right() - 23.0, rect.center().y),
+            vec2(22.0, 22.0),
         );
         let btn = ui.interact(btn_rect, ui.id().with("search-clear"), Sense::click());
         let painter = ui.painter();

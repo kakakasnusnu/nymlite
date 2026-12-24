@@ -335,6 +335,15 @@ pub struct NymLiteApp {
     connect_watchdog_fired: bool,
     /// Watchdog-initiated disconnect in flight; reconnect once Disconnected.
     connect_auto_reconnect: bool,
+    /// A user-initiated disconnect is in flight (distinguishes an intentional
+    /// Disconnect from an unexpected drop).
+    disconnect_requested: bool,
+    /// Tunnel was Connected this session (unexpected-drop reconnect gate).
+    was_connected: bool,
+    /// Unexpected-drop auto-reconnect attempts issued since last Connected.
+    drop_reconnect_attempts: u32,
+    /// Next allowed unexpected-drop reconnect attempt (Unix ms).
+    drop_reconnect_at_ms: Option<i64>,
     pub pending_connect: Option<RequestId>,
     pending_disconnect: Option<RequestId>,
     pending_reconnect: Option<RequestId>,
@@ -382,6 +391,17 @@ pub struct NymLiteApp {
 
     // Toasts
     pub notice: Option<Notice>,
+}
+
+/// Backoff before the next unexpected-drop reconnect attempt (1-based).
+fn drop_reconnect_backoff_ms(attempt: u32) -> i64 {
+    match attempt {
+        0 | 1 => 2_000,
+        2 => 5_000,
+        3 => 10_000,
+        4 => 20_000,
+        _ => 30_000,
+    }
 }
 
 impl NymLiteApp {
@@ -481,6 +501,10 @@ impl NymLiteApp {
             connecting_retry_attempt: 0,
             connect_watchdog_fired: false,
             connect_auto_reconnect: false,
+            disconnect_requested: false,
+            was_connected: false,
+            drop_reconnect_attempts: 0,
+            drop_reconnect_at_ms: None,
             pending_connect: None,
             pending_disconnect: None,
             pending_reconnect: None,
@@ -520,6 +544,41 @@ impl NymLiteApp {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
+    }
+
+    /// Unexpected-drop auto-reconnect: the tunnel was Connected this session
+    /// and left Connected/Error/Offline without a user disconnect. The daemon
+    /// blocks traffic in Connecting/Error states (kill switch), so retrying
+    /// cannot leak. Capped backoff: 2s, 5s, 10s, 20s, 30s (max 5 attempts);
+    /// a manual Disconnect (see `disconnect`) cancels the cycle.
+    fn maybe_drop_reconnect(&mut self, now: i64) {
+        if !self.was_connected || self.busy_connect {
+            return;
+        }
+        if self.drop_reconnect_at_ms.is_some_and(|at| now < at) {
+            return;
+        }
+        if self.drop_reconnect_attempts >= 5 {
+            self.was_connected = false;
+            self.push_notice(
+                NoticeKind::Danger,
+                "Connection lost and auto-reconnect gave up. Traffic stays \
+                 blocked while the tunnel is down if Lockdown is on; use \
+                 Connect to retry.",
+            );
+            return;
+        }
+        self.drop_reconnect_attempts += 1;
+        let attempt = self.drop_reconnect_attempts;
+        self.drop_reconnect_at_ms = Some(now + drop_reconnect_backoff_ms(attempt));
+        crate::shell::logger::info(&format!(
+            "unexpected drop: auto-reconnect attempt {attempt}/5"
+        ));
+        self.push_notice(
+            NoticeKind::Warn,
+            format!("Connection lost — reconnecting… (attempt {attempt} of 5)"),
+        );
+        self.connect();
     }
 
     /// Maintains Connecting-phase start/stage timestamps from the current
@@ -617,6 +676,10 @@ impl NymLiteApp {
                 self.connecting_retry_attempt = 0;
                 self.connect_watchdog_fired = false;
                 self.connect_auto_reconnect = false;
+                self.disconnect_requested = false;
+                self.was_connected = true;
+                self.drop_reconnect_attempts = 0;
+                self.drop_reconnect_at_ms = None;
             }
             Phase::Disconnected => {
                 self.connecting_since_ms = None;
@@ -625,8 +688,17 @@ impl NymLiteApp {
                 self.connecting_retry_attempt = 0;
                 if self.connect_auto_reconnect && !self.busy_connect {
                     self.connect_auto_reconnect = false;
+                    self.disconnect_requested = false;
                     crate::shell::logger::info("connect watchdog: reconnecting after restart");
                     self.connect();
+                } else if self.disconnect_requested {
+                    // Intentional disconnect: no auto-reconnect.
+                    self.disconnect_requested = false;
+                    self.was_connected = false;
+                    self.drop_reconnect_attempts = 0;
+                    self.drop_reconnect_at_ms = None;
+                } else {
+                    self.maybe_drop_reconnect(now);
                 }
             }
             Phase::Error | Phase::Other => {
@@ -637,6 +709,14 @@ impl NymLiteApp {
                 if matches!(phase, Phase::Error) {
                     self.connect_watchdog_fired = false;
                     self.connect_auto_reconnect = false;
+                }
+                if self.disconnect_requested {
+                    self.disconnect_requested = false;
+                    self.was_connected = false;
+                    self.drop_reconnect_attempts = 0;
+                    self.drop_reconnect_at_ms = None;
+                } else {
+                    self.maybe_drop_reconnect(now);
                 }
             }
         }
@@ -1347,6 +1427,7 @@ impl NymLiteApp {
                 self.busy_connect = true;
                 self.tunnel_error = None;
                 self.pending_connect = Some(id);
+                self.disconnect_requested = false;
             }
             None => {
                 self.tunnel_error = Some("The VPN service bridge is not running.".to_owned());
@@ -1403,6 +1484,13 @@ impl NymLiteApp {
                 // (the watchdog re-arms its flags right after calling this).
                 self.connect_watchdog_fired = false;
                 self.connect_auto_reconnect = false;
+                // Intentional disconnect also cancels any unexpected-drop
+                // auto-reconnect cycle (the watchdog re-arms its own flags
+                // right after calling this).
+                self.disconnect_requested = true;
+                self.was_connected = false;
+                self.drop_reconnect_attempts = 0;
+                self.drop_reconnect_at_ms = None;
             }
             None => {
                 self.push_notice(NoticeKind::Danger, "The VPN service bridge is not running.");
@@ -3558,6 +3646,10 @@ pub(crate) mod tests {
             connecting_retry_attempt: 0,
             connect_watchdog_fired: false,
             connect_auto_reconnect: false,
+            disconnect_requested: false,
+            was_connected: false,
+            drop_reconnect_attempts: 0,
+            drop_reconnect_at_ms: None,
             pending_connect: None,
             pending_disconnect: None,
             pending_reconnect: None,

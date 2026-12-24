@@ -294,10 +294,28 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
     let entry = nodes::describe_route(Some(&entry_view), entry_actual);
     let exit = nodes::describe_route(Some(&exit_view), exit_actual);
 
-    let entry_pinned = matches!(config.entry_point, EntryPoint::Gateway { .. });
-    let exit_pinned = exit_view.kind == NodeKind::Gateway;
+    // "Pinned" only when the configured gateway is really the one in use:
+    // while connected/connecting to a different live gateway (daemon
+    // fallback), the card shows that gateway without a Pinned badge.
+    let entry_pinned = match &config.entry_point {
+        EntryPoint::Gateway { identity } => match live.entry.as_ref() {
+            Some(info) => info.id == identity.to_base58_string(),
+            None => true,
+        },
+        _ => false,
+    };
+    let exit_pinned = exit_view.kind == NodeKind::Gateway
+        && match live.exit.as_ref() {
+            Some(info) => exit_view
+                .gateway
+                .is_some_and(|gw| gw.identity_key == info.id),
+            None => true,
+        };
     let exit_class = if exit_pinned {
-        exit_view.gateway.map(nodes::gateway_class)
+        // Prefer the live gateway's class when connected to it.
+        exit_actual
+            .map(nodes::gateway_class)
+            .or_else(|| exit_view.gateway.map(nodes::gateway_class))
     } else {
         None
     };
@@ -646,16 +664,16 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             // gestures; only the marker buttons are interactive.
             if map_ok {
                 app.paint_world(&stage_painter, map_rect, view, None, None, true);
-                if let (Some(from), Some(to)) = (entry_pos, exit_pos) {
-                    paint_route_arc(
-                        &stage_painter,
-                        from,
-                        to,
-                        map_rect,
-                        !matches!(snap.kind, TunnelKind::Connected | TunnelKind::Connecting),
-                    );
+                // No route arc while disconnected: hollow markers + the dock's
+                // "Disconnected" state carry the meaning (a split arc read
+                // as a rendering bug). Connected/connecting keep the arc.
+                if matches!(snap.kind, TunnelKind::Connected | TunnelKind::Connecting)
+                    && let (Some(from), Some(to)) = (entry_pos, exit_pos)
+                {
+                    paint_route_arc(&stage_painter, from, to, map_rect, false);
                 }
                 paint_stage_bottom_fade(&stage_painter, stage_rect);
+                let hollow = !matches!(snap.kind, TunnelKind::Connected | TunnelKind::Connecting);
                 if let (Some(marker), Some(pos)) = (snap.entry_marker.as_ref(), entry_pos) {
                     if paint_marker(
                         ui,
@@ -664,12 +682,21 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                         pos,
                         Hop::Entry,
                         marker.ghost,
+                        hollow,
                     ) {
                         picked_hop = Some(Hop::Entry);
                     }
                 }
                 if let (Some(marker), Some(pos)) = (snap.exit_marker.as_ref(), exit_pos) {
-                    if paint_marker(ui, &stage_painter, stage_rect, pos, Hop::Exit, marker.ghost) {
+                    if paint_marker(
+                        ui,
+                        &stage_painter,
+                        stage_rect,
+                        pos,
+                        Hop::Exit,
+                        marker.ghost,
+                        hollow,
+                    ) {
                         picked_hop = Some(Hop::Exit);
                     }
                 }
@@ -900,7 +927,10 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             let exit_meta = RouteMeta {
                 pinned: snap.exit_pinned,
                 class_badge: snap.exit_class,
-                class_only: snap.exit_class_only,
+                // Whole-country/region/auto selections show no gateway-class
+                // badge on the card (the class filter still applies and is
+                // used by pre-flight/recovery copy via the snapshot field).
+                class_only: None,
             };
             if paint_route_side(
                 ui,
@@ -1589,6 +1619,7 @@ fn paint_marker(
     center: Pos2,
     hop: Hop,
     ghost: bool,
+    hollow: bool,
 ) -> bool {
     let hit = Rect::from_center_size(center, vec2(MARKER_HIT_SIZE, MARKER_HIT_SIZE))
         .intersect(stage_rect);
@@ -1618,7 +1649,7 @@ fn paint_marker(
             (MARKER_PIN_RADIUS + MARKER_GHOST_RING) * scale,
             Color32::from_rgba_unmultiplied(255, 255, 255, (255.0_f32 * 0.07 * 0.55).round() as u8),
         );
-    } else {
+    } else if !hollow {
         // Glow: `0 0 20px rgba(color,.65)` behind the pin.
         paint_circle_glow(
             painter,
@@ -1638,7 +1669,10 @@ fn paint_marker(
     let outer = MARKER_PIN_RADIUS * scale;
     let inner = outer - MARKER_BORDER_W * scale;
     painter.circle_filled(center, outer, border);
-    painter.circle_filled(center, inner, fill);
+    // Hollow while disconnected: dark interior ringed by the hop colour,
+    // no glow — the pin reads as inactive/off.
+    let inner_fill = if hollow { theme::BG } else { fill };
+    painter.circle_filled(center, inner, inner_fill);
 
     let mut response = response;
     if hovered {

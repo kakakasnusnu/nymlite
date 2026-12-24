@@ -321,6 +321,12 @@ pub fn country_name(code: &str) -> String {
     if upper == "XK" || upper == "KS" {
         return "Kosovo".to_owned();
     }
+    // Short common names for codes whose ISO 3166 long form is qualified
+    // ("Korea, Republic of", "Taiwan, Province of China", …). Search aliases
+    // for these live in `country_aliases` so the long forms still match.
+    if let Some(short) = country_short_name(&upper) {
+        return short.to_owned();
+    }
     if let Some(country) = rust_iso3166::from_alpha2(&upper) {
         return country.name.to_owned();
     }
@@ -328,6 +334,49 @@ pub fn country_name(code: &str) -> String {
         .get(&upper)
         .map(|name| (*name).to_owned())
         .unwrap_or(upper)
+}
+
+pub fn country_short_name(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "KR" => "Korea",
+        "TW" => "Taiwan",
+        "MD" => "Moldova",
+        "IR" => "Iran",
+        "VE" => "Venezuela",
+        "BO" => "Bolivia",
+        "SY" => "Syria",
+        "LA" => "Laos",
+        "PS" => "Palestine",
+        _ => return None,
+    })
+}
+
+pub fn country_aliases(code: &str) -> &'static [&'static str] {
+    match code.to_ascii_uppercase().as_str() {
+        "KR" => &["south korea", "republic of korea", "korea republic"],
+        "TW" => &[
+            "taiwan province",
+            "taiwan province of china",
+            "republic of china",
+        ],
+        "MD" => &["moldova republic", "republic of moldova"],
+        "IR" => &["iran islamic republic", "islamic republic of iran"],
+        "VE" => &[
+            "venezuela bolivarian republic",
+            "bolivarian republic of venezuela",
+        ],
+        "BO" => &[
+            "bolivia plurinational state",
+            "plurinational state of bolivia",
+        ],
+        "SY" => &["syrian arab republic"],
+        "LA" => &[
+            "lao people's democratic republic",
+            "lao peoples democratic republic",
+        ],
+        "PS" => &["state of palestine", "palestinian territory"],
+        _ => &[],
+    }
 }
 
 /// Normalizes a raw search query once so repeated gateway/country checks do
@@ -887,10 +936,17 @@ pub fn describe_route(view: Option<&NodeView>, actual: Option<&Gateway>) -> Rout
             (_, Some(city)) if !city.is_empty() => city.to_owned(),
             _ => actual.name.clone(),
         };
+        // A whole-country/region/auto selection is not a pinned gateway:
+        // show where traffic actually exits but keep the selection-level
+        // detail (e.g. "9 gateways") instead of naming one gateway.
+        let detail = match view {
+            Some(view) if view.kind != NodeKind::Gateway => view.detail.clone(),
+            _ => actual.name.clone(),
+        };
         return RouteDisplay {
             code,
             title,
-            detail: actual.name.clone(),
+            detail,
         };
     }
     match view {
@@ -1403,7 +1459,10 @@ pub fn gw_matches(gw: &Gateway, q: &str) -> bool {
 }
 
 pub fn country_matches_lower(name: &str, code: &str, q: &str) -> bool {
-    q.is_empty() || name.to_lowercase().contains(q) || code.to_lowercase() == q
+    q.is_empty()
+        || name.to_lowercase().contains(q)
+        || code.to_lowercase() == q
+        || country_aliases(code).iter().any(|a| a.contains(q))
 }
 
 pub fn country_matches(name: &str, code: &str, q: &str) -> bool {
@@ -2152,6 +2211,23 @@ mod tests {
     }
 
     #[test]
+    fn country_names_use_short_forms_with_search_aliases() {
+        assert_eq!(country_name("KR"), "Korea");
+        assert_eq!(country_name("TW"), "Taiwan");
+        assert_eq!(country_name("MD"), "Moldova");
+        assert_eq!(country_name("IR"), "Iran");
+        assert_eq!(country_name("VE"), "Venezuela");
+        assert_eq!(country_name("BO"), "Bolivia");
+        assert_eq!(country_name("SY"), "Syria");
+        assert_eq!(country_name("LA"), "Laos");
+        assert_eq!(country_name("PS"), "Palestine");
+        assert!(country_matches("Korea", "KR", "south korea"));
+        assert!(country_matches("Taiwan", "TW", "taiwan province of china"));
+        assert!(country_matches("Korea", "KR", "korea"));
+        assert!(!country_matches("Korea", "KR", "japan"));
+    }
+
+    #[test]
     fn describe_route_prefers_actual_gateway() {
         let gws = vec![gateway(
             "gw1",
@@ -2172,7 +2248,9 @@ mod tests {
         let actual = describe_route(Some(&view), Some(&gws[0]));
         assert_eq!(actual.code.as_deref(), Some("US"));
         assert_eq!(actual.title, "United States of America, Kansas");
-        assert_eq!(actual.detail, "Glyph");
+        // Whole-country selection: detail stays selection-level, not the
+        // specific live gateway's name.
+        assert_eq!(actual.detail, "1 gateway");
 
         let loading = describe_route(None, None);
         assert_eq!(loading.title, "Loading…");

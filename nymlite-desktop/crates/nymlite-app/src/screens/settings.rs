@@ -1565,7 +1565,47 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
             },
         );
 
-        // Lockdown (daemon-enforced kill switch, including before the UI starts)
+        // Always-on kill switch (daemon-enforced during Connecting/Error/
+        // reconnecting; not a toggle — like Mullvad and the official Nym app)
+        filtered_row(
+            ui,
+            width,
+            40.0,
+            search_matches(
+                &snapshot.search_query,
+                "Kill switch always on block traffic drop reconnect connecting error leak \
+                 enforced cannot turn off",
+            ),
+            |ui| {
+                row_label_with_badge(
+                    ui,
+                    Icon::Shield,
+                    "Kill switch",
+                    Some(("Always on".to_owned(), BadgeTone::Neutral)),
+                );
+                row_desc(
+                    ui,
+                    "Traffic is blocked whenever the tunnel is connecting, reconnecting or \
+                     in an error state, so nothing can leak unprotected while a connection \
+                     is being established or recovered. This is always active and cannot be \
+                     turned off.",
+                );
+            },
+            |ui| {
+                let mut on = true;
+                ui.scope_builder(UiBuilder::new().disabled(), |ui| {
+                    let response = toggles::toggle(ui, &mut on);
+                    let _ = tooltips::attach_titled_tooltip(
+                        response,
+                        "Kill switch",
+                        "Always on: the VPN service blocks all non-tunnel traffic while \
+                         connecting, reconnecting or in an error state. It cannot be turned off.",
+                    );
+                });
+            },
+        );
+
+        // Lockdown (daemon-enforced block while fully disconnected, including before the UI starts)
         filtered_row(
             ui,
             width,
@@ -1579,9 +1619,11 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
                 row_label(ui, "Lockdown");
                 row_desc(
                     ui,
-                    "Block all non-tunnel traffic whenever the VPN is disconnected, including \
-                     while NymLite is not running. When off, traffic uses your normal \
-                     connection while disconnected.",
+                    "Additionally block all non-tunnel traffic while fully disconnected, \
+                     including while NymLite is not running. The kill switch above already \
+                     blocks traffic during connecting/reconnecting/errors; Lockdown extends \
+                     blocking to the disconnected state itself. When off, traffic uses your \
+                     normal connection while disconnected.",
                 );
             },
             |ui| {
