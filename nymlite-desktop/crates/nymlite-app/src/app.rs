@@ -215,6 +215,8 @@ pub struct AccountBookkeeping {
     /// Cached `is_split_tunnel_supported` (queried once per session).
     pub split_tunnel_supported: Option<bool>,
     split_tunnel_query_attempted: bool,
+    /// Earliest retry time after a failed support query (backoff gate).
+    split_tunnel_query_retry_after: Option<Instant>,
     pending_split_tunnel_query: Option<RequestId>,
     pub settings_ui: SettingsUiState,
     pub onboarding: OnboardingState,
@@ -233,6 +235,7 @@ impl AccountBookkeeping {
             .map(|chain| (chain.step_field, chain.step_previous));
         self.pending_split_tunnel_query = None;
         self.split_tunnel_query_attempted = false;
+        self.split_tunnel_query_retry_after = None;
         self.pending_account_refresh = None;
         self.pending_account_state = None;
         self.pending_account_id = None;
@@ -951,6 +954,14 @@ impl NymLiteApp {
             self.account_ui.pending_split_tunnel_query = None;
             if let Ok(CommandOutput::Bool(supported)) = result {
                 self.account_ui.split_tunnel_supported = Some(supported);
+                self.account_ui.split_tunnel_query_retry_after = None;
+            } else {
+                // Transient failure must not hide the card for the whole
+                // session: allow a retry after a short backoff instead of
+                // re-querying every frame.
+                self.account_ui.split_tunnel_query_attempted = false;
+                self.account_ui.split_tunnel_query_retry_after =
+                    Some(Instant::now() + Duration::from_secs(5));
             }
             return;
         }
@@ -1709,10 +1720,16 @@ impl NymLiteApp {
 
     /// Queries `is_split_tunnel_supported` once per session (cached); the
     /// Settings screen hides the Split tunneling card until it answers `true`.
+    /// A failed query is retried after a short backoff (see the result
+    /// handler) rather than never.
     pub fn ensure_split_tunnel_supported(&mut self) {
         if self.account_ui.split_tunnel_supported.is_some()
             || self.account_ui.split_tunnel_query_attempted
             || self.account_ui.pending_split_tunnel_query.is_some()
+            || self
+                .account_ui
+                .split_tunnel_query_retry_after
+                .is_some_and(|retry_after| Instant::now() < retry_after)
         {
             return;
         }
@@ -4073,6 +4090,53 @@ pub(crate) mod tests {
         assert_eq!(app.config.as_ref().unwrap().custom_dns.dns_servers, servers);
         app.handle_command_result(set.id, "Set DNS servers", Ok(CommandOutput::Unit));
         assert!(app.account_ui.pending_chain.is_none());
+    }
+
+    #[test]
+    fn split_tunnel_support_query_retries_after_failure_with_backoff() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+
+        app.ensure_split_tunnel_supported();
+        let query = commands.try_recv().expect("SplitTunnelSupported queued");
+        assert!(matches!(query.command, Command::SplitTunnelSupported));
+
+        // Still in flight: no duplicate query.
+        app.ensure_split_tunnel_supported();
+        assert!(commands.try_recv().is_err());
+
+        app.handle_command_result(
+            query.id,
+            "Split tunnel supported",
+            Err(crate::bridge::SETTINGS_RPC_FAILED_CODE.to_owned()),
+        );
+        assert!(app.account_ui.split_tunnel_supported.is_none());
+        assert!(app.account_ui.pending_split_tunnel_query.is_none());
+
+        // Backoff gate: an immediate retry sends nothing.
+        app.ensure_split_tunnel_supported();
+        assert!(
+            commands.try_recv().is_err(),
+            "retry must wait out the backoff"
+        );
+
+        // Once the backoff instant has passed, the query is sent again.
+        app.account_ui.split_tunnel_query_retry_after =
+            Some(Instant::now() - Duration::from_secs(1));
+        app.ensure_split_tunnel_supported();
+        let retry = commands.try_recv().expect("retry query queued");
+        assert!(matches!(retry.command, Command::SplitTunnelSupported));
+
+        app.handle_command_result(
+            retry.id,
+            "Split tunnel supported",
+            Ok(CommandOutput::Bool(true)),
+        );
+        assert_eq!(app.account_ui.split_tunnel_supported, Some(true));
+        assert!(app.account_ui.split_tunnel_query_retry_after.is_none());
+
+        // Answered: cached, never queried again this session.
+        app.ensure_split_tunnel_supported();
+        assert!(commands.try_recv().is_err());
     }
 
     fn dns_test_servers() -> Vec<DnsServer> {

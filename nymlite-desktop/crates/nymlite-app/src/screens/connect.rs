@@ -1652,6 +1652,93 @@ mod tests {
     }
 
     #[test]
+    fn clicking_exit_marker_opens_locations_at_exit_hop() {
+        let ctx = egui::Context::default();
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut config = VpnServiceConfig::default();
+        config.entry_point = EntryPoint::Country {
+            two_letter_iso_country_code: "DE".to_owned(),
+        };
+        config.exit_point = ExitPoint::Country {
+            two_letter_iso_country_code: "FR".to_owned(),
+        };
+        let (mut app, _commands, _events) = test_app(config);
+        app.gateways.insert(
+            nym_vpn_lib_types::GatewayType::Wg,
+            vec![
+                located_gateway("entry-de", "DE", 50.0, 10.0),
+                located_gateway("exit-fr", "FR", 48.0, 2.0),
+            ],
+        );
+
+        // Replicate the stage geometry `show` computes (disconnected, no
+        // error banner) to locate the exit marker on screen.
+        let mut seg_h = 0.0;
+        let probe_input = RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        let _ = ctx.run(probe_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                seg_h = segmented::segmented_size(ui.painter(), &MODE_OPTIONS).y;
+            });
+        });
+        let mut content_h = HEAD_H + SUB_GAP + SUB_H;
+        content_h += ROUTE_MARGIN + route_card_height();
+        content_h += CTA_MARGIN + CTA_H;
+        content_h += MODE_MARGIN + MODE_RULE_AND_PAD + seg_h;
+        let card_h = CARD_BORDER * 2.0 + CARD_PAD_TOP + content_h + CARD_PAD_BOTTOM;
+        let card_top = screen_rect.bottom() - 20.0 - card_h;
+        let (_stage, map_rect) = connect_stage_and_map(screen_rect, card_top, 800.0);
+        let view = view_for_points(&[map::project(50.0, 10.0), map::project(48.0, 2.0)]);
+        let exit_marker = RouteMarker {
+            hop: Hop::Exit,
+            lat: 48.0,
+            lon: 2.0,
+            code: Some("FR".to_owned()),
+            name: "France".to_owned(),
+            ghost: false,
+        };
+        let (_entry_pos, exit_pos) =
+            markers_screen_points(map_rect, view, None, Some(&exit_marker));
+        let exit_pos = exit_pos.expect("exit marker must project inside the map");
+
+        // Initial frame registers the marker interaction; then click it.
+        run_connect_frame(&ctx, &mut app, screen_rect, Vec::new(), 1.0);
+        assert_eq!(app.screen, crate::app::Screen::Connect);
+        run_connect_frame(
+            &ctx,
+            &mut app,
+            screen_rect,
+            vec![
+                Event::PointerMoved(exit_pos),
+                Event::PointerButton {
+                    pos: exit_pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+            1.05,
+        );
+        run_connect_frame(
+            &ctx,
+            &mut app,
+            screen_rect,
+            vec![Event::PointerButton {
+                pos: exit_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            }],
+            1.06,
+        );
+
+        assert_eq!(app.screen, crate::app::Screen::Locations);
+        assert_eq!(app.locations_hop, Hop::Exit);
+    }
+
+    #[test]
     fn overlapping_markers_are_nudged_1p8_percent_apart() {
         let map_rect = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 500.0));
         let view = MapView::full();

@@ -39,7 +39,7 @@ specific fix before treating it as done. No screenshots — the owner verifies.
 
 ### Current gate (post-Wave-5 rounds)
 
-- 209/209 tests green, `cargo fmt --check` clean, release build produces
+- 211/211 tests green, `cargo fmt --check` clean, release build produces
   `C:\ta-nymlite\release\NymLite.exe`.
 - Core uniffi checks green (run from `nym-vpn-core/`:
   `cargo check -p nym-vpn-lib-types --features uniffi-bindings`,
@@ -127,7 +127,7 @@ truncated by the shell wrapper (this bit once).
 
 ## Open follow-ups (from reviews, non-blocking)
 
-- Done: README status/counts updated (209) and the Connect parity/polish/
+- Done: README status/counts updated (211) and the Connect parity/polish/
   daemon-auto-start/declutter/connect-progress/Locations/refresh-reconnect
   gates recorded in README. Refresh + Locations Apply now auto-reconnect an
   active tunnel (`Command::ReconnectTunnel`, live-verified: exit changed to
@@ -135,9 +135,8 @@ truncated by the shell wrapper (this bit once).
   5s; 24h exit history persists in `locations-prefs.ini` (`exit_history=`);
   Connect map fills the stage width with the shared outline painter; rail
   scroll rows no longer overflow the panel's right border.
-- Marker click→open_locations on the Connect map is untested.
-- Split-tunnel support query: no retry on Err (card stays hidden for the session
-  after a transient failure).
+- Split-tunnel support query retries after a transient failure (5s backoff
+  gate, `split_tunnel_query_retry_after`).
 - `sanitize_setting_error` couples to exact daemon wording (drift degrades to
   generic message; safe but loses specificity).
 - Post-ship backlog: WM_DPICHANGED window-proc subclass (mixed-DPI late
