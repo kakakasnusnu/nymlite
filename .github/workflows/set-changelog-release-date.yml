@@ -68,13 +68,6 @@ jobs:
           version: ${{ inputs.version }}
           release_date: ${{ steps.date.outputs.release_date }}
 
-      - name: Update nym-vpn-app/CHANGELOG.md
-        uses: ./.github/actions/set-changelog-release-date
-        with:
-          changelog: nym-vpn-app/CHANGELOG.md
-          version: ${{ inputs.version }}
-          release_date: ${{ steps.date.outputs.release_date }}
-
       - name: Update nym-vpn-android/CHANGELOG.md
         uses: ./.github/actions/set-changelog-release-date
         with:

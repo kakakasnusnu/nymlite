@@ -62,35 +62,6 @@ updates:
           - "*"
         update-types:
           - "patch"
-  # - package-ecosystem: cargo
-  #   directory: /nym-vpn-app/src-tauri
-  #   assignees:
-  #     - "agentpietrucha"
-  #   schedule:
-  #     interval: weekly
-  #   milestone: 6
-  #   groups:
-  #     patch-updates:
-  #       patterns:
-  #         - "*"
-  #       update-types:
-  #         - "patch"
-  - package-ecosystem: npm
-    directory: /nym-vpn-app
-    assignees:
-      - "agentpietrucha"
-    schedule:
-      interval: weekly
-    milestone: 6
-    ignore:
-      # updated by the tauri multi-ecosystem group
-      - dependency-name: "@tauri-apps/*"
-    groups:
-      patch-updates:
-        patterns:
-          - "*"
-        update-types:
-          - "patch"
   - package-ecosystem: npm
     directory: /.github/indexer
     assignees:
@@ -106,14 +77,3 @@ updates:
           - "*"
         update-types:
           - "patch"
-  - package-ecosystem: npm
-    directory: /nym-vpn-app
-    multi-ecosystem-group: tauri
-    patterns:
-      - "@tauri-apps/*"
-  - package-ecosystem: cargo
-    directory: /nym-vpn-app/src-tauri
-    multi-ecosystem-group: tauri
-    patterns:
-      - "tauri"
-      - "tauri-*"

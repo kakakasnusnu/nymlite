@@ -226,16 +226,6 @@ jobs:
       version: ${{ needs.resolve.outputs.version }}
     secrets: inherit
 
-  translations:
-    needs: [resolve]
-    if: ${{ needs.resolve.outputs.linux == 'true' || needs.resolve.outputs.windows == 'true' }}
-    uses: ./.github/workflows/crowdin-download.yml
-    with:
-      config_path: crowdin-configs/linux-windows.yml
-      artifact_name: translations
-      artifact_path: nym-vpn-app/src/i18n
-    secrets: inherit
-
   translations-apple:
     needs: [resolve]
     if: ${{ needs.resolve.outputs.ios == 'true' || needs.resolve.outputs.macos == 'true' }}
@@ -244,27 +234,6 @@ jobs:
       config_path: crowdin-configs/macos-ios.yml
       artifact_name: translations-apple
       artifact_path: nym-vpn-apple/NymVPN/Resources/*.xcstrings
-    secrets: inherit
-
-  app-linux:
-    needs: [resolve, translations]
-    if: ${{ needs.resolve.outputs.linux == 'true' }}
-    uses: ./.github/workflows/build-nym-vpn-app-linux.yml
-    with:
-      version: ${{ needs.resolve.outputs.version }}
-      dev_mode: ${{ needs.resolve.outputs.channel == 'beta' || needs.resolve.outputs.channel == 'nightly' }}
-    secrets: inherit
-
-  app-windows:
-    needs: [resolve, translations, core-windows]
-    if: ${{ needs.resolve.outputs.windows == 'true' }}
-    uses: ./.github/workflows/build-nym-vpn-app-windows.yml
-    with:
-      version: ${{ needs.resolve.outputs.version }}
-      dev_mode: ${{ needs.resolve.outputs.channel == 'beta' || needs.resolve.outputs.channel == 'nightly' }}
-      sign: ${{ needs.resolve.outputs.channel == 'ship' || needs.resolve.outputs.channel == 'beta' }}
-      updater_bundle: ${{ needs.resolve.outputs.channel == 'ship' }}
-      updater_channel: ${{ needs.resolve.outputs.channel == 'ship' && 'stable' || 'dev' }}
     secrets: inherit
 
   app-macos:

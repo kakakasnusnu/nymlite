@@ -232,40 +232,6 @@ jobs:
           # update Cargo.lock with new workspace version (no other changes)
           cargo fetch
 
-      # --- tauri app (Linux + Windows) ---
-      - name: Update nym-vpn-app/src-tauri/Cargo.toml
-        working-directory: nym-vpn-app/src-tauri
-        run: |
-          toml set Cargo.toml package.version "${{ steps.version.outputs.core_version }}" > Cargo-patched.toml
-          mv Cargo-patched.toml Cargo.toml
-          cargo fetch
-
-      - name: Update nym-vpn-app/vpnd_compat.toml
-        working-directory: nym-vpn-app
-        run: |
-          toml set vpnd_compat.toml version ">=${{ steps.version.outputs.core_version }}" > new_vpnd_compat.toml
-          mv new_vpnd_compat.toml vpnd_compat.toml
-
-      - name: Install npm dependencies
-        working-directory: nym-vpn-app
-        run: npm install
-
-      - name: Update nym-vpn-app/src-tauri/tauri.conf.json
-        working-directory: nym-vpn-app/src-tauri
-        run: |
-          QUERY=$(cat <<- 'EOD'
-              .bundle.linux.deb.depends[] |= if (. | startswith("nym-vpnd"))
-              then
-                  "nym-vpnd (>= ${{ steps.version.outputs.deb_version }})"
-              else
-                  .
-              end
-          EOD
-          )
-          jq -r "$QUERY" tauri.conf.json > new_tauri.conf.json
-          npx prettier --config ../prettier.config.js --write new_tauri.conf.json
-          mv new_tauri.conf.json tauri.conf.json
-
       # --- android (Constants.kt) ---
       - name: Update nym-vpn-android Constants.kt
         env:
@@ -336,14 +302,6 @@ jobs:
           version: ${{ steps.changelog.outputs.version }}
           release_date: ${{ steps.changelog.outputs.release_date }}
 
-      - name: Update nym-vpn-app/CHANGELOG.md
-        if: ${{ inputs.update_changelog }}
-        uses: ./.github/actions/add-changelog-release
-        with:
-          changelog: nym-vpn-app/CHANGELOG.md
-          version: ${{ steps.changelog.outputs.version }}
-          release_date: ${{ steps.changelog.outputs.release_date }}
-
       - name: Update nym-vpn-apple/CHANGELOG.md
         if: ${{ inputs.update_changelog }}
         uses: ./.github/actions/add-changelog-release
@@ -379,7 +337,6 @@ jobs:
               --body "Unified version bump.
 
           - **core** (\`nym-vpn-core/Cargo.toml\`): \`${{ steps.version.outputs.core_version }}\`
-          - **tauri app** (\`nym-vpn-app/src-tauri/Cargo.toml\`, \`vpnd_compat.toml\`, \`tauri.conf.json\`): \`${CORE_VERSION}\` (deb \`${DEB_VERSION}\`)
           - **android** (\`Constants.kt\`): \`VERSION_NAME = \"${ANDROID_VERSION_NAME}\"\`, \`VERSION_CODE = ${ANDROID_VERSION_CODE}\`
           - **apple** (\`NymVPN.xcodeproj\`): \`MARKETING_VERSION = $APPLE_VERSION\`"
 

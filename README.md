@@ -70,7 +70,7 @@ This monorepo contains all NymVPN client source, separate from the Nym network [
 | Core VPN engine | `nym-vpn-core`, `nym-vpn-windows` | Rust, C++
 | Android | `nym-vpn-android` | Kotlin |
 | iOS / macOS | `nym-vpn-apple` | Swift, SwiftUI |
-| Linux / Windows (desktop) | `nym-vpn-app` | Tauri + TypeScript |
+| Windows (desktop) | `nymlite-desktop` | Native Rust + egui (`NymLite.exe`) |
 | WireGuard integration | `wireguard` | Go |
 
 # SHA-256 certificate fingerprints:

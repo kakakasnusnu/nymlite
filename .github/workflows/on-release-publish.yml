@@ -128,17 +128,6 @@ jobs:
       publish_aur: true
       commit_msg: "release ${{ needs.setup.outputs.tag }}"
 
-  aur-app:
-    needs: setup
-    if: ${{ inputs.linux }}
-    uses: ./.github/workflows/publish-aur-nym-vpn-app.yml
-    secrets: inherit
-    with:
-      release_tag: ${{ needs.setup.outputs.tag }}
-      pkgrel: 1
-      publish_aur: true
-      commit_msg: "v${{ needs.setup.outputs.version }}"
-
   changelog-release-date:
     needs: setup
     uses: ./.github/workflows/set-changelog-release-date.yml
@@ -148,74 +137,6 @@ jobs:
     with:
       branch: develop
       version: ${{ needs.setup.outputs.version }}
-
-  post-release:
-    needs: setup
-    if: ${{ inputs.linux }}
-    uses: ./.github/workflows/tauri-post-release.yml
-    permissions:
-      contents: write
-      pull-requests: write
-    with:
-      release_tag: ${{ needs.setup.outputs.tag }}
-      version: ${{ needs.setup.outputs.version }}
-      core_release_tag: ${{ needs.setup.outputs.tag }}
-      linux: ${{ inputs.linux }}
-
-  win-sigs:
-    needs: setup
-    if: ${{ inputs.windows }}
-    runs-on: arc-linux-latest
-    outputs:
-      enabled: ${{ steps.sig.outputs.enabled }}
-      app_version: ${{ steps.sig.outputs.app_version }}
-      sig_x64: ${{ steps.sig.outputs.sig_x64 }}
-      sig_arm64: ${{ steps.sig.outputs.sig_arm64 }}
-    steps:
-      - name: Recover Windows updater signatures from release assets
-        id: sig
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.setup.outputs.tag }}
-        run: |
-          set -euo pipefail
-          mapfile -t sigs < <(gh release view "$TAG" --json assets \
-            -q '.assets[].name | select(endswith("setup.exe.sig"))')
-          if [ "${#sigs[@]}" -eq 0 ]; then
-            echo "::notice:: no Windows updater sigs on ${TAG} — skipping updater feed"
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          x64=$(printf '%s\n' "${sigs[@]}" | grep -E 'x64-setup\.exe\.sig$' || true)
-          arm64=$(printf '%s\n' "${sigs[@]}" | grep -E 'arm64-setup\.exe\.sig$' || true)
-          if [ -z "$x64" ] || [ -z "$arm64" ]; then
-            echo "::warning:: incomplete Windows sigs (x64='${x64}' arm64='${arm64}') — skipping updater feed"
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          ver=$(printf '%s' "$x64" | sed -E 's/^NymVPN_(.+)_x64-setup\.exe\.sig$/\1/')
-          gh release download "$TAG" --pattern "$x64" --pattern "$arm64" --clobber
-          {
-            echo "enabled=true"
-            echo "app_version=${ver}"
-            echo "sig_x64=$(head -n1 "$x64")"
-            echo "sig_arm64=$(head -n1 "$arm64")"
-          } >> "$GITHUB_OUTPUT"
-
-  windows-updater:
-    needs: [setup, win-sigs]
-    if: ${{ needs.win-sigs.outputs.enabled == 'true' }}
-    uses: ./.github/workflows/tauri-updater.yml
-    permissions:
-      contents: write
-      pull-requests: write
-    with:
-      channel: stable
-      version: ${{ needs.win-sigs.outputs.app_version }}
-      base_url: https://github.com/${{ github.repository }}/releases/download/${{ needs.setup.outputs.tag }}
-      signature_x64: ${{ needs.win-sigs.outputs.sig_x64 }}
-      signature_arm64: ${{ needs.win-sigs.outputs.sig_arm64 }}
 
   # Sparkle appcast feed. macos-updater.yml downloads NymVPN-*.pkg off the release, so a
   # ship that did not build macOS has nothing for it to do -- the caller already resolved

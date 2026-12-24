@@ -9,7 +9,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 const source =
-  process.argv[2] ?? '../nym-vpn-app/src/assets/world-countries.ts';
+  process.argv[2] ?? 'tools/world-countries.ts';
 const out =
   process.argv[3] ?? 'crates/nymlite-app/src/assets/world_countries.rs';
 

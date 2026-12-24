@@ -59,7 +59,6 @@ HEADINGS = ("Added", "Changed", "Fixed", "Security")
 COMPONENTS = {
     "core":    {"changelog": "nym-vpn-core/CHANGELOG.md",    "dirs": ["nym-vpn-core/"]},
     "android": {"changelog": "nym-vpn-android/CHANGELOG.md",  "dirs": ["nym-vpn-android/"]},
-    "app":     {"changelog": "nym-vpn-app/CHANGELOG.md",      "dirs": ["nym-vpn-app/"]},
     "apple":   {"changelog": "nym-vpn-apple/CHANGELOG.md",    "dirs": ["nym-vpn-apple/"]},
 }
 

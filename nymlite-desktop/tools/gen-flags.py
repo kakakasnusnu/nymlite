@@ -11,7 +11,7 @@ Usage (from nymlite-desktop/):
     python tools/gen-flags.py
 
 Requires Pillow (`pip install pillow`). Source flags come from
-`../nym-vpn-app/public/flags/*.svg`.
+`tools/flags/*.svg` (vendored from the retired legacy Tauri app).
 """
 
 import math
@@ -27,7 +27,7 @@ SIZE = TILE * SUPERSAMPLE
 COLUMNS = 16
 
 ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT.parent / "nym-vpn-app" / "public" / "flags"
+SRC = ROOT / "tools" / "flags"
 OUT_DIR = ROOT / "crates" / "nymlite-app" / "src" / "assets"
 
 
@@ -49,7 +49,9 @@ def parse_color(value):
 
 
 def tokenize_path(d):
-    tokens = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?", d)
+    tokens = re.findall(
+        r"[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?", d
+    )
     i = 0
     while i < len(tokens):
         yield tokens[i]
@@ -92,7 +94,9 @@ def arc_to_points(x1, y1, rx, ry, phi_deg, large_arc, sweep, x2, y2):
         return math.atan2(det, dot)
 
     theta1 = angle(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry)
-    delta = angle((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry)
+    delta = angle(
+        (x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry
+    )
     if not sweep and delta > 0:
         delta -= 2 * math.pi
     elif sweep and delta < 0:
@@ -114,8 +118,12 @@ def flatten_cubic(p0, p1, p2, p3, steps=16):
         t = k / steps
         mt = 1 - t
         a, b, c, d = mt * mt * mt, 3 * mt * mt * t, 3 * mt * t * t, t * t * t
-        out.append((a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
-                    a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1]))
+        out.append(
+            (
+                a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+                a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+            )
+        )
     return out
 
 
@@ -235,8 +243,12 @@ def parse_path(d):
             for k in range(1, steps + 1):
                 t = k / steps
                 mt = 1 - t
-                current.append((mt * mt * p0[0] + 2 * mt * t * x1 + t * t * x,
-                                mt * mt * p0[1] + 2 * mt * t * y1 + t * t * y))
+                current.append(
+                    (
+                        mt * mt * p0[0] + 2 * mt * t * x1 + t * t * x,
+                        mt * mt * p0[1] + 2 * mt * t * y1 + t * t * y,
+                    )
+                )
             last_ctrl = (x1, y1)
             pos = (x, y)
         elif c == "A":
@@ -247,7 +259,9 @@ def parse_path(d):
             if rel:
                 x += pos[0]
                 y += pos[1]
-            current.extend(arc_to_points(pos[0], pos[1], rx, ry, rot, large, sweep, x, y))
+            current.extend(
+                arc_to_points(pos[0], pos[1], rx, ry, rot, large, sweep, x, y)
+            )
             pos = (x, y)
             last_ctrl = None
         else:
@@ -263,8 +277,13 @@ def parse_path(d):
 
 
 def ellipse_points(cx, cy, rx, ry, steps=64):
-    return [(cx + rx * math.cos(2 * math.pi * k / steps),
-             cy + ry * math.sin(2 * math.pi * k / steps)) for k in range(steps)]
+    return [
+        (
+            cx + rx * math.cos(2 * math.pi * k / steps),
+            cy + ry * math.sin(2 * math.pi * k / steps),
+        )
+        for k in range(steps)
+    ]
 
 
 def rect_points(x, y, w, h, rx=0.0, ry=0.0):
@@ -273,8 +292,12 @@ def rect_points(x, y, w, h, rx=0.0, ry=0.0):
     rx = rx or ry
     ry = ry or rx
     pts = []
-    corners = [(x + w - rx, y + ry, -90), (x + w - rx, y + h - ry, 0),
-               (x + rx, y + h - ry, 90), (x + rx, y + ry, 180)]
+    corners = [
+        (x + w - rx, y + ry, -90),
+        (x + w - rx, y + h - ry, 0),
+        (x + rx, y + h - ry, 90),
+        (x + rx, y + ry, 180),
+    ]
     for cx, cy, start in corners:
         for k in range(9):
             a = math.radians(start + 90 * k / 8)
@@ -362,20 +385,27 @@ def render_flag(svg_text):
                 if len(pts) >= 3:
                     draw.polygon(pts, fill=color)
         elif tag_l == "circle":
-            cx = float(attrs.get("cx", 0)); cy = float(attrs.get("cy", 0)); r = float(attrs.get("r", 0))
+            cx = float(attrs.get("cx", 0))
+            cy = float(attrs.get("cy", 0))
+            r = float(attrs.get("r", 0))
             if r > 0:
                 pts = to_px(ellipse_points(cx, cy, r, r))
                 draw.polygon(pts, fill=color)
         elif tag_l == "ellipse":
-            cx = float(attrs.get("cx", 0)); cy = float(attrs.get("cy", 0))
-            rx = float(attrs.get("rx", 0)); ry = float(attrs.get("ry", 0))
+            cx = float(attrs.get("cx", 0))
+            cy = float(attrs.get("cy", 0))
+            rx = float(attrs.get("rx", 0))
+            ry = float(attrs.get("ry", 0))
             if rx > 0 and ry > 0:
                 pts = to_px(ellipse_points(cx, cy, rx, ry))
                 draw.polygon(pts, fill=color)
         elif tag_l == "rect":
-            x = float(attrs.get("x", 0)); y = float(attrs.get("y", 0))
-            w = float(attrs.get("width", 0)); h = float(attrs.get("height", 0))
-            rx = float(attrs.get("rx", 0) or 0); ry = float(attrs.get("ry", 0) or 0)
+            x = float(attrs.get("x", 0))
+            y = float(attrs.get("y", 0))
+            w = float(attrs.get("width", 0))
+            h = float(attrs.get("height", 0))
+            rx = float(attrs.get("rx", 0) or 0)
+            ry = float(attrs.get("ry", 0) or 0)
             if w > 0 and h > 0:
                 pts = to_px(rect_points(x, y, w, h, rx, ry))
                 draw.polygon(pts, fill=color)
@@ -412,26 +442,28 @@ def main():
 
     rs_path = OUT_DIR / "flags_gen.rs"
     lines = [
-        "// Generated by `tools/gen-flags.py` from `nym-vpn-app/public/flags/*.svg`.",
+        "// Generated by `tools/gen-flags.py` from `tools/flags/*.svg`.",
         "// Do not edit by hand. Tiles are 64x64 RGBA, columns-major row-major.",
         "",
         "pub const FLAG_TILE: u32 = %d;" % TILE,
         "pub const FLAG_COLUMNS: u32 = %d;" % COLUMNS,
         "pub const FLAG_ROWS: u32 = %d;" % rows,
-        "pub const FLAG_ATLAS_PNG: &[u8] = include_bytes!(\"flags_atlas.png\");",
+        'pub const FLAG_ATLAS_PNG: &[u8] = include_bytes!("flags_atlas.png");',
         "",
         "/// Lowercase ISO 3166-1 alpha-2 codes (plus legacy aliases), sorted.",
         "#[rustfmt::skip]",
         "pub const FLAG_CODES: [&str; %d] = [" % len(codes),
     ]
     for i in range(0, len(codes), 12):
-        chunk = ", ".join(f'"{c}"' for c in codes[i:i + 12])
+        chunk = ", ".join(f'"{c}"' for c in codes[i : i + 12])
         lines.append(f"    {chunk},")
     lines.append("];")
     lines.append("")
     rs_path.write_text("\n".join(lines), encoding="utf-8")
 
-    print(f"wrote {png_path} ({png_path.stat().st_size} bytes), {len(codes)} flags, {COLUMNS}x{rows} tiles")
+    print(
+        f"wrote {png_path} ({png_path.stat().st_size} bytes), {len(codes)} flags, {COLUMNS}x{rows} tiles"
+    )
     return 0
 
 

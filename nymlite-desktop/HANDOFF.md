@@ -1,7 +1,7 @@
 # NymLite native desktop — handoff for Hermes orchestration
 
 Updated: 2026-12-22 (late night)
-Repo: `C:\Users\kiwi\Documents\Default Project`
+Repo: `<repo-root>`
 Branch / HEAD: `nymlite/native-shell` (post-Wave-5 rounds committed on top of `29ae5e0`)
 Worker model: `opencode-go/deepseek-v4.1-flash#high` for ALL OpenCode build and
 reviewer runs (owner directive). The orchestrator (Hermes) never edits project
@@ -15,12 +15,10 @@ NymLite is a Windows-only fork of `nym-vpn-client` (`nym-vpn-v2026.18.1`) with:
 - a patched Rust daemon/core (`nym-vpnd` / `nym-vpn-core`), and
 - a new lightweight native Rust + egui desktop shell under `nymlite-desktop/`.
 
-The legacy Tauri app in `nym-vpn-app/` stays runnable, untouched, as fallback and
-visual reference. Cutover is COMPLETE (binary is `NymLite.exe`); legacy
-retirement (deleting `nym-vpn-app/`, its CI/build entries, doc updates, legacy
-Run-value cleanup) is DEFERRED until the owner's manual sign-off. The full
-retirement plan is in `nymlite-desktop/README.md` — do not delete anything before
-sign-off.
+The legacy Tauri app was RETIRED after owner sign-off: `nym-vpn-app/`
+sources and its CI/build entries are deleted (see Legacy retirement in
+`nymlite-desktop/README.md`). `nym-vpn-core/` and the installed daemon
+remain the system backend.
 
 ## Ground truth files
 
@@ -28,9 +26,8 @@ sign-off.
   manual verification checklists, retirement plan.
 - `nymlite-desktop/crates/nymlite-app/src/` — the native shell.
 - `NYMLITE.md` — feature/project notes.
-- Legacy UI reference (READ-ONLY): `nym-vpn-app/src/screens/*.tsx`,
-  `nym-vpn-app/src/store/app.ts`, `nym-vpn-app/src/lib/*`,
-  `nym-vpn-app/src/styles.css`, `nym-vpn-app/src-tauri/`.
+- Historical parity notes against the retired legacy app are recorded in
+  the `nymlite-desktop/README.md` gate history.
 
 ## Status: ALL WAVES COMPLETE AND REVIEWER-SHIPped
 
@@ -40,7 +37,7 @@ specific fix before treating it as done. No screenshots — the owner verifies.
 ### Current gate (post-Wave-5 rounds)
 
 - 215/215 tests green, `cargo fmt --check` clean, release build produces
-  `C:\ta-nymlite\release\NymLite.exe`.
+  `%CARGO_TARGET_DIR%\release\NymLite.exe`.
 - Core uniffi checks green (run from `nym-vpn-core/`:
   `cargo check -p nym-vpn-lib-types --features uniffi-bindings`,
   `cargo check -p nym-vpn-lib-uniffi`).
@@ -62,13 +59,13 @@ specific fix before treating it as done. No screenshots — the owner verifies.
 | `8fae809` | 5 | Wave 5: center-line fix (shared `graticule_lats/lons` helpers, equator + prime meridian removed from both painters), Settings + banner horizontal centering, connect glow gradient, 20 new daemon bridge commands, full settings surface (Two-hop, Custom DNS card w/ 5-server editor, Privacy, Split tunneling w/ clear+re-add chain, collapsed Advanced: netstack/gateway-independence/fronting/transport/mixnet-tuning/geo-exclusion). `min_gateway_vpn_performance` NOT exposed — no proto RPC exists. Friendly error codes: `settings-rpc-failed`, `bridge-transport-disabled`, `dns-too-many-servers`, `dns-empty-server-name` |
 | `29ae5e0` | 5-polish | Stray marker line fix (route dashes cleared marker halos), Connect map made fully STATIC (pan/zoom/double-click/keys removed; Locations keeps pan/zoom), polish pass (buttons/segmented inset highlights, input focus borders, legacy pop shadows, settings margins, top-bar spacing) |
 
-### Worktrees under `C:\Users\kiwi\.local\share\opencode\worktree\75c163\`
+### Worktrees under `<opencode-worktree-dir>\`
 
 `brave-wolf` (P2), `misty-river` (P3), `neon-otter` (P4), `lucky-nebula`
 (integration), `proud-moon` (P5), `cosmic-tiger` (pre-cutover polish),
 `neon-engine` (cutover), `tidy-cabin` (wave 5), `neon-cactus` (wave 5 polish).
-Each has its own `CARGO_TARGET_DIR` (`C:\ta-nymlite-w1` … `w7`);
-`CARGO_HOME=C:\ch` shared. Long runs: `terminal(background=true, notify=true)`;
+Each has its own `CARGO_TARGET_DIR` (`%CARGO_TARGET_DIR%` (per-worktree));
+`CARGO_HOME=%CARGO_HOME%` shared. Long runs: `terminal(background=true, notify=true)`;
 if a foreground run dies at 600 s, resume the surviving session with
 `opencode run --auto -s <ses_id>` in the SAME worktree. Briefs longer than a few
 KB must be passed via a file (`$(cat brief.txt)`) — inline heredocs get
@@ -118,8 +115,8 @@ truncated by the shell wrapper (this bit once).
 4. External links: https-only, no shell interpolation, hex/octal host labels
    rejected. Registry: HKCU only. No secrets in logs.
 5. Renderer stays eframe/egui glow — do NOT switch to wgpu.
-6. Never stop/restart the nym-vpnd service; never touch `C:\Program Files\NymLite`
-   or `nym-vpn-app/`. Exception (owner-authorized): the bridge may *start*
+6. Never stop/restart the nym-vpnd service; never touch `C:\Program Files\NymLite`.
+   Exception (owner-authorized): the bridge may *start*
    `nym-vpnd` once at launch when the pipe is unreachable before ever
    connecting (elevated `sc start` via UAC; never on AuthDenied/mid-session
    drops; `NYMLITE_NO_DAEMON_AUTOSTART=1` opts out). Screenshots are
@@ -153,7 +150,7 @@ The owner granted full self-verification (scripted input + screenshots) for
 the Connect parity / Locations / polish rounds; all were verified against the
 legacy build at 1600×1000 (Connect drag+wheel: 0 differing map pixels;
 Locations wheel: identical 400%, double-click 180%). Current build:
-`C:\ta-nymlite\release\NymLite.exe` (main checkout `CARGO_TARGET_DIR`).
+`%CARGO_TARGET_DIR%\release\NymLite.exe` (main checkout `CARGO_TARGET_DIR`).
 Launch with `nym-vpnd` Running verified live ("Service connected", no UAC).
 Daemon-down auto-start also live-tested with owner permission (service
 stopped while disconnected → one UAC → Running → "Service connected");
@@ -166,7 +163,7 @@ with stage+elapsed progress likewise verified live, agent unaffected.
    `nymlite/native-shell`, HEAD `29ae5e0` (or newer), `git status --short` clean.
 2. Ask the owner which pending verification items passed/failed.
 3. Failed items → one OpenCode fix run (brief via file, new worktree,
-   `C:\ta-nymlite-w<N+1>`), gate, hard-reviewer, ff-merge, ask owner again.
-4. When all UI items are confirmed: run the legacy retirement pass per the
-   README plan (owner must explicitly approve deletion of `nym-vpn-app/`).
+   `%CARGO_TARGET_DIR%`), gate, hard-reviewer, ff-merge, ask owner again.
+4. Legacy retirement is complete (owner sign-off + mechanical pass); the
+   one-time operator runbook (legacy Run-value cleanup) is in the README.
 5. Backlog items are optional; run them only on owner request.

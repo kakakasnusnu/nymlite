@@ -50,12 +50,6 @@ runs:
               mv Cargo-patched.toml Cargo.toml
               cargo fetch )
             ;;
-          tauri)
-            ( cd nym-vpn-app/src-tauri
-              toml set Cargo.toml package.version "$VERSION" > Cargo-patched.toml
-              mv Cargo-patched.toml Cargo.toml
-              cargo fetch )
-            ;;
           android)
             # No set-version tool: gradle builds the final apk name from
             # Constants.VERSION_NAME. For nightly, gradle appends its own
@@ -78,7 +72,7 @@ runs:
             fastlane run set_info_plist_value path:"nym-vpn-apple/NymVPNDaemon/Resources/Info.plist" key:"ApplicationVersion" value:"$VERSION"
             ;;
           *)
-            echo "::error:: unknown target '${TARGET}' (expected core|tauri|android|apple)"
+            echo "::error:: unknown target '${TARGET}' (expected core|android|apple)"
             exit 1
             ;;
         esac
