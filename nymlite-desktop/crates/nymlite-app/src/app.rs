@@ -4075,6 +4075,154 @@ pub(crate) mod tests {
         assert!(app.account_ui.pending_chain.is_none());
     }
 
+    fn dns_test_servers() -> Vec<DnsServer> {
+        vec![DnsServer::Plain {
+            address: "1.1.1.1".parse().unwrap(),
+            port: Some(53),
+            ip_proto: nym_vpn_lib_types::PlainDnsProtocol::Udp,
+        }]
+    }
+
+    #[test]
+    fn custom_dns_chain_step1_failure_aborts_and_rolls_back() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let before = app.config.as_ref().unwrap().custom_dns.clone();
+        app.apply_custom_dns(CustomDnsSettings {
+            enabled: true,
+            dns_servers: dns_test_servers(),
+        });
+        let enable = commands.try_recv().expect("SetEnableCustomDns queued");
+        assert!(matches!(enable.command, Command::SetEnableCustomDns(true)));
+        assert!(app.config.as_ref().unwrap().custom_dns.enabled);
+
+        app.handle_command_result(
+            enable.id,
+            "Set custom DNS",
+            Err(crate::bridge::SETTINGS_RPC_FAILED_CODE.to_owned()),
+        );
+
+        // Step 1 rolled back, step 2 never sent, chain cleared, draft kept.
+        assert_eq!(app.config.as_ref().unwrap().custom_dns, before);
+        assert!(
+            commands.try_recv().is_err(),
+            "servers step must not be sent"
+        );
+        assert!(app.account_ui.pending_chain.is_none());
+        assert!(matches!(
+            app.notice.as_ref().map(|n| n.kind),
+            Some(NoticeKind::Danger)
+        ));
+    }
+
+    #[test]
+    fn custom_dns_chain_failure_skips_rollback_when_superseded() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.apply_custom_dns(CustomDnsSettings {
+            enabled: true,
+            dns_servers: dns_test_servers(),
+        });
+        let enable = commands.try_recv().expect("SetEnableCustomDns queued");
+
+        // A newer authoritative config arrives mid-chain (revision bump):
+        // the daemon now reports custom DNS enabled.
+        let mut authoritative = VpnServiceConfig::default();
+        authoritative.custom_dns.enabled = true;
+        events_replay_config(&mut app, authoritative);
+        while commands.try_recv().is_ok() {}
+
+        app.handle_command_result(
+            enable.id,
+            "Set custom DNS",
+            Err(crate::bridge::SETTINGS_RPC_FAILED_CODE.to_owned()),
+        );
+
+        // Rollback skipped: the authoritative value stands, chain cleared.
+        assert!(app.config.as_ref().unwrap().custom_dns.enabled);
+        assert!(app.account_ui.pending_chain.is_none());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn custom_dns_chain_bridge_gone_mid_chain_rolls_back_unsent_step() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        let before_servers = app.config.as_ref().unwrap().custom_dns.dns_servers.clone();
+        app.apply_custom_dns(CustomDnsSettings {
+            enabled: true,
+            dns_servers: dns_test_servers(),
+        });
+        let enable = commands.try_recv().expect("SetEnableCustomDns queued");
+        drop(commands); // bridge command channel is gone
+
+        // Step 1 succeeds; sending step 2 finds no bridge.
+        app.handle_command_result(enable.id, "Set custom DNS", Ok(CommandOutput::Unit));
+
+        assert!(app.account_ui.pending_chain.is_none());
+        assert_eq!(
+            app.config.as_ref().unwrap().custom_dns.dns_servers,
+            before_servers,
+            "unsent step's optimistic write must be rolled back"
+        );
+        assert!(
+            app.config.as_ref().unwrap().custom_dns.enabled,
+            "committed step 1 stays applied"
+        );
+        assert!(matches!(app.daemon, Some(DaemonState::Down(_))));
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn geo_exclusion_chain_applies_enabled_port_countries_in_order() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.account_ui.settings_ui.geo_draft = Some(crate::screens::settings::GeoDraft {
+            dirty: true,
+            ..Default::default()
+        });
+        let settings = GeoExclusionSettings {
+            enabled: true,
+            listen_port: 9999,
+            excluded_countries: vec!["DE".to_owned(), "FR".to_owned()],
+        };
+        app.apply_geo_exclusion(settings.clone());
+
+        let step1 = commands.try_recv().expect("GeoExclusionSetEnabled queued");
+        assert!(matches!(
+            step1.command,
+            Command::GeoExclusionSetEnabled(true)
+        ));
+        assert!(app.config.as_ref().unwrap().geo_exclusion.enabled);
+        app.handle_command_result(step1.id, "Geo exclusion", Ok(CommandOutput::Unit));
+
+        let step2 = commands
+            .try_recv()
+            .expect("GeoExclusionSetListenPort queued");
+        assert!(matches!(
+            step2.command,
+            Command::GeoExclusionSetListenPort(9999)
+        ));
+        assert_eq!(app.config.as_ref().unwrap().geo_exclusion.listen_port, 9999);
+        app.handle_command_result(step2.id, "Geo exclusion", Ok(CommandOutput::Unit));
+
+        let step3 = commands
+            .try_recv()
+            .expect("GeoExclusionSetCountries queued");
+        assert!(matches!(
+            &step3.command,
+            Command::GeoExclusionSetCountries(countries) if countries == &settings.excluded_countries
+        ));
+        app.handle_command_result(step3.id, "Geo exclusion", Ok(CommandOutput::Unit));
+
+        assert!(app.account_ui.pending_chain.is_none());
+        assert_eq!(app.config.as_ref().unwrap().geo_exclusion, settings);
+        let draft = app
+            .account_ui
+            .settings_ui
+            .geo_draft
+            .as_ref()
+            .expect("geo draft exists");
+        assert!(!draft.dirty, "finish_chain marks the geo draft clean");
+        assert!(app.account_ui.settings_ui.geo_error.is_none());
+    }
+
     #[test]
     fn mixnet_traffic_chain_maps_valid_values_and_rolls_back_failures() {
         let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());

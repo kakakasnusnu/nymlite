@@ -1591,4 +1591,105 @@ mod tests {
         );
         assert!(app.anim.is_none());
     }
+
+    fn located_gateway(id: &str, code: &str, lat: f64, lon: f64) -> Gateway {
+        Gateway {
+            identity_key: id.to_owned(),
+            name: id.to_owned(),
+            description: None,
+            location: Some(nym_vpn_lib_types::Location {
+                two_letter_iso_country_code: code.to_owned(),
+                latitude: lat,
+                longitude: lon,
+                city: "City".to_owned(),
+                region: String::new(),
+                asn: None,
+            }),
+            last_probe: None,
+            mixnet_performance: None,
+            bridge_params: None,
+            performance: None,
+            exit_ipv4s: Vec::new(),
+            exit_ipv6s: Vec::new(),
+            build_version: None,
+            lewes_protocol_details: None,
+            node_family_name: None,
+        }
+    }
+
+    #[test]
+    fn connect_map_autoframes_when_route_markers_change() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut config = VpnServiceConfig::default();
+        config.entry_point = EntryPoint::Country {
+            two_letter_iso_country_code: "DE".to_owned(),
+        };
+        config.exit_point = ExitPoint::Country {
+            two_letter_iso_country_code: "FR".to_owned(),
+        };
+        let (mut app, _commands, _events) = test_app(config);
+        app.gateways.insert(
+            nym_vpn_lib_types::GatewayType::Wg,
+            vec![
+                located_gateway("entry-de", "DE", 50.0, 10.0),
+                located_gateway("exit-fr", "FR", 48.0, 2.0),
+            ],
+        );
+        // Stale framing from a previous (empty) route must be replaced.
+        app.connect_route_key = Some((None, None));
+        app.connect_view = Some(MapView::full());
+
+        run_connect_frame(&ctx, &mut app, screen, Vec::new(), 1.0);
+
+        let expected = view_for_points(&[map::project(50.0, 10.0), map::project(48.0, 2.0)]);
+        assert_ne!(expected, MapView::full(), "route framing must zoom in");
+        assert_eq!(app.connect_view, Some(expected));
+        assert_eq!(
+            app.connect_route_key,
+            Some((Some((50.0, 10.0, false)), Some((48.0, 2.0, false))))
+        );
+    }
+
+    #[test]
+    fn overlapping_markers_are_nudged_1p8_percent_apart() {
+        let map_rect = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 500.0));
+        let view = MapView::full();
+        let entry = RouteMarker {
+            hop: Hop::Entry,
+            lat: 48.0,
+            lon: 2.0,
+            code: Some("FR".to_owned()),
+            name: "entry".to_owned(),
+            ghost: false,
+        };
+        // 3.6 degrees of longitude = 1% of the full-world view width.
+        let exit = RouteMarker {
+            hop: Hop::Exit,
+            lat: 48.0,
+            lon: 5.6,
+            code: Some("FR".to_owned()),
+            name: "exit".to_owned(),
+            ghost: false,
+        };
+        let (entry_pos, exit_pos) =
+            markers_screen_points(map_rect, view, Some(&entry), Some(&exit));
+        let (entry_pos, exit_pos) = (
+            entry_pos.expect("entry marker"),
+            exit_pos.expect("exit marker"),
+        );
+
+        // Un-nudged screen x of each marker under the full-world view.
+        let unnudged = |lon: f64| {
+            let p = map::project(48.0, lon as f32);
+            (p.x - view.x) / view.width * map_rect.width()
+        };
+        // 1.8% of the 1000px map width each way.
+        assert!((entry_pos.x - (unnudged(2.0) - 18.0)).abs() < 0.5);
+        assert!((exit_pos.x - (unnudged(5.6) + 18.0)).abs() < 0.5);
+        assert!(
+            (entry_pos.y - exit_pos.y).abs() < 0.5,
+            "same latitude stays aligned"
+        );
+    }
 }
