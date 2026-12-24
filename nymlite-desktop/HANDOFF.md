@@ -136,6 +136,9 @@ truncated by the shell wrapper (this bit once).
   gate, `split_tunnel_query_retry_after`).
 - `sanitize_setting_error` uses keyword-group matching (closed code set, no
   raw-text leaks) so daemon rewordings keep their specific friendly message.
+- Commit identity scrubbed to `kakakasnusnu
+  <kakakasnusnu@users.noreply.github.com>` across all history (tree unchanged);
+  stale Dependabot branches and wave worktrees removed; repo remains private.
 - Locations view mode, exit-class pref, and client region marks persist in
   `locations-prefs.ini` (`view_mode=`/`exit_class=`/`region_mark=` lines;
   each writer preserves the others' lines).
