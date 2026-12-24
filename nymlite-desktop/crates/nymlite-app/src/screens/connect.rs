@@ -300,7 +300,9 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
     let entry_pinned = match &config.entry_point {
         EntryPoint::Gateway { identity } => match live.entry.as_ref() {
             Some(info) => info.id == identity.to_base58_string(),
-            None => true,
+            // No live gateway: only claim "pinned" when the configured
+            // gateway actually resolved in the current list.
+            None => entry_view.gateway.is_some(),
         },
         _ => false,
     };
@@ -309,7 +311,7 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
             Some(info) => exit_view
                 .gateway
                 .is_some_and(|gw| gw.identity_key == info.id),
-            None => true,
+            None => exit_view.gateway.is_some(),
         };
     let exit_class = if exit_pinned {
         // Prefer the live gateway's class when connected to it.

@@ -744,6 +744,8 @@ impl NymLiteApp {
     }
 
     pub fn push_notice(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        let text = text.into();
+        crate::shell::logger::info(&format!("notice [{kind:?}]: {text}"));
         self.notice = Some(Notice {
             kind,
             text: text.into(),
@@ -777,6 +779,12 @@ impl NymLiteApp {
                     if self.trace {
                         println!("[ui] daemon state: {state:?}");
                     }
+                    match &state {
+                        DaemonState::Down(_) | DaemonState::AuthDenied => {
+                            crate::shell::logger::warn(&format!("daemon: {state:?}"));
+                        }
+                        _ => crate::shell::logger::info(&format!("daemon: {state:?}")),
+                    }
                     self.daemon = Some(state);
                     // A new session (or a down/reconnect event) invalidates
                     // pending command bookkeeping from the previous session.
@@ -793,11 +801,39 @@ impl NymLiteApp {
                             config.datacenter_exit
                         );
                     }
+                    // Always-on config log: this is the authoritative record
+                    // of entry/exit selection (country vs pinned gateway)
+                    // and the security-relevant flags as the daemon reports
+                    // them, so pin/config mysteries can be traced after the
+                    // fact.
+                    crate::shell::logger::info(&format!(
+                        "config: entry={:?} exit={:?} two_hop={} residential_exit={} datacenter_exit={} lockdown={} auto_connect={}",
+                        config.entry_point,
+                        config.exit_point,
+                        config.enable_two_hop,
+                        config.residential_exit,
+                        config.datacenter_exit,
+                        config.lockdown_mode,
+                        config.auto_connect
+                    ));
                     self.apply_config(config);
                 }
                 BridgeEvent::TunnelState(state) => {
                     if self.trace {
                         println!("[ui] tunnel state: {state}");
+                    }
+                    crate::shell::logger::info(&format!("tunnel: {state}"));
+                    if matches!(state, TunnelState::Connected { .. }) {
+                        let live = nodes::live_gateways(Some(&state));
+                        crate::shell::logger::info(&format!(
+                            "tunnel connected gateways: entry={:?} exit={:?}",
+                            live.entry
+                                .as_ref()
+                                .map(|i| (i.id.as_str(), i.country_code.as_deref())),
+                            live.exit
+                                .as_ref()
+                                .map(|i| (i.id.as_str(), i.country_code.as_deref()))
+                        ));
                     }
                     let connected_exit = if matches!(state, TunnelState::Connected { .. })
                         && self.config.is_some()
@@ -821,6 +857,7 @@ impl NymLiteApp {
                     }
                     let changed = self.account.as_ref() != Some(&state);
                     if changed {
+                        crate::shell::logger::info(&format!("account: {state:?}"));
                         if matches!(state, AccountControllerState::LoggedOut) {
                             self.account_ui.account_id = None;
                             self.account_ui.account_summary = None;
@@ -848,6 +885,16 @@ impl NymLiteApp {
                             Ok(_) => println!("[ui] command #{id} {command} ok"),
                             Err(err) => println!("[ui] command #{id} {command} error: {err}"),
                         }
+                    }
+                    // Always-on command audit line (account errors are the
+                    // sanitized codes from above; never raw daemon payloads).
+                    match &result {
+                        Ok(_) => {
+                            crate::shell::logger::info(&format!("command #{id} {command}: ok"))
+                        }
+                        Err(err) => crate::shell::logger::warn(&format!(
+                            "command #{id} {command}: error {err}"
+                        )),
                     }
                     self.handle_command_result(id, command, result);
                 }
@@ -952,7 +999,14 @@ impl NymLiteApp {
             .is_none_or(|prev| nodes::exit_uses_class_filter(&prev.exit_point));
         let class_change_pending = self.locations_ui.pending_class.is_some();
         if class_governs && previous_governed && !class_change_pending {
-            self.exit_class_pref = nodes::exit_class_from_config(&config);
+            let adopted = nodes::exit_class_from_config(&config);
+            if adopted != self.exit_class_pref {
+                crate::shell::logger::info(&format!(
+                    "exit class pref adopted from daemon: {:?} -> {adopted:?}",
+                    self.exit_class_pref
+                ));
+            }
+            self.exit_class_pref = adopted;
         }
         // A daemon config event must not silently kill a Refresh that is
         // only waiting for the gateway list: same-mode events keep the
@@ -1220,6 +1274,7 @@ impl NymLiteApp {
         if let Some(gw_type) = self.pending_gateways.remove(&id) {
             self.gateways_loading.remove(&gw_type);
             let mut loaded = false;
+            let mut failed = false;
             match result {
                 Ok(CommandOutput::Gateways { gateways, .. }) if !gateways.is_empty() => {
                     self.gateways_error.remove(&gw_type);
@@ -1237,12 +1292,21 @@ impl NymLiteApp {
                     );
                 }
                 Err(err) => {
+                    failed = true;
                     self.gateways_error
                         .insert(gw_type, friendly_error(command, &err));
                 }
             }
             if loaded {
+                let count = self.gateways.get(&gw_type).map(Vec::len).unwrap_or(0);
+                crate::shell::logger::info(&format!(
+                    "gateway list loaded: {gw_type:?} ({count} gateways)"
+                ));
                 self.record_connected_exit();
+            } else if failed {
+                crate::shell::logger::warn(&format!("gateway list failed: {gw_type:?}"));
+            } else {
+                crate::shell::logger::warn(&format!("gateway list empty: {gw_type:?}"));
             }
             if self.refresh_wait == Some(gw_type) {
                 self.refresh_wait = None;
@@ -1792,6 +1856,7 @@ impl NymLiteApp {
             }
             _ => SettingValue::Bool(current),
         };
+        crate::shell::logger::info(&format!("setting change: {label} {current} -> {desired}"));
         self.send_setting(field, previous, command, label, |config| match field {
             SettingField::TwoHop => config.enable_two_hop = desired,
             SettingField::Netstack => config.netstack = desired,
@@ -2193,6 +2258,9 @@ impl NymLiteApp {
     }
 
     fn rollback_setting(&mut self, field: SettingField, previous: SettingValue) {
+        crate::shell::logger::warn(&format!(
+            "setting rollback: {field:?} restored to previous value after failure"
+        ));
         match (field, previous) {
             (SettingField::AllowLan, SettingValue::Bool(value)) => {
                 if let Some(config) = self.config.as_mut() {
@@ -2656,6 +2724,10 @@ impl NymLiteApp {
             }
         };
 
+        crate::shell::logger::info(&format!(
+            "refresh: picked exit country {code} (class {pref:?}, reset_used={}, current={current_code:?})",
+            self.reset_used_on_refresh
+        ));
         let name = nodes::country_name(&code);
         let Some((previous_exit, previous_residential, previous_datacenter)) =
             self.config.as_ref().map(|config| {

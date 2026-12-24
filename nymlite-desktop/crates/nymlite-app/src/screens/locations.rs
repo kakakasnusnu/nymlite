@@ -643,6 +643,10 @@ fn restore_pending_apply_config(app: &mut NymLiteApp, pending: &PendingApply) {
 fn finish_pending_apply(app: &mut NymLiteApp, pending: PendingApply) {
     app.locations_ui.applying = false;
     if let Some(error) = pending.error.as_ref() {
+        crate::shell::logger::warn(&format!(
+            "locations apply failed: hop={:?} node={:?} error={error}",
+            pending.hop, pending.node
+        ));
         restore_pending_apply_config(app, &pending);
         // The pin command may have succeeded even though the follow-up class
         // command failed; keep the client region origin so the region shows
@@ -674,6 +678,10 @@ fn finish_pending_apply(app: &mut NymLiteApp, pending: PendingApply) {
     if app.locations_ui.prefs_loaded {
         app.locations_ui.save_prefs();
     }
+    crate::shell::logger::info(&format!(
+        "locations apply ok: hop={:?} node={:?} reconnect={}",
+        pending.hop, pending.node, pending.reconnect
+    ));
     if pending.hop == Hop::Exit {
         let gw_type = app.mode().gateway_type(Hop::Exit);
         let view = nodes::resolve_location(&pending.node, app.gateways_for(gw_type));
@@ -1093,6 +1101,9 @@ fn try_stage_node(
         && draft.region.is_none()
         && draft.node == node
     {
+        crate::shell::logger::info(&format!(
+            "locations deselect: hop={hop:?} node={node:?} (second click clears draft)"
+        ));
         ui.draft = None;
         return;
     }

@@ -10,7 +10,9 @@
 //!   panic hook cannot race each other;
 //! - messages have line breaks/control characters stripped and are capped in
 //!   length;
-//! - call sites log lifecycle/tunnel state only. Recovery phrases, daemon
+//! - call sites log lifecycle/tunnel state, authoritative daemon config
+//!   summaries, command outcomes, settings changes/rollbacks, Refresh picks,
+//!   Locations applies and user-facing notices. Recovery phrases, daemon
 //!   account payloads and Locations search queries are never passed here.
 //!
 //! Tests exercise a standalone [`FileLogger`] on a temp directory, never the

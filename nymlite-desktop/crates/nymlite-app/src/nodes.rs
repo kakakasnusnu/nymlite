@@ -936,17 +936,15 @@ pub fn describe_route(view: Option<&NodeView>, actual: Option<&Gateway>) -> Rout
             (_, Some(city)) if !city.is_empty() => city.to_owned(),
             _ => actual.name.clone(),
         };
-        // A whole-country/region/auto selection is not a pinned gateway:
-        // show where traffic actually exits but keep the selection-level
-        // detail (e.g. "9 gateways") instead of naming one gateway.
-        let detail = match view {
-            Some(view) if view.kind != NodeKind::Gateway => view.detail.clone(),
-            _ => actual.name.clone(),
-        };
+        // Always name the actual gateway in the detail, whatever the
+        // selection kind: a whole-country selection still shows which
+        // gateway the daemon picked (the selection kind is conveyed by the
+        // absence of Pinned/class badges, handled in the Connect snapshot).
+        let _ = view;
         return RouteDisplay {
             code,
             title,
-            detail,
+            detail: actual.name.clone(),
         };
     }
     match view {
@@ -2248,9 +2246,9 @@ mod tests {
         let actual = describe_route(Some(&view), Some(&gws[0]));
         assert_eq!(actual.code.as_deref(), Some("US"));
         assert_eq!(actual.title, "United States of America, Kansas");
-        // Whole-country selection: detail stays selection-level, not the
-        // specific live gateway's name.
-        assert_eq!(actual.detail, "1 gateway");
+        // Live gateway is named in the detail even for a whole-country
+        // selection (badges, not the detail, convey the selection kind).
+        assert_eq!(actual.detail, "Glyph");
 
         let loading = describe_route(None, None);
         assert_eq!(loading.title, "Loading…");
