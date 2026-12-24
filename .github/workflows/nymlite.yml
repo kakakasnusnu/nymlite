@@ -17,6 +17,11 @@ on:
 jobs:
   test:
     runs-on: windows-latest
+    # Short paths: the nymtech/nym git checkout contains >260-char paths
+    # that break under the runner's default deep CARGO_HOME.
+    env:
+      CARGO_HOME: "D:\\cargo-home"
+      CARGO_TARGET_DIR: "D:\\cargo-target"
     defaults:
       run:
         working-directory: nymlite-desktop
@@ -43,5 +48,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: NymLite
-          path: target/release/NymLite.exe
+          path: D:/cargo-target/release/NymLite.exe
           if-no-files-found: error
