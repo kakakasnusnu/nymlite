@@ -1,26 +1,22 @@
 //! Tooltip helper with the NymLite dark popover surface.
 
-use eframe::egui::{Color32, CornerRadius, Frame, Margin, Response, RichText, Stroke, Ui};
+use eframe::egui::{Color32, Response, RichText, Ui};
 
 use crate::theme;
 
-/// Paints the tooltip body (used by `on_hover_ui` closures).
+/// Paints the tooltip body (used by `on_hover_ui` closures). Labels only:
+/// egui already wraps the hover UI in its own tooltip frame (themed in
+/// `theme::install`), so drawing a second framed card here produced a
+/// box-in-a-box around every tooltip.
 pub fn tooltip_body(ui: &mut Ui, title: Option<&str>, detail: &str) {
     ui.set_max_width(320.0);
-    Frame::NONE
-        .fill(theme::SURFACE_2)
-        .stroke(Stroke::new(1.0_f32, theme::LINE_STRONG))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            if let Some(title) = title {
-                ui.label(RichText::new(title).size(12.0).strong().color(theme::TEXT));
-            }
-            if !detail.is_empty() {
-                ui.label(RichText::new(detail).size(12.0).color(theme::TEXT_2));
-            }
-        });
+    ui.spacing_mut().item_spacing.y = 2.0;
+    if let Some(title) = title {
+        ui.label(RichText::new(title).size(12.0).strong().color(theme::TEXT));
+    }
+    if !detail.is_empty() {
+        ui.label(RichText::new(detail).size(12.0).color(theme::TEXT_2));
+    }
 }
 
 /// Attaches a NymLite-styled hover tooltip to a widget response.

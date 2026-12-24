@@ -73,8 +73,6 @@ const ERROR_STRONG: &str = "Could not establish the tunnel.";
 
 const ROUTE_DASH_ON: f32 = 2.0;
 const ROUTE_DASH_PERIOD: f32 = 8.0;
-const ROUTE_FLOW_DISTANCE: f32 = 16.0;
-const ROUTE_FLOW_SECONDS: f64 = 1.1;
 const ROUTE_STROKE_W: f32 = 2.0;
 
 const MARKER_HIT_SIZE: f32 = 30.0;
@@ -654,8 +652,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                         from,
                         to,
                         map_rect,
-                        snap.kind == TunnelKind::Connected,
-                        now,
+                        !matches!(snap.kind, TunnelKind::Connected | TunnelKind::Connecting),
                     );
                 }
                 paint_stage_bottom_fade(&stage_painter, stage_rect);
@@ -1027,13 +1024,14 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         None => {}
     }
 
-    // Keepalive repaint policy: while connected the session timer ticks and
-    // the live route-arc dash phase flows (CSS 1.1s / -16 offset), so request
-    // a bounded ~30 fps repaint only while connected and visible. Disconnected
-    // idle stays event-driven; the busy spinner ticks at ~20 fps only while a
+    // Keepalive repaint policy: the route arc is static (the legacy dash
+    // flow animation was abandoned — it forced a ~30fps full repaint,
+    // ~10% of one core, for a purely decorative effect), so while connected
+    // only the session timer needs a tick, once a second. Disconnected idle
+    // stays event-driven; the busy spinner ticks at ~20 fps only while a
     // connect/disconnect command is in flight.
     if snap.kind == TunnelKind::Connected {
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ctx.request_repaint_after(Duration::from_millis(1_000));
     }
     // While connecting, tick so the elapsed timer, stage changes and the
     // pulsing dot keep moving (a frozen line reads as "stuck").
@@ -1273,54 +1271,72 @@ fn route_polyline_between(pts: &[Pos2], lengths: &[f32], a: f32, b: f32) -> Vec<
     points
 }
 
+/// Dash intervals (arc-length) for a route of the given total length.
+/// Connected/connecting (`split == false`): the full curve. Disconnected
+/// (`split == true`): two stubs at the ends with a clear middle gap, so
+/// the map does not imply a live route. The legacy `route-flow` animation
+/// was abandoned: egui redraws the whole UI per frame, so flowing dashes
+/// cost a permanent ~30fps repaint (~10% of one core) while connected.
+fn route_dash_intervals(total: f32, split: bool) -> Vec<(f32, f32)> {
+    const SPLIT_KEEP: f32 = 0.36;
+    let ranges: &[(f32, f32)] = if split {
+        &[
+            (0.0, total * SPLIT_KEEP),
+            (total * (1.0 - SPLIT_KEEP), total),
+        ]
+    } else {
+        &[(0.0, total)]
+    };
+    let mut intervals = Vec::new();
+    for &(lo, hi) in ranges {
+        let first_k = (lo / ROUTE_DASH_PERIOD).floor() as i32;
+        let last_k = (hi / ROUTE_DASH_PERIOD).ceil() as i32;
+        for k in first_k..=last_k {
+            let a = (k as f32 * ROUTE_DASH_PERIOD).max(lo);
+            let b = (k as f32 * ROUTE_DASH_PERIOD + ROUTE_DASH_ON).min(hi);
+            if b - a > 0.01 {
+                intervals.push((a, b));
+            }
+        }
+    }
+    intervals
+}
+
 /// Builds the legacy dashed route arc (`stroke-dasharray: 2 6`,
 /// `stroke-linecap: round`, `opacity: .9`) from marker centre to marker
 /// centre, exactly like the SVG path. Markers are painted on top afterwards,
 /// just as `.map-marker` (z-index 3) covers `.map-route` (z-index 1).
-fn route_dash_polylines(
-    from: Pos2,
-    to: Pos2,
-    map_rect: Rect,
-    live: bool,
-    now: f64,
-) -> Vec<Vec<Pos2>> {
+fn route_dash_polylines(from: Pos2, to: Pos2, map_rect: Rect, split: bool) -> Vec<Vec<Pos2>> {
     let (pts, lengths, total) = sample_route_curve(from, to, map_rect);
     if total <= 0.0 {
         return Vec::new();
     }
-    // CSS route-flow: stroke-dashoffset goes 0 -> -16 over 1.1s, so the dash
-    // pattern advances by +16 along the path per cycle (period 8).
-    let phase = if live {
-        (now / ROUTE_FLOW_SECONDS * ROUTE_FLOW_DISTANCE as f64).rem_euclid(ROUTE_DASH_PERIOD as f64)
-            as f32
-    } else {
-        0.0
-    };
-    let mut dashes = Vec::new();
-    let last_k = ((total - phase) / ROUTE_DASH_PERIOD).ceil() as i32;
-    for k in -1..=last_k {
-        let start = phase + k as f32 * ROUTE_DASH_PERIOD;
-        let end = start + ROUTE_DASH_ON;
-        let a = start.max(0.0);
-        let b = end.min(total);
-        if b - a > 0.01 {
-            dashes.push(route_polyline_between(&pts, &lengths, a, b));
-        }
-    }
-    dashes
+    route_dash_intervals(total, split)
+        .into_iter()
+        .map(|(a, b)| route_polyline_between(&pts, &lengths, a, b))
+        .collect()
 }
 
-/// Dashed, gradient route arc with the legacy `route-flow` dash animation
-/// while connected. Colours follow the legacy `userSpaceOnUse` linear
-/// gradient along the straight entry->exit vector (`#14e76f` -> `#a78bfa`).
-fn paint_route_arc(painter: &Painter, from: Pos2, to: Pos2, map_rect: Rect, live: bool, now: f64) {
-    for dash in route_dash_polylines(from, to, map_rect, live, now) {
+/// Dashed, gradient route arc. Colours follow the legacy `userSpaceOnUse`
+/// linear gradient along the straight entry->exit vector (`#14e76f` ->
+/// `#a78bfa`). `split` (disconnected) draws dimmed end stubs with a middle
+/// gap instead of a continuous route.
+fn paint_route_arc(painter: &Painter, from: Pos2, to: Pos2, map_rect: Rect, split: bool) {
+    for dash in route_dash_polylines(from, to, map_rect, split) {
         let Some(&first) = dash.first() else {
             continue;
         };
         let last = *dash.last().unwrap_or(&first);
         let mid = first + (last - first) * 0.5;
-        let color = route_gradient_color(from, to, mid);
+        let mut color = route_gradient_color(from, to, mid);
+        if split {
+            color = Color32::from_rgba_unmultiplied(
+                color.r(),
+                color.g(),
+                color.b(),
+                (f32::from(color.a()) * 0.4) as u8,
+            );
+        }
         painter.add(egui::Shape::line(dash, Stroke::new(ROUTE_STROKE_W, color)));
         // SVG `stroke-linecap: round`: 1px end caps for the 2px stroke.
         let cap = ROUTE_STROKE_W * 0.5;
@@ -2049,8 +2065,8 @@ mod tests {
         let (_, _, total) = sample_route_curve(from, to, map_rect);
         assert!(total > 400.0);
 
-        for &now in &[0.0, 0.17, 0.55, 1.1, 2.73] {
-            let dashes = route_dash_polylines(from, to, map_rect, false, now);
+        {
+            let dashes = route_dash_polylines(from, to, map_rect, false);
             assert!(
                 dashes.len() >= 20,
                 "entry<->exit route arc must render (got {})",
@@ -2071,29 +2087,39 @@ mod tests {
             );
         }
 
-        // Live phase advances the pattern: a quarter CSS cycle (1.1s / -16)
-        // moves dashes 4px forward; a full cycle repeats the pattern.
-        let idle = route_dash_polylines(from, to, map_rect, false, 0.0);
-        let quarter =
-            route_dash_polylines(from, to, map_rect, true, ROUTE_FLOW_SECONDS as f64 * 0.25);
-        assert!(!quarter.is_empty(), "live dashes must render");
-        assert!(
-            quarter[0][0].distance(from) > 3.5,
-            "live dash pattern must advance along the arc"
-        );
-        let full = route_dash_polylines(from, to, map_rect, true, ROUTE_FLOW_SECONDS as f64);
-        assert!(
-            !full.is_empty(),
-            "live dashes must render after a full cycle"
-        );
-        assert_eq!(full.len(), idle.len());
-        for (a, b) in full.iter().zip(idle.iter()) {
+        // The arc is static (no flow animation): repeated calls without a
+        // time input produce the identical pattern.
+        let again = route_dash_polylines(from, to, map_rect, false);
+        let idle = route_dash_polylines(from, to, map_rect, false);
+        assert_eq!(again.len(), idle.len());
+        for (a, b) in again.iter().zip(idle.iter()) {
             assert!((a[0] - b[0]).length() < 0.05);
         }
 
+        // Disconnected (`split`): end stubs only, with a clear middle gap.
+        let split_intervals = route_dash_intervals(total, true);
+        assert!(!split_intervals.is_empty());
+        assert!(
+            split_intervals
+                .iter()
+                .all(|&(a, b)| b <= total * 0.37 || a >= total * 0.63),
+            "split arc must leave the middle of the route undrawn: {split_intervals:?}"
+        );
+        assert!(
+            split_intervals[0].0 < 0.05,
+            "first stub starts at the entry"
+        );
+        assert!(
+            split_intervals.last().unwrap().1 > total - 0.05,
+            "last stub ends at the exit"
+        );
+        let split_dashes = route_dash_polylines(from, to, map_rect, true);
+        assert!(!split_dashes.is_empty());
+        assert!(split_dashes.len() < idle.len());
+
         // Degenerate map rect draws nothing.
         let empty_map = Rect::from_min_size(Pos2::ZERO, vec2(0.0, 0.0));
-        assert!(route_dash_polylines(from, to, empty_map, false, 0.0).is_empty());
+        assert!(route_dash_polylines(from, to, empty_map, false).is_empty());
 
         // Gradient runs along the straight entry->exit vector, matching SVG
         // userSpaceOnUse (#14e76f at the entry -> #a78bfa at the exit, .9).

@@ -205,11 +205,14 @@ pub fn install(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
 
     visuals.panel_fill = BG;
-    visuals.window_fill = SURFACE;
+    // egui draws hover tooltips in its window frame; theme it as the single
+    // tooltip card (the old inner framed card in `tooltips::tooltip_body`
+    // made every tooltip a box-in-a-box).
+    visuals.window_fill = SURFACE_2;
     visuals.extreme_bg_color = SURFACE_2;
     visuals.faint_bg_color = SURFACE_2;
     visuals.code_bg_color = SURFACE_2;
-    visuals.window_stroke = Stroke::new(1.0_f32, LINE);
+    visuals.window_stroke = Stroke::new(1.0_f32, LINE_STRONG);
     visuals.selection.bg_fill = ACCENT_SOFT;
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.hyperlink_color = ACCENT;

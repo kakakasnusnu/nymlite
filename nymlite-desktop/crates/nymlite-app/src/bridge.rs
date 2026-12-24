@@ -1248,6 +1248,14 @@ async fn run_session<C: SessionClient>(
     };
     emit.trace(format_args!("listening for tunnel events"));
 
+    // Reconcile poll: the event stream is the primary state source, but a
+    // single missed/dropped tunnel event would otherwise leave the UI
+    // showing a stale state indefinitely. Re-querying `get_tunnel_state`
+    // every 30s self-heals that at negligible cost. The first interval
+    // tick fires immediately, so consume it (the snapshot above just ran).
+    let mut reconcile = tokio::time::interval(Duration::from_secs(30));
+    reconcile.tick().await;
+
     let mut queued: VecDeque<Outgoing> = VecDeque::new();
     loop {
         if let Some(outgoing) = queued.pop_front() {
@@ -1281,6 +1289,20 @@ async fn run_session<C: SessionClient>(
                     return SessionEnd::Shutdown;
                 };
                 queued.push_back(outgoing);
+            }
+            _ = reconcile.tick() => {
+                match rpc_timeout(timeout, "get_tunnel_state", client.get_tunnel_state()).await {
+                    Ok(state) => {
+                        if !emit.send(BridgeEvent::TunnelState(state)) {
+                            return SessionEnd::Shutdown;
+                        }
+                    }
+                    Err(err) => {
+                        let err = snapshot_error(err);
+                        emit.trace(format_args!("reconcile get_tunnel_state failed: {err}"));
+                        return SessionEnd::Reconnect;
+                    }
+                }
             }
         }
     }

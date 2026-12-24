@@ -10,6 +10,9 @@ use crate::bridge::DaemonState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
+    /// Tunnel inactive / not connected: shown gray, not green, so a dropped
+    /// tunnel can never read as "still connected".
+    Neutral,
     Ok,
     Warn,
     Err,
@@ -164,10 +167,13 @@ pub fn status_info(
         }
     }
 
+    // No live tunnel (Disconnected, or state not yet known): say so plainly
+    // in neutral gray. The legacy "Service connected" fallback (green) read
+    // as "still connected" after a drop, hiding the disconnect.
     StatusInfo {
-        tone: Tone::Ok,
+        tone: Tone::Neutral,
         pulse: false,
-        label: "Service connected",
+        label: "Disconnected",
         detail: service_detail,
     }
 }
@@ -302,12 +308,15 @@ mod tests {
     }
 
     #[test]
-    fn service_connected_when_no_tunnel_state_or_disconnected() {
+    fn disconnected_when_no_tunnel_state_or_disconnected() {
+        // Deliberate deviation from legacy: its green "Service connected"
+        // fallback for these states read as "still connected" after a
+        // tunnel drop, hiding the disconnect from the user.
         for tunnel in [None, Some(TunnelState::Disconnected)] {
             let status = status_info(Some(&ok_daemon()), tunnel.as_ref(), None);
-            assert_eq!(status.label, "Service connected");
+            assert_eq!(status.label, "Disconnected");
             assert_eq!(status.detail, "daemon v2026.18.1 · mainnet");
-            assert_eq!(status.tone, Tone::Ok);
+            assert_eq!(status.tone, Tone::Neutral);
             assert!(!status.pulse);
         }
     }

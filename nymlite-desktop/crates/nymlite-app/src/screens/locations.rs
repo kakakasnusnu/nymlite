@@ -2625,19 +2625,29 @@ fn paint_rail(
         .as_deref()
         .and_then(|code| ctx.groups.iter().find(|group| group.code == code));
     if let Some(group) = active_group {
-        // Panel header.
-        let header = Rect::from_min_size(content_rect.min, vec2(content_rect.width(), 56.0));
+        // Panel header. The country box is inset symmetrically (8px on
+        // every side) with radius 14 = outer panel radius 22 - 8, so its
+        // corners are concentric with the panel's; the close button sits
+        // inside the box's right end instead of beside it (which made the
+        // right inset 42px against 4px everywhere else).
+        const HEADER_BOX_INSET: f32 = 8.0;
+        const HEADER_BOX_RADIUS: u8 = 14;
+        let header = Rect::from_min_size(content_rect.min, vec2(content_rect.width(), 64.0));
         rail_clip.line_segment(
             [header.left_bottom(), header.right_bottom()],
             Stroke::new(1.0_f32, theme::LINE),
         );
+        let box_rect = header.shrink(HEADER_BOX_INSET);
         let close_rect = Rect::from_center_size(
-            pos2(header.right() - 8.0 - 15.0, header.center().y),
+            pos2(
+                box_rect.right() - HEADER_BOX_INSET - 15.0,
+                box_rect.center().y,
+            ),
             vec2(30.0, 30.0),
         );
         let pick_rect = Rect::from_min_max(
-            pos2(header.left() + 4.0, header.top() + 4.0),
-            pos2(close_rect.left() - 4.0, header.bottom() - 4.0),
+            box_rect.min,
+            pos2(close_rect.left() - 4.0, box_rect.bottom()),
         );
         let country_key = nodes::country_key(&group.code);
         let whole_active = ctx.active_key == Some(country_key.as_str());
@@ -2650,14 +2660,14 @@ fn paint_rail(
         let pick_hovered = pick_resp.hovered();
         if whole_active {
             rail_clip.rect_filled(
-                pick_rect,
-                CornerRadius::same(12),
+                box_rect,
+                CornerRadius::same(HEADER_BOX_RADIUS),
                 mix_color(theme::SURFACE, theme::ACCENT, 0.06),
             );
         } else if whole_staged {
             rail_clip.rect_filled(
-                pick_rect,
-                CornerRadius::same(12),
+                box_rect,
+                CornerRadius::same(HEADER_BOX_RADIUS),
                 mix_color(theme::SURFACE, theme::VIOLET, 0.10),
             );
             // No accent bar here: at the box edge it collides with the
@@ -2665,26 +2675,26 @@ fn paint_rail(
             // border, and Staged badge carry the state.
         } else if pick_hovered {
             rail_clip.rect_filled(
-                pick_rect,
-                CornerRadius::same(12),
+                box_rect,
+                CornerRadius::same(HEADER_BOX_RADIUS),
                 mix_color(theme::SURFACE, Color32::WHITE, 0.045),
             );
         }
         rail_clip.rect_stroke(
-            pick_rect,
-            CornerRadius::same(12),
+            box_rect,
+            CornerRadius::same(HEADER_BOX_RADIUS),
             Stroke::new(1.2_f32, theme::COUNTRY_STROKE),
             StrokeKind::Inside,
         );
         let flag_rect = Rect::from_min_size(
-            pos2(pick_rect.left() + 8.0, pick_rect.center().y - 11.5),
+            pos2(box_rect.left() + 10.0, box_rect.center().y - 11.5),
             vec2(32.0, 23.0),
         );
         paint_flag(&rail_clip, flag_rect, &group.code, ctx.flags);
         let title_left = flag_rect.right() + 11.0;
-        let title_right = pick_rect.right() - 8.0;
-        let title_y = pick_rect.top() + 18.0;
-        let sub_y = pick_rect.top() + 37.0;
+        let title_right = close_rect.left() - 12.0;
+        let title_y = box_rect.top() + 16.0;
+        let sub_y = box_rect.top() + 35.0;
         let pick_w = pick_state_width(&rail_clip, whole_active, whole_staged);
         let name_max =
             (title_right - title_left - if pick_w > 0.0 { pick_w + 6.0 } else { 0.0 }).max(0.0);
@@ -2889,7 +2899,6 @@ fn paint_rail(
                         });
                 },
             );
-            paint_scroll_bottom_fade(&rail_clip, body_rect);
             if let Some(event) = staged_event {
                 match event {
                     RegionEvent::SelectRegion {
@@ -3126,7 +3135,6 @@ fn paint_rail_favorites(
                 });
         },
     );
-    paint_scroll_bottom_fade(&clip, body);
     if let Some(id) = unpinned {
         toggle_favorite(ui_state, hop, &id);
     } else if let Some(id) = staged {
@@ -3140,33 +3148,6 @@ fn paint_rail_favorites(
         );
     }
     true
-}
-
-/// Soft fade at the bottom of a Locations scroll viewport so a partially
-/// visible last row dissolves into the panel instead of hard-cutting
-/// against the apply bar / panel border (which read as misalignment).
-fn paint_scroll_bottom_fade(painter: &egui::Painter, rect: Rect) {
-    const FADE_H: f32 = 26.0;
-    if rect.height() <= FADE_H || rect.width() <= 0.0 {
-        return;
-    }
-    let bg = theme::SURFACE;
-    let bottom = rect.bottom() - 1.5;
-    let top = bottom - FADE_H;
-    let vertex = |pos: Pos2, a: u8| egui::epaint::Vertex {
-        pos,
-        uv: egui::epaint::WHITE_UV,
-        color: Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a),
-    };
-    let clip = painter.with_clip_rect(rect);
-    let mut mesh = egui::Mesh::default();
-    mesh.vertices.push(vertex(pos2(rect.left(), top), 0));
-    mesh.vertices.push(vertex(pos2(rect.right(), top), 0));
-    mesh.vertices.push(vertex(pos2(rect.left(), bottom), 255));
-    mesh.vertices.push(vertex(pos2(rect.right(), bottom), 255));
-    mesh.add_triangle(0, 2, 3);
-    mesh.add_triangle(0, 3, 1);
-    clip.add(egui::Shape::mesh(mesh));
 }
 
 fn paint_rail_empty(painter: &egui::Painter, rect: Rect) {

@@ -61,14 +61,17 @@ pub fn text_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Re
     response
 }
 
-/// `.search` field: `.input` with the magnifier icon over the left padding.
+/// `.search` field: `.input` with the magnifier icon over the left padding
+/// and, while it holds text, a × button at the right end that clears the
+/// query in one click (focus returns to the field).
 pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
-    let (response, _edit) = input_frame(ui, width, 36.0, 36, 6, |ui| {
+    let clear_w = if value.is_empty() { 0.0 } else { 26.0 };
+    let (response, edit) = input_frame(ui, width, 36.0, 36, 6, |ui| {
         ui.add(
             TextEdit::singleline(value)
                 .frame(false)
                 .hint_text(RichText::new(hint).color(theme::TEXT_DIM))
-                .desired_width((width - 48.0).max(20.0))
+                .desired_width((width - 48.0 - clear_w).max(20.0))
                 .font(theme::font(theme::FONT_BODY)),
         )
     });
@@ -81,6 +84,39 @@ pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> 
         theme::TEXT_DIM,
         1.8,
     );
+    if !value.is_empty() {
+        let btn_rect = eframe::egui::Rect::from_center_size(
+            Pos2::new(rect.right() - 19.0, rect.center().y),
+            vec2(24.0, 24.0),
+        );
+        let btn = ui.interact(btn_rect, ui.id().with("search-clear"), Sense::click());
+        let painter = ui.painter();
+        if btn.hovered() {
+            painter.rect_filled(btn_rect, CornerRadius::same(6), theme::SURFACE_2);
+            ui.ctx()
+                .set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+        }
+        let c = btn_rect.center();
+        let s = 4.0;
+        let col = if btn.hovered() {
+            theme::TEXT
+        } else {
+            theme::TEXT_DIM
+        };
+        painter.line_segment(
+            [Pos2::new(c.x - s, c.y - s), Pos2::new(c.x + s, c.y + s)],
+            Stroke::new(1.6_f32, col),
+        );
+        painter.line_segment(
+            [Pos2::new(c.x - s, c.y + s), Pos2::new(c.x + s, c.y - s)],
+            Stroke::new(1.6_f32, col),
+        );
+        let btn = crate::widgets::tooltips::attach_tooltip(btn, "Clear search");
+        if btn.clicked() {
+            value.clear();
+            edit.request_focus();
+        }
+    }
     if ui.is_enabled() {
         response.on_hover_cursor(eframe::egui::CursorIcon::Text)
     } else {

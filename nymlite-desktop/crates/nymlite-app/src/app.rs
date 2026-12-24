@@ -2777,6 +2777,7 @@ impl NymLiteApp {
                 // Right: live status pill.
                 let status = self.status.clone();
                 let dot_tone = match status.tone {
+                    Tone::Neutral => DotTone::Neutral,
                     Tone::Ok => DotTone::Ok,
                     Tone::Warn => DotTone::Warn,
                     Tone::Err => DotTone::Err,
