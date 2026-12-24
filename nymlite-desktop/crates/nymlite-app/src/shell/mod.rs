@@ -7,6 +7,7 @@
 //! the marked Phase 5 hook points.
 
 pub mod autostart;
+pub mod daemon_install;
 pub mod external;
 pub mod logger;
 pub mod native;

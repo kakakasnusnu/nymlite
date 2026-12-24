@@ -491,12 +491,164 @@ fn paint_recovery_button(
     enabled && resp.clicked()
 }
 
+/// Daemon-not-reachable setup card (Connect tab fallback when there is no
+/// config snapshot). Offers the verified official-daemon download/install
+/// flow when the `nym-vpnd` service is not installed at all.
+pub fn daemon_setup_card(app: &mut NymLiteApp, ui: &mut egui::Ui) {
+    use crate::app::DaemonInstallState;
+
+    app.poll_daemon_install();
+    let service_present = app.daemon_service_present_cached();
+    let missing = service_present == Some(false);
+    let state = app.daemon_install_state.clone();
+
+    ui.vertical_centered(|ui| {
+        ui.add_space(120.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(560.0, 340.0), egui::Sense::hover());
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, egui::CornerRadius::same(22), theme::SURFACE);
+        painter.rect(
+            rect,
+            egui::CornerRadius::same(22),
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::new(1.0_f32, theme::LINE),
+            egui::StrokeKind::Inside,
+        );
+        let mut inner = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink(32.0))
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+        );
+        inner.set_width(rect.width() - 64.0);
+        paint_icon(
+            inner.painter(),
+            egui::pos2(rect.center().x, rect.top() + 58.0),
+            40.0,
+            Icon::Shield,
+            theme::WARN,
+            1.6,
+        );
+        inner.add_space(38.0);
+        inner.label(
+            egui::RichText::new(if missing {
+                "Nym daemon not found"
+            } else {
+                "VPN service not reachable"
+            })
+            .size(20.0)
+            .strong()
+            .color(theme::TEXT),
+        );
+        inner.add_space(8.0);
+        inner.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "NymLite connects to the official Nym daemon (nym-vpnd), which provides \
+                     the tunnel and account. It is not running or not installed on this machine.",
+                )
+                .size(13.5)
+                .color(theme::TEXT_DIM),
+            )
+            .wrap(),
+        );
+        inner.add_space(14.0);
+        match &state {
+            DaemonInstallState::Busy(msg) => {
+                inner.label(
+                    egui::RichText::new(msg.as_str())
+                        .size(13.5)
+                        .color(theme::TEXT_2),
+                );
+                inner.add_space(10.0);
+                inner.spinner();
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+            }
+            DaemonInstallState::Ready(ready) => {
+                inner.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Verified installer ready: {} ({:.0} MB)\nPublisher: {}\nSHA-256: {}…",
+                            ready.name,
+                            ready.size as f32 / 1_000_000.0,
+                            ready.signer,
+                            &ready.sha256[..32.min(ready.sha256.len())]
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+                inner.add_space(12.0);
+                if buttons::button(&mut inner, "Install daemon", buttons::ButtonStyle::Primary)
+                    .clicked()
+                {
+                    app.request_daemon_install_run();
+                }
+                inner.add_space(6.0);
+                inner.label(
+                    egui::RichText::new(
+                        "Windows will ask for administrator permission (UAC) — the prompt comes from Nymtech's official installer.",
+                    )
+                    .size(12.0)
+                    .color(theme::TEXT_DIM),
+                );
+            }
+            DaemonInstallState::Installed => {
+                inner.label(
+                    egui::RichText::new("Daemon installed — connecting to the service…")
+                        .size(13.5)
+                        .color(theme::TEXT_2),
+                );
+            }
+            DaemonInstallState::Idle | DaemonInstallState::Failed(_) => {
+                if let DaemonInstallState::Failed(msg) = &state {
+                    inner.add(
+                        egui::Label::new(
+                            egui::RichText::new(msg.as_str()).size(12.5).color(theme::WARN_TEXT),
+                        )
+                        .wrap(),
+                    );
+                    inner.add_space(10.0);
+                }
+                if missing {
+                    if buttons::button(
+                        &mut inner,
+                        "Download daemon installer",
+                        buttons::ButtonStyle::Primary,
+                    )
+                    .clicked()
+                    {
+                        app.request_daemon_download();
+                    }
+                    inner.add_space(8.0);
+                    inner.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Downloads the latest official Nym installer, verifies its NYM Technologies signature and release checksum, and installs only after your confirmation.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                }
+                inner.add_space(8.0);
+                if buttons::link_button(&mut inner, "Open the official download page").clicked() {
+                    let _ = crate::shell::external::open_external("https://nym.com/download/windows");
+                }
+            }
+        }
+    });
+}
+
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     app.track_connecting();
     let Some(snap) = take_snapshot(app) else {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG))
-            .show(ctx, |_ui| {});
+            .show(ctx, |ui| {
+                daemon_setup_card(app, ui);
+            });
         return;
     };
 

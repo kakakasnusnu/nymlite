@@ -40,6 +40,17 @@ pub enum Screen {
     Settings,
 }
 
+/// First-run daemon acquisition state (see `shell::daemon_install`).
+/// The worker thread owns download/verify/install; the UI only polls.
+#[derive(Debug, Clone)]
+pub enum DaemonInstallState {
+    Idle,
+    Busy(String),
+    Ready(crate::shell::daemon_install::InstallerReady),
+    Failed(String),
+    Installed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {
     Info,
@@ -344,6 +355,13 @@ pub struct NymLiteApp {
     drop_reconnect_attempts: u32,
     /// Next allowed unexpected-drop reconnect attempt (Unix ms).
     drop_reconnect_at_ms: Option<i64>,
+    /// First-run daemon download/install flow state.
+    pub daemon_install_state: DaemonInstallState,
+    daemon_install_rx:
+        Option<std::sync::mpsc::Receiver<crate::shell::daemon_install::DaemonInstallEvent>>,
+    /// Last `sc query` service-presence check (throttled, for the setup UI).
+    daemon_service_checked_at: Option<Instant>,
+    daemon_service_present: Option<bool>,
     pub pending_connect: Option<RequestId>,
     pending_disconnect: Option<RequestId>,
     pending_reconnect: Option<RequestId>,
@@ -505,6 +523,10 @@ impl NymLiteApp {
             was_connected: false,
             drop_reconnect_attempts: 0,
             drop_reconnect_at_ms: None,
+            daemon_install_state: DaemonInstallState::Idle,
+            daemon_install_rx: None,
+            daemon_service_checked_at: None,
+            daemon_service_present: None,
             pending_connect: None,
             pending_disconnect: None,
             pending_reconnect: None,
@@ -751,6 +773,107 @@ impl NymLiteApp {
             text: text.into(),
             expires_at_ms: Self::now_ms() + NOTICE_TTL_MS,
         });
+    }
+
+    /// Drains background daemon-install worker events into UI state.
+    pub fn poll_daemon_install(&mut self) {
+        let Some(rx) = self.daemon_install_rx.as_ref() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(crate::shell::daemon_install::DaemonInstallEvent::Progress(msg)) => {
+                    self.daemon_install_state = DaemonInstallState::Busy(msg);
+                }
+                Ok(crate::shell::daemon_install::DaemonInstallEvent::Ready(ready)) => {
+                    crate::shell::logger::info(&format!(
+                        "daemon installer ready: {} sha256={} signer={}",
+                        ready.name, ready.sha256, ready.signer
+                    ));
+                    self.daemon_install_state = DaemonInstallState::Ready(ready);
+                    self.daemon_install_rx = None;
+                    break;
+                }
+                Ok(crate::shell::daemon_install::DaemonInstallEvent::Installed {
+                    service_present,
+                }) => {
+                    self.daemon_install_rx = None;
+                    self.daemon_service_checked_at = None;
+                    if service_present {
+                        self.daemon_install_state = DaemonInstallState::Installed;
+                        self.push_notice(
+                            NoticeKind::Info,
+                            "Nym daemon installed. NymLite is connecting to the service…",
+                        );
+                    } else {
+                        self.daemon_install_state = DaemonInstallState::Failed(
+                            "The installer finished but the nym-vpnd service was not found afterwards. Try opening the official installer from the download page link."
+                                .to_owned(),
+                        );
+                    }
+                    break;
+                }
+                Ok(crate::shell::daemon_install::DaemonInstallEvent::Failed(msg)) => {
+                    self.daemon_install_state = DaemonInstallState::Failed(msg);
+                    self.daemon_install_rx = None;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Starts the background download+verify of the latest official
+    /// Nymtech daemon installer. No-op while a step is already running
+    /// or a verified installer is waiting for the user's install click.
+    pub fn request_daemon_download(&mut self) {
+        match &self.daemon_install_state {
+            DaemonInstallState::Busy(_) | DaemonInstallState::Ready(_) => return,
+            _ => {}
+        }
+        let arch = std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_default();
+        let suffix = crate::shell::daemon_install::installer_suffix_for_arch(&arch)
+            .unwrap_or("x64")
+            .to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.daemon_install_rx = Some(rx);
+        self.daemon_install_state =
+            DaemonInstallState::Busy("Contacting Nymtech releases…".to_owned());
+        crate::shell::logger::info("daemon download requested (latest official installer)");
+        std::thread::spawn(move || {
+            crate::shell::daemon_install::download_and_verify(tx, suffix);
+        });
+    }
+
+    /// Runs the verified installer elevated. Only valid from Ready state.
+    pub fn request_daemon_install_run(&mut self) {
+        let DaemonInstallState::Ready(ready) = &self.daemon_install_state else {
+            return;
+        };
+        let path = ready.path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.daemon_install_rx = Some(rx);
+        self.daemon_install_state = DaemonInstallState::Busy(
+            "Running the official installer — approve the Windows prompt…".to_owned(),
+        );
+        crate::shell::logger::info(&format!("daemon install requested: {}", path.display()));
+        std::thread::spawn(move || {
+            crate::shell::daemon_install::install_verified(tx, path);
+        });
+    }
+
+    /// Whether the `nym-vpnd` service exists (cached, re-checked at most
+    /// every 5s on a blocking-free `sc query`).
+    pub fn daemon_service_present_cached(&mut self) -> Option<bool> {
+        let fresh = self
+            .daemon_service_checked_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5));
+        if !fresh {
+            self.daemon_service_present =
+                Some(crate::shell::daemon_install::daemon_service_present());
+            self.daemon_service_checked_at = Some(Instant::now());
+        }
+        self.daemon_service_present
     }
 
     pub fn open_locations(&mut self, hop: Hop) {
@@ -3722,6 +3845,10 @@ pub(crate) mod tests {
             was_connected: false,
             drop_reconnect_attempts: 0,
             drop_reconnect_at_ms: None,
+            daemon_install_state: DaemonInstallState::Idle,
+            daemon_install_rx: None,
+            daemon_service_checked_at: None,
+            daemon_service_present: None,
             pending_connect: None,
             pending_disconnect: None,
             pending_reconnect: None,
