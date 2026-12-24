@@ -34,5 +34,14 @@ mod theme;
 mod widgets;
 
 fn main() -> eframe::Result {
+    // Headless daemon registration used by the installer (already
+    // elevated, so no second UAC): verify bundled payload, install the
+    // nym-vpnd service only, exit 0/1.
+    let args: Vec<String> = std::env::args().collect();
+    if shell::daemon_install::wants_install_daemon(&args) {
+        let _ = shell::logger::init();
+        let ok = shell::daemon_install::install_bundled_blocking();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
     shell::run()
 }

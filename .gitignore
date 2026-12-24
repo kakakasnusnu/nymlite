@@ -65,6 +65,7 @@ maestro-debug/
 *.tar.gz
 *.tgz
 *.zip
+!nymlite-desktop/tools/daemon/daemon-payload.zip
 *.log
 *.bak
 *.tmp

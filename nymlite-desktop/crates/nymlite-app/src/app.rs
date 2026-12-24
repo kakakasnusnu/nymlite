@@ -823,20 +823,34 @@ impl NymLiteApp {
         }
     }
 
-    /// Starts the background download+verify of the latest official
-    /// Nymtech daemon installer. No-op while a step is already running
-    /// or a verified installer is waiting for the user's install click.
+    /// Starts daemon acquisition: prepares the bundled official
+    /// installer (verified locally, no network) when this build carries
+    /// one; otherwise downloads+verifies the latest official installer.
+    /// No-op while a step is already running or a verified installer is
+    /// waiting for the user's install click.
     pub fn request_daemon_download(&mut self) {
         match &self.daemon_install_state {
             DaemonInstallState::Busy(_) | DaemonInstallState::Ready(_) => return,
             _ => {}
         }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.daemon_install_rx = Some(rx);
+        if crate::shell::daemon_install::bundled_setup_available() {
+            // One click: verify the bundled payload, then install
+            // daemon-only in the same flow (UAC is the confirmation).
+            self.daemon_install_state = DaemonInstallState::Busy(
+                "Verifying bundled daemon and installing — approve the Windows prompt…".to_owned(),
+            );
+            crate::shell::logger::info("bundled daemon one-click install requested");
+            std::thread::spawn(move || {
+                crate::shell::daemon_install::install_bundled_direct(tx);
+            });
+            return;
+        }
         let arch = std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_default();
         let suffix = crate::shell::daemon_install::installer_suffix_for_arch(&arch)
             .unwrap_or("x64")
             .to_owned();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.daemon_install_rx = Some(rx);
         self.daemon_install_state =
             DaemonInstallState::Busy("Contacting Nymtech releases…".to_owned());
         crate::shell::logger::info("daemon download requested (latest official installer)");
@@ -851,15 +865,50 @@ impl NymLiteApp {
             return;
         };
         let path = ready.path.clone();
+        // Prefer a daemon-only install (extract payload, register the
+        // service) when 7-Zip is available; fall back to the full
+        // official installer otherwise.
+        let seven_zip = if ready.daemon_only_possible {
+            ready.seven_zip.clone()
+        } else {
+            None
+        };
+        let payload_dir = ready.payload_dir.clone();
+        let daemon_only = payload_dir.is_some() || seven_zip.is_some();
         let (tx, rx) = std::sync::mpsc::channel();
         self.daemon_install_rx = Some(rx);
-        self.daemon_install_state = DaemonInstallState::Busy(
-            "Running the official installer — approve the Windows prompt…".to_owned(),
-        );
-        crate::shell::logger::info(&format!("daemon install requested: {}", path.display()));
-        std::thread::spawn(move || {
-            crate::shell::daemon_install::install_verified(tx, path);
-        });
+        match daemon_only {
+            true => {
+                self.daemon_install_state = DaemonInstallState::Busy(
+                    "Installing the daemon only (no GUI app) — approve the Windows prompt…"
+                        .to_owned(),
+                );
+                crate::shell::logger::info(&format!(
+                    "daemon-only install requested: {}",
+                    path.display()
+                ));
+                std::thread::spawn(move || {
+                    crate::shell::daemon_install::install_daemon_only(
+                        tx,
+                        path,
+                        seven_zip,
+                        payload_dir,
+                    );
+                });
+            }
+            false => {
+                self.daemon_install_state = DaemonInstallState::Busy(
+                    "Running the official installer — approve the Windows prompt…".to_owned(),
+                );
+                crate::shell::logger::info(&format!(
+                    "daemon install requested: {}",
+                    path.display()
+                ));
+                std::thread::spawn(move || {
+                    crate::shell::daemon_install::install_verified(tx, path);
+                });
+            }
+        }
     }
 
     /// Whether the `nym-vpnd` service exists (cached, re-checked at most

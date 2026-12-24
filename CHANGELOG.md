@@ -9,6 +9,6 @@ First public release of NymLite, the native Rust/egui desktop client for the Nym
 - Locations: wrap-around world map, graticule, country/region/gateway selection, favorites and pinned gateways, collapsed-region and preference persistence, search with auto-open and clear button.
 - Refresh: country rotation avoiding the current exit and 24-hour reuse, with optional history reset.
 - Settings: searchable surface over the full daemon config — connection, DNS, privacy, split tunneling, SOCKS5, autostart, and a local-logs viewer. Always-on killswitch indicator row.
-- First-run daemon setup: if the `nym-vpnd` service is missing, NymLite downloads the latest official Nym installer, verifies NYM Technologies signature + release checksum, and installs only after user confirmation.
+- First-run daemon setup: the official `nym-vpnd` daemon payload is bundled in the executable. If the service is missing, one click (plus a single UAC prompt) verifies every file by SHA-256 and signature, then installs only the daemon service — no download, no Nym GUI app. Builds without the payload fall back to downloading the latest official installer with the same verification.
 - Detailed local audit logging (config changes, tunnel transitions, command outcomes, settings changes/rollbacks, Refresh picks, Locations applies).
 - Tray integration, single-instance window, screen-optimal launch geometry.

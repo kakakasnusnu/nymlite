@@ -43,7 +43,60 @@ fn main() {
         );
     }
 
+    bundle_daemon(&manifest_dir);
     embed_icon(&manifest_dir);
+}
+
+/// Embeds the bundled daemon payload (`daemon-payload.zip` +
+/// `SHA256SUMS.txt` from `tools/daemon/`) into the binary via a
+/// generated `bundled.rs` in OUT_DIR. Missing files degrade to
+/// `None`/empty — the app then falls back to downloading the
+/// installer at first run.
+fn bundle_daemon(manifest_dir: &Path) {
+    // `tools/` lives at the workspace root, two levels above this crate.
+    let dir = manifest_dir.join("../../tools/daemon");
+    let embed = |name: &str| -> String {
+        let path = dir.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        if path.is_file() {
+            format!(
+                "Some(include_bytes!(\"{}\"))",
+                path.to_string_lossy().replace('\\', "/")
+            )
+        } else {
+            println!(
+                "cargo:warning=bundled daemon file `{}` not found; daemon download fallback used",
+                path.display()
+            );
+            "None".to_owned()
+        }
+    };
+    let embed_text = |name: &str| -> String {
+        let path = dir.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        if path.is_file() {
+            format!(
+                "include_str!(\"{}\")",
+                path.to_string_lossy().replace('\\', "/")
+            )
+        } else {
+            "\"\"".to_owned()
+        }
+    };
+    let code = format!(
+        "pub const BUNDLED_PAYLOAD: Option<&[u8]> = {};\n\
+         pub const BUNDLED_PAYLOAD_SHA256SUMS: &str = {};\n",
+        embed("daemon-payload.zip"),
+        embed_text("SHA256SUMS.txt"),
+    );
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let out = out_dir.join("bundled.rs");
+    if let Err(e) = fs::write(&out, code) {
+        panic!(
+            "failed to write bundled-daemon manifest {}: {e}",
+            out.display()
+        );
+    }
 }
 
 /// Compiles `src/assets/shell/icon.ico` into a COFF resource and links it into

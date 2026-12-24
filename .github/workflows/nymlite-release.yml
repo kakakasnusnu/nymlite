@@ -33,9 +33,9 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Install protoc and MinGW windres
+      - name: Install protoc, MinGW windres and NSIS
         shell: pwsh
-        run: choco install protoc mingw -y --no-progress
+        run: choco install protoc mingw nsis -y --no-progress
 
       - name: Install Rust (stable, MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -49,27 +49,30 @@ jobs:
       - name: Release build
         run: cargo build --release -p nymlite-app
 
-      - name: Package release assets
+      - name: Package installer (NSIS)
         shell: pwsh
         run: |
           $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
-          New-Item -ItemType Directory -Force -Path D:/release-assets | Out-Null
-          Copy-Item D:/cargo-target/release/NymLite.exe D:/release-assets/NymLite.exe
-          $hash = (Get-FileHash D:/release-assets/NymLite.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  NymLite.exe" | Set-Content -Encoding ascii D:/release-assets/SHA256SUMS.txt
-          Write-Output "tag=$tag sha256=$hash"
+          $version = $tag.TrimStart('v')
+          New-Item -ItemType Directory -Force -Path D:/release-assets/src | Out-Null
+          Copy-Item D:/cargo-target/release/NymLite.exe D:/release-assets/src/NymLite.exe
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          $setup = "NymLite_${version}_x64-setup.exe"
+          & $makensis "-DSRCDIR=D:/release-assets/src" "-DVERSION=$version" "-DOUTFILE=D:/release-assets/$setup" installer/NymLite.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
+          $hash = (Get-FileHash "D:/release-assets/$setup" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $setup" | Set-Content -Encoding ascii D:/release-assets/SHA256SUMS.txt
+          Write-Output "tag=$tag setup=$setup sha256=$hash"
 
-      - name: Create GitHub release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
-          $draft = if ("${{ inputs.publish }}" -eq "true") { @() } else { @("--draft") }
-          $notes = "See CHANGELOG.md. NymLite is unsigned; Windows SmartScreen may warn on first launch. Requires the official Nym daemon (nym-vpnd) — NymLite can download and verify it on first run."
-          & "C:\Program Files\GitHub CLI\gh.exe" release create $tag `
-            D:/release-assets/NymLite.exe `
-            D:/release-assets/SHA256SUMS.txt `
-            --title "NymLite $tag" `
-            --notes $notes `
-            --verify-tag @draft
+      - name: Create GitHub release (draft unless publish=true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: NymLite ${{ inputs.tag || github.ref_name }}
+          draft: ${{ inputs.publish != true }}
+          body: |
+            See CHANGELOG.md. NymLite setup is unsigned; Windows SmartScreen may warn on first launch. The installer includes the official Nym daemon service (nym-vpnd, bundled and signature-verified) — the official Nym GUI app is not installed.
+          files: |
+            D:/release-assets/NymLite_*_x64-setup.exe
+            D:/release-assets/SHA256SUMS.txt

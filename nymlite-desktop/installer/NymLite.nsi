@@ -1,0 +1,216 @@
+; NymLite installer (NSIS). One elevated setup: app + optional bundled
+; nym-vpnd daemon service + shortcuts. The official Nym GUI app is
+; never installed — the daemon payload is extracted/registered by
+; NymLite.exe --install-daemon (inherits installer elevation).
+;
+; Build: makensis -DSRCDIR=<dir containing NymLite.exe> NymLite.nsi
+; Optional: -DVERSION=x.y.z  -DOUTFILE=name.exe
+
+Unicode True
+RequestExecutionLevel admin
+SetCompressor /SOLID lzma
+
+!ifndef VERSION
+  !define VERSION "0.1.0"
+!endif
+!ifndef OUTFILE
+  !define OUTFILE "NymLite_${VERSION}_x64-setup.exe"
+!endif
+!ifndef SRCDIR
+  !error "Pass -DSRCDIR=<dir containing NymLite.exe>"
+!endif
+
+Name "NymLite"
+OutFile "${OUTFILE}"
+InstallDir "$PROGRAMFILES64\NymLite"
+InstallDirRegKey HKLM "Software\NymLite" "InstallDir"
+
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "NymLite"
+VIAddVersionKey "FileDescription" "NymLite Installer"
+VIAddVersionKey "FileVersion" "${VERSION}.0"
+VIAddVersionKey "ProductVersion" "${VERSION}.0"
+VIAddVersionKey "CompanyName" "NymLite"
+VIAddVersionKey "LegalCopyright" "GPL-3.0"
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+
+!define MUI_ABORTWARNING
+!define MUI_WELCOMEPAGE_TITLE "Welcome to NymLite Setup"
+!define MUI_WELCOMEPAGE_TEXT "NymLite is a native Windows client for the Nym network.$\r$\n$\r$\nSetup installs NymLite and, optionally, the bundled Nym daemon service (nym-vpnd) that provides the tunnel. The official Nym GUI app is not installed.$\r$\n$\r$\nClick Next to continue."
+; Finish page: "Launch NymLite" checkbox, checked by default
+; (MUI2 checks it unless MUI_FINISHPAGE_RUN_NOTCHECKED is defined).
+!define MUI_FINISHPAGE_RUN "$INSTDIR\NymLite.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch NymLite"
+
+Var OptDaemon
+Var OptDesktop
+Var OptStartMenu
+Var OptRemoveDaemon
+Var DaemonDetected
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${__FILEDIR__}\..\..\LICENSE"
+!insertmacro MUI_PAGE_DIRECTORY
+Page custom ComponentsPageCreate ComponentsPageLeave
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_UNPAGE_FINISH
+
+!insertmacro MUI_LANGUAGE "English"
+
+Function .onInit
+  ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\nym-vpnd" "ImagePath"
+  ${If} $0 != ""
+    StrCpy $DaemonDetected 1
+  ${Else}
+    StrCpy $DaemonDetected 0
+  ${EndIf}
+FunctionEnd
+
+Function ComponentsPageCreate
+  StrCpy $OptDaemon 1
+  StrCpy $OptDesktop 0
+  StrCpy $OptStartMenu 1
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 36u "Choose what to install:"
+  Pop $0
+  ${NSD_CreateCheckbox} 8u 40u 100% 10u "Install NymLite"
+  Pop $0
+  ${NSD_SetState} $0 ${BST_CHECKED}
+  EnableWindow $0 0
+  ${If} $DaemonDetected == 1
+    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled) — existing daemon detected, will be used as-is"
+    Pop $1
+    StrCpy $OptDaemon 0
+    ${NSD_SetState} $1 ${BST_UNCHECKED}
+    EnableWindow $1 0
+  ${Else}
+    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled, signature-verified)"
+    Pop $1
+    ${NSD_SetState} $1 ${BST_CHECKED}
+    ${NSD_OnChange} $1 ComponentsDaemonToggle
+  ${EndIf}
+  ${NSD_CreateCheckbox} 8u 72u 100% 10u "Start Menu shortcut"
+  Pop $2
+  ${NSD_SetState} $2 ${BST_CHECKED}
+  ${NSD_OnChange} $2 ComponentsStartMenuToggle
+  ${NSD_CreateCheckbox} 8u 88u 100% 10u "Desktop shortcut"
+  Pop $3
+  ${NSD_OnChange} $3 ComponentsDesktopToggle
+  ${NSD_CreateLabel} 0 104u 100% 28u "The daemon is the official nym-vpnd service, installed from the verified payload bundled in this setup. No Nym GUI app is installed."
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function ComponentsDaemonToggle
+  Pop $0
+  ${NSD_GetState} $0 $OptDaemon
+FunctionEnd
+
+Function ComponentsStartMenuToggle
+  Pop $0
+  ${NSD_GetState} $0 $OptStartMenu
+FunctionEnd
+
+Function ComponentsDesktopToggle
+  Pop $0
+  ${NSD_GetState} $0 $OptDesktop
+FunctionEnd
+
+Function ComponentsPageLeave
+FunctionEnd
+
+Section "NymLite" SecApp
+  SectionIn RO
+  SetOutPath "$INSTDIR"
+  File "${SRCDIR}\NymLite.exe"
+
+  ${If} $OptDaemon == 1
+  ${AndIf} $DaemonDetected == 0
+    DetailPrint "Installing Nym daemon service (bundled)..."
+    nsExec::ExecToLog '"$INSTDIR\NymLite.exe" --install-daemon'
+    Pop $0
+    ${If} $0 == 0
+      WriteRegStr HKLM "Software\NymLite" "DaemonInstalledByUs" "1"
+    ${Else}
+      DetailPrint "Daemon installation failed (exit $0). NymLite can retry from its setup screen."
+    ${EndIf}
+  ${EndIf}
+
+  ${If} $OptStartMenu == 1
+    CreateDirectory "$SMPROGRAMS\NymLite"
+    CreateShortCut "$SMPROGRAMS\NymLite\NymLite.lnk" "$INSTDIR\NymLite.exe"
+  ${EndIf}
+  ${If} $OptDesktop == 1
+    CreateShortCut "$DESKTOP\NymLite.lnk" "$INSTDIR\NymLite.exe"
+  ${EndIf}
+
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKLM "Software\NymLite" "InstallDir" "$INSTDIR"
+  WriteRegStr HKLM "Software\NymLite" "Version" "${VERSION}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "DisplayName" "NymLite"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "Publisher" "NymLite"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "NoModify" 1
+  WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "NoRepair" 1
+SectionEnd
+
+Section "Uninstall"
+  ReadRegStr $0 HKLM "Software\NymLite" "DaemonInstalledByUs"
+  StrCpy $OptRemoveDaemon 0
+  ${If} $0 == "1"
+    MessageBox MB_YESNO|MB_ICONQUESTION "Remove the Nym daemon service installed by this setup?$\r$\n$\r$\nA Nym daemon that was already on this computer before NymLite setup ran is never removed. Your NymLite settings and logs are kept." /SD IDYES IDYES +2
+    StrCpy $OptRemoveDaemon 0
+    Goto SkipDaemonAsk
+    StrCpy $OptRemoveDaemon 1
+    SkipDaemonAsk:
+  ${EndIf}
+  ${If} $OptRemoveDaemon == 1
+  ${AndIf} $0 == "1"
+    DetailPrint "Removing Nym daemon service..."
+    nsExec::ExecToLog 'sc stop nym-vpnd'
+    nsExec::ExecToLog 'sc delete nym-vpnd'
+    ; Daemon payload files installed by --install-daemon.
+    Delete "$INSTDIR\nym-vpnd.exe"
+    Delete "$INSTDIR\nym-socks5-proxy.exe"
+    Delete "$INSTDIR\libwg.dll"
+    Delete "$INSTDIR\winfw.dll"
+    Delete "$INSTDIR\wintun.dll"
+    Delete "$INSTDIR\nymvpn-split-tunnel.cat"
+    Delete "$INSTDIR\nymvpn-split-tunnel.inf"
+    Delete "$INSTDIR\nymvpn-split-tunnel.sys"
+    Delete "$INSTDIR\concrt140.dll"
+    Delete "$INSTDIR\msvcp140.dll"
+    Delete "$INSTDIR\msvcp140_1.dll"
+    Delete "$INSTDIR\msvcp140_2.dll"
+    Delete "$INSTDIR\msvcp140_atomic_wait.dll"
+    Delete "$INSTDIR\msvcp140_codecvt_ids.dll"
+    Delete "$INSTDIR\vccorlib140.dll"
+    Delete "$INSTDIR\vcruntime140.dll"
+    Delete "$INSTDIR\vcruntime140_1.dll"
+    Delete "$INSTDIR\vcruntime140_threads.dll"
+    DeleteRegValue HKLM "Software\NymLite" "DaemonInstalledByUs"
+  ${EndIf}
+
+  Delete "$SMPROGRAMS\NymLite\NymLite.lnk"
+  RMDir "$SMPROGRAMS\NymLite"
+  Delete "$DESKTOP\NymLite.lnk"
+  Delete "$INSTDIR\NymLite.exe"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite"
+  DeleteRegKey HKLM "Software\NymLite"
+SectionEnd

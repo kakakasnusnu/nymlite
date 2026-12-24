@@ -20,6 +20,7 @@ png = "0.18"
 raw-window-handle = "0.6"
 rust_iso3166 = "0.2"
 semver = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-stream = "0.1"
 windows-sys = { version = "0.61", features = [

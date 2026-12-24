@@ -4,7 +4,7 @@
 
 A fast, native Windows desktop client for the [Nym](https://nym.com) network — written in Rust with egui, no webview, no embedded browser. NymLite is a lightweight frontend for the official Nym daemon (`nym-vpnd`): it gives you a decluttered Connect screen, an interactive world map for picking entry/exit locations, pinned gateways and favorites, and full control over daemon settings — at a fraction of the resource cost of a Tauri/Electron UI.
 
-> **Requires the Nym daemon.** NymLite provides the interface; the tunnel, account, and networking are handled by Nym's official daemon service (`nym-vpnd`). If it isn't installed, NymLite offers to download the latest official installer for you — it verifies the NYM Technologies signature and release checksum before anything is installed, and only installs after your confirmation. You can also install it yourself from [nym.com/download/windows](https://nym.com/download/windows).
+> **Requires the Nym daemon.** NymLite provides the interface; the tunnel, account, and networking are handled by Nym's official daemon service (`nym-vpnd`). NymLite bundles the daemon payload (extracted from the official, NYM-signed Nym installer): on first run, if the service is missing, one click verifies every bundled file by SHA-256 plus the daemon's signature and installs just the daemon service — no download, no Nym GUI app, a single UAC prompt. You can also install the daemon yourself from [nym.com/download/windows](https://nym.com/download/windows).
 
 ## Features
 
@@ -21,9 +21,9 @@ A fast, native Windows desktop client for the [Nym](https://nym.com) network —
 
 ## Download
 
-Grab `NymLite.exe` from the [Releases](https://github.com/kakakasnusnu/nymlite/releases) page — it's a single portable executable, no installer needed for NymLite itself. Checksums are published alongside (`SHA256SUMS.txt`).
+Grab `NymLite_<version>_x64-setup.exe` from the [Releases](https://github.com/kakakasnusnu/nymlite/releases) page and run it — one elevated setup installs NymLite and (unless you uncheck it) the bundled Nym daemon service, with optional shortcuts. The official Nym GUI app is never installed. Checksums are published alongside (`SHA256SUMS.txt`).
 
-> NymLite is unsigned, so Windows SmartScreen may show a warning on first launch (“More info → Run anyway”). The Nym daemon installer that NymLite can download for you *is* officially signed by NYM Technologies SA, and NymLite verifies that signature plus the release checksum before offering to install it.
+> NymLite is unsigned, so Windows SmartScreen may show a warning on first launch (“More info → Run anyway”). The bundled Nym daemon binaries *are* officially signed by NYM Technologies SA; NymLite re-verifies each file's SHA-256 (embedded manifest) and the daemon signature before installing anything.
 
 ## Build from source
 
