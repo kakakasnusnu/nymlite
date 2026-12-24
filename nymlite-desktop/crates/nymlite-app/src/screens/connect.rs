@@ -120,6 +120,7 @@ struct Snapshot {
     exit: RouteDisplay,
     entry_pinned: bool,
     exit_pinned: bool,
+    entry_class: Option<NodeClass>,
     exit_class: Option<NodeClass>,
     exit_class_only: Option<ExitClass>,
     entry_marker: Option<RouteMarker>,
@@ -271,6 +272,29 @@ const RECOVERY_TOP_MARGIN: f32 = 10.0;
 const PREFLIGHT_MARGIN: f32 = 10.0;
 const PREFLIGHT_H: f32 = 18.0;
 
+/// Route-card badges for one hop, derived from the gateway actually
+/// named in the card's detail line (live gateway when connected,
+/// otherwise the configured pinned gateway):
+/// - class badge: that gateway's class (Residential/Datacenter);
+/// - pinned badge: only when that gateway is pinned as a favorite in
+///   the Locations screen. A configured gateway alone is NOT "pinned".
+fn route_badges(
+    display_gateway: Option<&Gateway>,
+    favorites: &std::collections::HashSet<String>,
+    hop: Hop,
+) -> (bool, Option<NodeClass>) {
+    match display_gateway {
+        Some(gw) => {
+            let pinned = favorites.contains(&crate::screens::locations::favorite_key(
+                hop,
+                &gw.identity_key,
+            ));
+            (pinned, Some(nodes::gateway_class(gw)))
+        }
+        None => (false, None),
+    }
+}
+
 fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
     let config = app.config.as_ref()?;
     let mode = VpnMode::from_config(config);
@@ -294,34 +318,23 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
     let entry = nodes::describe_route(Some(&entry_view), entry_actual);
     let exit = nodes::describe_route(Some(&exit_view), exit_actual);
 
-    // "Pinned" only when the configured gateway is really the one in use:
-    // while connected/connecting to a different live gateway (daemon
-    // fallback), the card shows that gateway without a Pinned badge.
-    let entry_pinned = match &config.entry_point {
-        EntryPoint::Gateway { identity } => match live.entry.as_ref() {
-            Some(info) => info.id == identity.to_base58_string(),
-            // No live gateway: only claim "pinned" when the configured
-            // gateway actually resolved in the current list.
-            None => entry_view.gateway.is_some(),
-        },
-        _ => false,
-    };
-    let exit_pinned = exit_view.kind == NodeKind::Gateway
-        && match live.exit.as_ref() {
-            Some(info) => exit_view
-                .gateway
-                .is_some_and(|gw| gw.identity_key == info.id),
-            None => exit_view.gateway.is_some(),
-        };
-    let exit_class = if exit_pinned {
-        // Prefer the live gateway's class when connected to it.
-        exit_actual
-            .map(nodes::gateway_class)
-            .or_else(|| exit_view.gateway.map(nodes::gateway_class))
-    } else {
-        None
-    };
-    let exit_class_only = if !exit_pinned
+    // Badges key off the gateway named in the detail line: the live
+    // gateway when connected/connecting, else the configured pinned
+    // gateway (`describe_route` prefers actual the same way). "Pinned"
+    // additionally requires that gateway to be a Locations favorite.
+    let entry_display_gateway = entry_actual.or(entry_view.gateway);
+    let exit_display_gateway = exit_actual.or(exit_view.gateway);
+    let (entry_pinned, entry_class) = route_badges(
+        entry_display_gateway,
+        &app.locations_ui.favorite_gateways,
+        Hop::Entry,
+    );
+    let (exit_pinned, exit_class) = route_badges(
+        exit_display_gateway,
+        &app.locations_ui.favorite_gateways,
+        Hop::Exit,
+    );
+    let exit_class_only = if exit_view.kind != NodeKind::Gateway
         && !app.exit_class_pref.is_any()
         && matches!(
             exit_view.kind,
@@ -419,6 +432,7 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
         exit,
         entry_pinned,
         exit_pinned,
+        entry_class,
         exit_class,
         exit_class_only,
         entry_marker,
@@ -1099,7 +1113,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             let flags = app.flags.as_ref();
             let entry_meta = RouteMeta {
                 pinned: snap.entry_pinned,
-                class_badge: None,
+                class_badge: snap.entry_class,
                 class_only: None,
             };
             let exit_meta = RouteMeta {
@@ -2594,6 +2608,36 @@ mod tests {
             performance_detail("exit", &pinned, None),
             "No exit gateway selected is fast enough right now."
         );
+    }
+
+    #[test]
+    fn route_badges_pin_only_locations_favorites() {
+        let gw = scored_gateway("gw1", "KR", nym_vpn_lib_types::Score::High);
+        let none: std::collections::HashSet<String> = Default::default();
+        // Displayed gateway, not a Locations favorite: class badge only.
+        assert_eq!(
+            route_badges(Some(&gw), &none, Hop::Exit),
+            (false, Some(NodeClass::Unknown))
+        );
+        // Favorited for this hop: Pinned shows.
+        let exit_fav: std::collections::HashSet<String> =
+            [crate::screens::locations::favorite_key(
+                Hop::Exit,
+                &gw.identity_key,
+            )]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            route_badges(Some(&gw), &exit_fav, Hop::Exit),
+            (true, Some(NodeClass::Unknown))
+        );
+        // Favorited for the other hop does not count.
+        assert_eq!(
+            route_badges(Some(&gw), &exit_fav, Hop::Entry),
+            (false, Some(NodeClass::Unknown))
+        );
+        // No gateway named (whole-country, disconnected): no badges.
+        assert_eq!(route_badges(None, &exit_fav, Hop::Exit), (false, None));
     }
 
     #[test]
