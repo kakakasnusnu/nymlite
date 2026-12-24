@@ -338,6 +338,8 @@ pub struct NymLiteApp {
     exit_history: HashMap<String, i64>,
     /// Persist exit history to locations-prefs.ini (false in unit tests).
     exit_history_persist: bool,
+    /// Persist `exit_class_pref` to locations-prefs.ini (false in unit tests).
+    exit_class_persist: bool,
 
     // Gateways for the route map and node summaries
     pub exit_class_pref: ExitClass,
@@ -463,7 +465,8 @@ impl NymLiteApp {
             refresh_watchdog: None,
             exit_history: crate::screens::locations::load_exit_history(),
             exit_history_persist: true,
-            exit_class_pref: ExitClass::Any,
+            exit_class_persist: true,
+            exit_class_pref: crate::screens::locations::load_exit_class_pref().unwrap_or_default(),
             gateways: HashMap::new(),
             gateways_loading: HashSet::new(),
             gateways_error: HashMap::new(),
@@ -1490,6 +1493,16 @@ impl NymLiteApp {
     /// Settings and Locations share one code path.
     pub fn select_exit_class(&mut self, pref: ExitClass) {
         crate::screens::locations::set_exit_class(self, pref);
+    }
+
+    /// Persists the current exit-class preference (no-op in unit tests).
+    /// Called from Locations at every `exit_class_pref` mutation, including
+    /// optimistic updates and rollbacks, so the stored value always matches
+    /// the in-memory preference.
+    pub(crate) fn persist_exit_class_pref(&self) {
+        if self.exit_class_persist {
+            crate::screens::locations::save_exit_class_pref(self.exit_class_pref);
+        }
     }
 
     // ── wave 5 settings actions ─────────────────────────────────────────────
@@ -3286,6 +3299,7 @@ pub(crate) mod tests {
             refresh_watchdog: None,
             exit_history: HashMap::new(),
             exit_history_persist: false,
+            exit_class_persist: false,
             exit_class_pref: ExitClass::Any,
             gateways: HashMap::new(),
             gateways_loading: HashSet::new(),

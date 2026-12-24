@@ -83,8 +83,9 @@ pub struct PendingExitClass {
     pub config_revision: u64,
 }
 
-/// Collapsed-region and favorite-gateway preferences persist across restarts
-/// in `%APPDATA%/NymLite/locations-prefs.ini` (see `load_prefs`/`save_prefs`).
+/// Collapsed-region, favorite-gateway, view-mode, region-mark and exit-class
+/// preferences persist across restarts in
+/// `%APPDATA%/NymLite/locations-prefs.ini` (see `load_prefs`/`save_prefs`).
 /// Owned by the
 /// app so the screen can take it for the frame while still allowing deferred
 /// app actions afterwards.
@@ -202,13 +203,96 @@ pub fn save_exit_history(history: &HashMap<String, i64>) {
     write_pref_lines(&lines);
 }
 
+fn exit_class_persist_value(cls: ExitClass) -> &'static str {
+    match cls {
+        ExitClass::Any => "any",
+        ExitClass::Residential => "residential",
+        ExitClass::Datacenter => "datacenter",
+    }
+}
+
+fn parse_exit_class_value(value: &str) -> Option<ExitClass> {
+    match value.trim() {
+        "any" => Some(ExitClass::Any),
+        "residential" => Some(ExitClass::Residential),
+        "datacenter" => Some(ExitClass::Datacenter),
+        _ => None,
+    }
+}
+
+fn exit_class_from_lines(lines: &[String]) -> Option<ExitClass> {
+    lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("exit_class="))
+        .last()
+        .and_then(parse_exit_class_value)
+}
+
+/// Loads the persisted exit-class preference (`exit_class=` line), if any.
+/// The daemon's class flags still win on the first config event whenever the
+/// exit is class-governed (see `apply_config`); this restores the saved
+/// browse preference for pinned/random exits.
+pub fn load_exit_class_pref() -> Option<ExitClass> {
+    exit_class_from_lines(&read_pref_lines())
+}
+
+fn with_exit_class_line(lines: &[String], cls: ExitClass) -> Vec<String> {
+    let mut out: Vec<String> = lines
+        .iter()
+        .filter(|line| !line.starts_with("exit_class="))
+        .cloned()
+        .collect();
+    out.push(format!("exit_class={}", exit_class_persist_value(cls)));
+    out
+}
+
+/// Persists the exit-class preference, preserving all other pref lines.
+pub fn save_exit_class_pref(cls: ExitClass) {
+    write_pref_lines(&with_exit_class_line(&read_pref_lines(), cls));
+}
+
+/// Parses a `region_mark` value: `<hop>:<gateway_id>:<country>:<region>`.
+/// Region names may contain `:` (split into at most 4 parts).
+fn parse_region_mark(value: &str) -> Option<(Hop, ClientRegionMark)> {
+    let mut parts = value.splitn(4, ':');
+    let hop = match parts.next()? {
+        "entry" => Hop::Entry,
+        "exit" => Hop::Exit,
+        _ => return None,
+    };
+    let mark = ClientRegionMark {
+        gateway_id: parts.next()?.to_owned(),
+        country_code: parts.next()?.to_owned(),
+        region: parts.next()?.to_owned(),
+    };
+    if mark.gateway_id.is_empty() || mark.country_code.is_empty() {
+        return None;
+    }
+    Some((hop, mark))
+}
+
+fn format_region_mark(hop: Hop, mark: &ClientRegionMark) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        hop.lower(),
+        mark.gateway_id,
+        mark.country_code,
+        mark.region
+    )
+}
+
 impl LocationsUi {
-    /// Load collapsed regions + favorites from disk into this state.
+    /// Load persisted preferences from disk into this state.
     pub fn load_prefs(&mut self) {
         let Ok(text) = std::fs::read_to_string(prefs_path()) else {
             return;
         };
-        for line in text.lines() {
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        self.apply_pref_lines(&lines);
+    }
+
+    fn apply_pref_lines(&mut self, lines: &[String]) {
+        for line in lines {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
@@ -219,17 +303,34 @@ impl LocationsUi {
                 "favorite" if !value.is_empty() => {
                     self.favorite_gateways.insert(value.to_owned());
                 }
+                "view_mode" => {
+                    self.view_mode = match value.trim() {
+                        "list" => ViewMode::List,
+                        _ => ViewMode::Map,
+                    };
+                }
+                "region_mark" => {
+                    if let Some((hop, mark)) = parse_region_mark(value) {
+                        self.client_regions.insert(hop, mark);
+                    }
+                }
                 _ => {}
             }
         }
     }
 
     pub fn save_prefs(&self) {
-        // Preserve exit_history lines owned by the app-level rotation history.
-        let mut lines: Vec<String> = read_pref_lines()
+        // Preserve lines owned by other writers (app-level rotation history
+        // and exit-class preference).
+        let preserved: Vec<String> = read_pref_lines()
             .into_iter()
-            .filter(|line| line.starts_with("exit_history="))
+            .filter(|line| line.starts_with("exit_history=") || line.starts_with("exit_class="))
             .collect();
+        write_pref_lines(&self.build_pref_lines(&preserved));
+    }
+
+    fn build_pref_lines(&self, preserved: &[String]) -> Vec<String> {
+        let mut lines: Vec<String> = preserved.to_vec();
         let mut collapsed: Vec<&String> = self.collapsed_regions.iter().collect();
         collapsed.sort();
         for key in collapsed {
@@ -240,7 +341,21 @@ impl LocationsUi {
         for key in favorites {
             lines.push(format!("favorite={key}"));
         }
-        write_pref_lines(&lines);
+        lines.push(format!(
+            "view_mode={}",
+            match self.view_mode {
+                ViewMode::Map => "map",
+                ViewMode::List => "list",
+            }
+        ));
+        let mut marks: Vec<String> = self
+            .client_regions
+            .iter()
+            .map(|(hop, mark)| format!("region_mark={}", format_region_mark(*hop, mark)))
+            .collect();
+        marks.sort();
+        lines.extend(marks);
+        lines
     }
 
     fn invalidate_gateways(&mut self) {
@@ -411,6 +526,7 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
     }
     let previous_pref = app.exit_class_pref;
     app.exit_class_pref = cls;
+    app.persist_exit_class_pref();
     let Some(config) = app.config.as_ref() else {
         return;
     };
@@ -451,6 +567,7 @@ pub fn set_exit_class(app: &mut NymLiteApp, cls: ExitClass) {
                 config.datacenter_exit = prev_datacenter;
             }
             app.exit_class_pref = previous_pref;
+            app.persist_exit_class_pref();
             let text = crate::app::friendly_error("Set exit class", "Bridge unavailable");
             app.push_notice(NoticeKind::Danger, text);
             app.mark_bridge_down("The VPN service bridge is not running.");
@@ -493,6 +610,9 @@ fn finish_pending_apply(app: &mut NymLiteApp, pending: PendingApply) {
             app.locations_ui
                 .client_regions
                 .insert(pending.hop, mark.clone());
+            if app.locations_ui.prefs_loaded {
+                app.locations_ui.save_prefs();
+            }
         }
         app.push_notice(NoticeKind::Danger, error.clone());
         // Draft is preserved so the user can retry or cancel.
@@ -507,6 +627,9 @@ fn finish_pending_apply(app: &mut NymLiteApp, pending: PendingApply) {
         None => {
             app.locations_ui.client_regions.remove(&pending.hop);
         }
+    }
+    if app.locations_ui.prefs_loaded {
+        app.locations_ui.save_prefs();
     }
     if pending.hop == Hop::Exit {
         let gw_type = app.mode().gateway_type(Hop::Exit);
@@ -564,6 +687,7 @@ pub fn handle_command_result(
                     config.datacenter_exit = pending.prev_datacenter;
                 }
                 app.exit_class_pref = pending.prev_pref;
+                app.persist_exit_class_pref();
             }
             let text = crate::app::friendly_error(command, err);
             app.push_notice(NoticeKind::Danger, text);
@@ -669,6 +793,7 @@ pub fn reset_pending(app: &mut NymLiteApp) {
                 config.datacenter_exit = pending.prev_datacenter;
             }
             app.exit_class_pref = pending.prev_pref;
+            app.persist_exit_class_pref();
         } else {
             // A newer authoritative config event arrived while the class RPC
             // was in flight: keep its flags, but only keep the optimistic pref
@@ -679,6 +804,7 @@ pub fn reset_pending(app: &mut NymLiteApp) {
             });
             if !reflects_pending {
                 app.exit_class_pref = pending.prev_pref;
+                app.persist_exit_class_pref();
             }
         }
     }
@@ -1016,6 +1142,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     let prefs_snapshot = (
         ui_state.collapsed_regions.clone(),
         ui_state.favorite_gateways.clone(),
+        ui_state.view_mode,
+        ui_state.client_regions.clone(),
     );
     let flags = app.flags.take();
     let hop = app.locations_hop;
@@ -1350,6 +1478,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     ui_state.derived = derived;
     if ui_state.collapsed_regions != prefs_snapshot.0
         || ui_state.favorite_gateways != prefs_snapshot.1
+        || ui_state.view_mode != prefs_snapshot.2
+        || ui_state.client_regions != prefs_snapshot.3
     {
         ui_state.save_prefs();
     }
@@ -4376,6 +4506,84 @@ mod tests {
         ));
         assert!(!app.locations_ui.applying);
         assert!(app.locations_ui.draft.is_none());
+    }
+
+    #[test]
+    fn pref_lines_roundtrip_view_mode_and_region_marks() {
+        let mut ui = LocationsUi::default();
+        ui.apply_pref_lines(&[
+            "view_mode=list".to_owned(),
+            "region_mark=exit:gw-1:US:California".to_owned(),
+            "region_mark=entry:gw-2:DE:Bavaria:North".to_owned(),
+            "collapsed=exit:US:California".to_owned(),
+            "favorite=exit:gw-9".to_owned(),
+        ]);
+        assert_eq!(ui.view_mode, ViewMode::List);
+        assert_eq!(
+            ui.client_regions.get(&Hop::Exit),
+            Some(&ClientRegionMark {
+                gateway_id: "gw-1".to_owned(),
+                country_code: "US".to_owned(),
+                region: "California".to_owned(),
+            })
+        );
+        // Region names may contain ':' (split into at most 4 parts).
+        assert_eq!(
+            ui.client_regions
+                .get(&Hop::Entry)
+                .map(|m| m.region.as_str()),
+            Some("Bavaria:North")
+        );
+
+        let lines = ui.build_pref_lines(&[]);
+        let mut restored = LocationsUi::default();
+        restored.apply_pref_lines(&lines);
+        assert_eq!(restored.view_mode, ViewMode::List);
+        assert_eq!(restored.client_regions, ui.client_regions);
+        assert_eq!(restored.collapsed_regions, ui.collapsed_regions);
+        assert_eq!(restored.favorite_gateways, ui.favorite_gateways);
+    }
+
+    #[test]
+    fn pref_lines_ignore_malformed_entries() {
+        let mut ui = LocationsUi::default();
+        ui.apply_pref_lines(&[
+            "view_mode=banana".to_owned(),
+            "region_mark=sideways:gw:US:CA".to_owned(),
+            "region_mark=exit::US:CA".to_owned(),
+            "region_mark=exit:gw".to_owned(),
+            "nonsense".to_owned(),
+            "unknown_key=whatever".to_owned(),
+        ]);
+        assert_eq!(ui.view_mode, ViewMode::Map);
+        assert!(ui.client_regions.is_empty());
+    }
+
+    #[test]
+    fn pref_writers_preserve_each_others_lines() {
+        // LocationsUi writer keeps exit_history + exit_class lines verbatim.
+        let ui = LocationsUi::default();
+        let preserved = vec![
+            "exit_history=us:123".to_owned(),
+            "exit_class=residential".to_owned(),
+        ];
+        let lines = ui.build_pref_lines(&preserved);
+        assert!(lines.contains(&"exit_history=us:123".to_owned()));
+        assert!(lines.contains(&"exit_class=residential".to_owned()));
+        assert!(lines.contains(&"view_mode=map".to_owned()));
+
+        // Exit-class writer keeps everything else, replacing its own line.
+        let swapped = with_exit_class_line(&lines, ExitClass::Datacenter);
+        assert!(swapped.contains(&"exit_class=datacenter".to_owned()));
+        assert!(!swapped.contains(&"exit_class=residential".to_owned()));
+        assert!(swapped.contains(&"exit_history=us:123".to_owned()));
+        assert!(swapped.contains(&"view_mode=map".to_owned()));
+        assert_eq!(exit_class_from_lines(&swapped), Some(ExitClass::Datacenter));
+        assert_eq!(exit_class_from_lines(&[]), None);
+        assert_eq!(
+            exit_class_from_lines(&["exit_class=garbage".to_owned()]),
+            None
+        );
     }
 
     #[test]

@@ -39,7 +39,7 @@ specific fix before treating it as done. No screenshots — the owner verifies.
 
 ### Current gate (post-Wave-5 rounds)
 
-- 212/212 tests green, `cargo fmt --check` clean, release build produces
+- 215/215 tests green, `cargo fmt --check` clean, release build produces
   `C:\ta-nymlite\release\NymLite.exe`.
 - Core uniffi checks green (run from `nym-vpn-core/`:
   `cargo check -p nym-vpn-lib-types --features uniffi-bindings`,
@@ -127,7 +127,7 @@ truncated by the shell wrapper (this bit once).
 
 ## Open follow-ups (from reviews, non-blocking)
 
-- Done: README status/counts updated (212) and the Connect parity/polish/
+- Done: README status/counts updated (215) and the Connect parity/polish/
   daemon-auto-start/declutter/connect-progress/Locations/refresh-reconnect
   gates recorded in README. Refresh + Locations Apply now auto-reconnect an
   active tunnel (`Command::ReconnectTunnel`, live-verified: exit changed to
@@ -139,9 +139,11 @@ truncated by the shell wrapper (this bit once).
   gate, `split_tunnel_query_retry_after`).
 - `sanitize_setting_error` uses keyword-group matching (closed code set, no
   raw-text leaks) so daemon rewordings keep their specific friendly message.
+- Locations view mode, exit-class pref, and client region marks persist in
+  `locations-prefs.ini` (`view_mode=`/`exit_class=`/`region_mark=` lines;
+  each writer preserves the others' lines).
 - Post-ship backlog: WM_DPICHANGED window-proc subclass (mixed-DPI late
-  rescale), disk
-  persistence (view mode/class pref/region marks/shell-state beyond geometry),
+  rescale), disk persistence for shell-state beyond geometry,
   uniffi pre-first-poll zeroization window, `connect_client` RPC timeout,
   refresh watchdog margin, keyboard/AccessKit.
 
