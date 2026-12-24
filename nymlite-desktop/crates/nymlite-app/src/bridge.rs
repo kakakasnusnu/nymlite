@@ -1398,19 +1398,23 @@ pub const DNS_EMPTY_SERVER_NAME_CODE: &str = "dns-empty-server-name";
 /// of fixed codes: the transport-disabled rejection and the custom-DNS
 /// validations become their own codes, timeouts pass through, and every other
 /// raw string collapses to `SETTINGS_RPC_FAILED_CODE`.
+///
+/// Matching is keyword-based (all keywords of a group must appear, in any
+/// order) rather than exact-phrase-based, so daemon rewordings still map to
+/// the specific code. It stays a closed set: unmatched text never leaks.
 pub fn sanitize_setting_error(err: &str) -> String {
-    let trimmed = err.trim();
-    if trimmed == REQUEST_TIMEOUT_CODE {
+    let lower = err.trim().to_ascii_lowercase();
+    let has = |keyword: &str| lower.contains(keyword);
+    if has("timed out") || has("timeout") {
         return REQUEST_TIMEOUT_CODE.to_owned();
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("disabled on this network") {
+    if (has("bridge") || has("transport")) && has("disabled") {
         return BRIDGE_TRANSPORT_DISABLED_CODE.to_owned();
     }
-    if lower.contains("too many dns servers") {
+    if has("dns") && has("too many") {
         return DNS_TOO_MANY_SERVERS_CODE.to_owned();
     }
-    if lower.contains("empty server name") {
+    if has("empty") && (has("server name") || has("hostname") || has("dns name")) {
         return DNS_EMPTY_SERVER_NAME_CODE.to_owned();
     }
     SETTINGS_RPC_FAILED_CODE.to_owned()
@@ -2890,6 +2894,54 @@ mod tests {
         );
         assert_eq!(
             sanitize_setting_error("raw transport detail with dummy phrase"),
+            SETTINGS_RPC_FAILED_CODE
+        );
+    }
+
+    #[test]
+    fn setting_error_sanitization_survives_daemon_rewording() {
+        // Reworded variants of the same daemon validations still map to
+        // their specific codes (keyword groups, any order/casing).
+        assert_eq!(
+            sanitize_setting_error("Bridge transports are currently disabled"),
+            BRIDGE_TRANSPORT_DISABLED_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("transport layer disabled by network policy"),
+            BRIDGE_TRANSPORT_DISABLED_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("Maximum of 5 DNS servers exceeded: too many entries provided"),
+            DNS_TOO_MANY_SERVERS_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("DNS entry rejected: empty hostname"),
+            DNS_EMPTY_SERVER_NAME_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("request timeout after 30s"),
+            REQUEST_TIMEOUT_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("OPERATION TIMED OUT"),
+            REQUEST_TIMEOUT_CODE
+        );
+
+        // Partial keyword matches stay generic (closed set, no leaks).
+        assert_eq!(
+            sanitize_setting_error("feature disabled"),
+            SETTINGS_RPC_FAILED_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("too many connections"),
+            SETTINGS_RPC_FAILED_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("empty response from daemon"),
+            SETTINGS_RPC_FAILED_CODE
+        );
+        assert_eq!(
+            sanitize_setting_error("bridge unavailable"),
             SETTINGS_RPC_FAILED_CODE
         );
     }

@@ -12,7 +12,7 @@ decision; the Cargo package/lib target stays `nymlite-app`), with all Phases
 worktree: **187/187 unit tests green** at that gate; the current main-checkout
 gate (Connect parity + polish + daemon auto-start + declutter/connect-progress
 rounds, see below) is
-**211/211 unit tests green**, `cargo fmt --check` clean, release build
+**212/212 unit tests green**, `cargo fmt --check` clean, release build
 produces `C:\ta-nymlite\release\NymLite.exe`. Earlier cutover gate: release
 build `C:\ta-nymlite-w5\release\NymLite.exe` (8,911,872 bytes at the
 cutover review-fix commit), and both
@@ -1115,7 +1115,7 @@ Implemented in the main checkout against the legacy build
 ### Gate results
 | Check | Result |
 | --- | --- |
-| `cargo test -p nymlite-app` | 211 passed |
+| `cargo test -p nymlite-app` | 212 passed |
 | `cargo fmt --check` | clean |
 | `cargo build --release` | `C:\ta-nymlite\release\NymLite.exe` produced and launched screenshot-verified |
 
