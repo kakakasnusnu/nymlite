@@ -942,7 +942,11 @@ pub fn install_daemon_only(
         fail(format!("could not write the elevation launcher: {e}"));
         return;
     }
-    match quiet_command("wscript.exe").arg("//B").arg(&vbs_path).status() {
+    match quiet_command("wscript.exe")
+        .arg("//B")
+        .arg(&vbs_path)
+        .status()
+    {
         Ok(_) => {
             // Poll for the success/fail marker the elevated script
             // leaves (a cancelled UAC leaves neither -> timeout).
