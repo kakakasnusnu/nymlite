@@ -1431,11 +1431,13 @@ mod tests {
         let idle = route_dash_polylines(from, to, map_rect, false, 0.0);
         let quarter =
             route_dash_polylines(from, to, map_rect, true, ROUTE_FLOW_SECONDS as f64 * 0.25);
+        assert!(!quarter.is_empty(), "live dashes must render");
         assert!(
             quarter[0][0].distance(from) > 3.5,
             "live dash pattern must advance along the arc"
         );
         let full = route_dash_polylines(from, to, map_rect, true, ROUTE_FLOW_SECONDS as f64);
+        assert!(!full.is_empty(), "live dashes must render after a full cycle");
         assert_eq!(full.len(), idle.len());
         for (a, b) in full.iter().zip(idle.iter()) {
             assert!((a[0] - b[0]).length() < 0.05);

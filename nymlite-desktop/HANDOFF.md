@@ -138,15 +138,14 @@ truncated by the shell wrapper (this bit once).
 - Settings chain tests missing: superseded-rollback-skip, mid-chain bridge-gone,
   DNS step-1 abort; geo-exclusion chain has no e2e test.
 - Auto-framing-on-route-change on Connect is untested (pre-seeded route key).
-- Live-dash test lacks `!dashes.is_empty()` assertion; overlap test uses synthetic
-  2 px geometry instead of the real 1.8% nudge; marker click→open_locations
-  untested.
+- Overlap test uses synthetic 2 px geometry instead of the real 1.8% nudge;
+  marker click→open_locations untested.
 - Split-tunnel support query: no retry on Err (card stays hidden for the session
   after a transient failure).
 - `sanitize_setting_error` couples to exact daemon wording (drift degrades to
   generic message; safe but loses specificity).
 - Post-ship backlog: WM_DPICHANGED window-proc subclass (mixed-DPI late
-  rescale), CI job for nymlite-desktop (incl. windres release gate), disk
+  rescale), disk
   persistence (view mode/class pref/region marks/shell-state beyond geometry),
   uniffi pre-first-poll zeroization window, `connect_client` RPC timeout,
   refresh watchdog margin, keyboard/AccessKit.
