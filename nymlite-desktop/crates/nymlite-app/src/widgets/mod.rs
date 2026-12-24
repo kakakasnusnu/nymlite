@@ -5,6 +5,7 @@
 //! while staying dependency-free. Screen modules should compose these instead
 //! of re-implementing buttons/badges/etc.
 
+pub mod app_icon;
 pub mod badges;
 pub mod buttons;
 pub mod inputs;

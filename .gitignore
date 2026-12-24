@@ -60,3 +60,11 @@ fastlane/metadata/android/*/images/*Screenshots/
 maestro-report.xml
 maestro-debug/
 .worktrees/
+
+# Local backups / misc artifacts (never commit: may contain credentials)
+*.tar.gz
+*.tgz
+*.zip
+*.log
+*.bak
+*.tmp

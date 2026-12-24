@@ -190,6 +190,7 @@ pub type RequestId = u64;
 pub enum Command {
     Connect,
     Disconnect,
+    ReconnectTunnel,
     SetMode(nym_vpn_lib_types::TunnelType),
     SetEntryPoint(EntryPoint),
     SetExitPoint(ExitPoint),
@@ -238,6 +239,7 @@ impl Command {
         match self {
             Self::Connect => "Connect",
             Self::Disconnect => "Disconnect",
+            Self::ReconnectTunnel => "Reconnect",
             Self::SetMode(_) => "Change mode",
             Self::SetEntryPoint(_) => "Set entry",
             Self::SetExitPoint(_) => "Set exit",
@@ -513,8 +515,88 @@ impl Emitter {
 /// Outcome of attempting to open a fresh daemon connection.
 enum ConnectOutcome {
     Connected(RpcClient),
-    Retry,
+    /// Retry after backoff. The payload is true when the pipe was simply
+    /// unreachable (`Down`), i.e. the service is likely stopped — as opposed
+    /// to `AuthDenied`, where the service is up but refused this client.
+    Retry(bool),
     Shutdown,
+}
+
+/// Windows service name for the daemon started on launch when inactive.
+pub const DAEMON_SERVICE_NAME: &str = "nym-vpnd";
+
+/// Env kill-switch for launch-time daemon auto-start (tests/automation).
+pub const NO_DAEMON_AUTOSTART_ENV: &str = "NYMLITE_NO_DAEMON_AUTOSTART";
+
+fn daemon_autostart_disabled() -> bool {
+    std::env::var(NO_DAEMON_AUTOSTART_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Launch-time auto-start decision: only when the pipe was unreachable, the
+/// daemon has never been reached in this process (launch, not a mid-session
+/// drop), it has not already been tried once, and the kill-switch is off.
+fn should_autostart_daemon(
+    ever_connected: bool,
+    already_tried: bool,
+    pipe_unreachable: bool,
+    disabled: bool,
+) -> bool {
+    pipe_unreachable && !ever_connected && !already_tried && !disabled
+}
+
+/// Elevated `sc start nym-vpnd` invocation: an outer non-elevated PowerShell
+/// uses `Start-Process -Verb RunAs` (UAC prompt) and `-Wait`s for it, so the
+/// bridge only reconnects after the service start was attempted. The service
+/// is never stopped or restarted here — `sc start` on a running service is a
+/// no-op and this path is only reached when the pipe refused to connect.
+#[cfg(windows)]
+fn daemon_start_command() -> (String, Vec<String>) {
+    (
+        "powershell.exe".to_owned(),
+        vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-WindowStyle".to_owned(),
+            "Hidden".to_owned(),
+            "-Command".to_owned(),
+            format!(
+                "Start-Process -FilePath sc.exe -ArgumentList 'start','{DAEMON_SERVICE_NAME}' -Verb RunAs -Wait"
+            ),
+        ],
+    )
+}
+
+#[cfg(windows)]
+fn start_daemon_service() -> std::io::Result<std::process::ExitStatus> {
+    let (program, args) = daemon_start_command();
+    std::process::Command::new(program).args(args).status()
+}
+
+#[cfg(not(windows))]
+fn start_daemon_service() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "daemon auto-start is Windows-only",
+    ))
+}
+
+/// Attempts the one-shot elevated service start on a blocking thread (the
+/// UAC wait must not stall the bridge runtime) and traces the outcome.
+async fn autostart_daemon_once(emit: &Emitter) {
+    emit.trace(format_args!(
+        "daemon unreachable at launch; attempting elevated start of {DAEMON_SERVICE_NAME}"
+    ));
+    match tokio::task::spawn_blocking(start_daemon_service).await {
+        Ok(Ok(status)) => emit.trace(format_args!(
+            "elevated {DAEMON_SERVICE_NAME} start finished: {status}"
+        )),
+        Ok(Err(err)) => emit.trace(format_args!(
+            "elevated {DAEMON_SERVICE_NAME} start failed: {err}"
+        )),
+        Err(err) => emit.trace(format_args!(
+            "elevated {DAEMON_SERVICE_NAME} start task failed: {err}"
+        )),
+    }
 }
 
 /// Outcome of one daemon session.
@@ -535,7 +617,7 @@ async fn connect_client(emit: &Emitter) -> ConnectOutcome {
         Err(RpcError::AuthenticationRequired) => {
             emit.trace(format_args!("pipe refused the connection"));
             if emit.send(BridgeEvent::Daemon(DaemonState::AuthDenied)) {
-                ConnectOutcome::Retry
+                ConnectOutcome::Retry(false)
             } else {
                 ConnectOutcome::Shutdown
             }
@@ -543,7 +625,7 @@ async fn connect_client(emit: &Emitter) -> ConnectOutcome {
         Err(err) => {
             emit.trace(format_args!("connect failed: {err}"));
             if emit.send(BridgeEvent::Daemon(DaemonState::Down(err.to_string()))) {
-                ConnectOutcome::Retry
+                ConnectOutcome::Retry(true)
             } else {
                 ConnectOutcome::Shutdown
             }
@@ -566,16 +648,37 @@ async fn supervise(
         trace_log: None,
     };
 
+    // Launch-time daemon auto-start: one elevated attempt, only if the pipe
+    // was unreachable before this process ever connected (service inactive
+    // at launch). A mid-session drop never re-triggers it, and an active
+    // service (connected, or AuthDenied) never prompts.
+    let mut ever_connected = false;
+    let mut autostart_tried = false;
+
     loop {
         match connect_client(&emit).await {
             ConnectOutcome::Connected(client) => {
+                ever_connected = true;
                 match run_session(&emit, &mut commands, client, RPC_TIMEOUT).await {
                     SessionEnd::Shutdown => return,
                     SessionEnd::Reconnect => {}
                 }
             }
             ConnectOutcome::Shutdown => return,
-            ConnectOutcome::Retry => {}
+            ConnectOutcome::Retry(pipe_unreachable) => {
+                if should_autostart_daemon(
+                    ever_connected,
+                    autostart_tried,
+                    pipe_unreachable,
+                    daemon_autostart_disabled(),
+                ) {
+                    autostart_tried = true;
+                    autostart_daemon_once(&emit).await;
+                    // Reconnect right away; if the pipe is not up yet the
+                    // normal retry/backoff below takes over (no re-prompt).
+                    continue;
+                }
+            }
         }
 
         // The session failed or the daemon went away: answer queued commands
@@ -623,6 +726,7 @@ trait SessionClient {
 
     async fn connect_tunnel(&mut self) -> Result<(), String>;
     async fn disconnect_tunnel(&mut self) -> Result<(), String>;
+    async fn reconnect_tunnel(&mut self) -> Result<(), String>;
     async fn set_enable_two_hop(&mut self, enable: bool) -> Result<(), String>;
     async fn set_entry_point(&mut self, point: EntryPoint) -> Result<(), String>;
     async fn set_exit_point(&mut self, point: ExitPoint) -> Result<(), String>;
@@ -715,6 +819,13 @@ impl SessionClient for RpcClient {
 
     async fn disconnect_tunnel(&mut self) -> Result<(), String> {
         RpcClient::disconnect_tunnel(self)
+            .await
+            .map(|_| ())
+            .map_err(rpc_error)
+    }
+
+    async fn reconnect_tunnel(&mut self) -> Result<(), String> {
+        RpcClient::reconnect_tunnel(self)
             .await
             .map(|_| ())
             .map_err(rpc_error)
@@ -1357,6 +1468,9 @@ async fn execute_command_inner<C: SessionClient>(
         Command::Disconnect => rpc_timeout(timeout, "disconnect", client.disconnect_tunnel())
             .await
             .map(|()| CommandOutput::Unit),
+        Command::ReconnectTunnel => rpc_timeout(timeout, "reconnect", client.reconnect_tunnel())
+            .await
+            .map(|()| CommandOutput::Unit),
         Command::SetMode(mode) => rpc_timeout(
             timeout,
             "set mode",
@@ -1883,6 +1997,35 @@ mod tests {
         assert!(notified.is_ok());
     }
 
+    #[test]
+    fn autostart_only_at_launch_when_pipe_unreachable() {
+        // Launch + unreachable + not tried + enabled -> start.
+        assert!(should_autostart_daemon(false, false, true, false));
+        // Daemon already reached this process (mid-session drop): never.
+        assert!(!should_autostart_daemon(true, false, true, false));
+        // One attempt only.
+        assert!(!should_autostart_daemon(false, true, true, false));
+        // AuthDenied (service up, pipe refused): never prompt.
+        assert!(!should_autostart_daemon(false, false, false, false));
+        // Kill-switch.
+        assert!(!should_autostart_daemon(false, false, true, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn autostart_command_is_elevated_sc_start_only() {
+        let (program, args) = daemon_start_command();
+        assert_eq!(program, "powershell.exe");
+        let joined = args.join(" ");
+        assert!(joined.contains("-Verb RunAs"), "{joined}");
+        assert!(joined.contains("sc.exe"), "{joined}");
+        assert!(joined.contains("'start'"), "{joined}");
+        assert!(joined.contains(DAEMON_SERVICE_NAME), "{joined}");
+        // Never stop/restart an (about-to-be) running service.
+        assert!(!joined.contains("stop"), "{joined}");
+        assert!(!joined.contains("restart"), "{joined}");
+    }
+
     struct FakeEvents {
         rx: UnboundedReceiver<Result<TunnelEvent, String>>,
     }
@@ -2025,6 +2168,11 @@ mod tests {
 
         async fn disconnect_tunnel(&mut self) -> Result<(), String> {
             self.record("disconnect").await;
+            Ok(())
+        }
+
+        async fn reconnect_tunnel(&mut self) -> Result<(), String> {
+            self.record("reconnect").await;
             Ok(())
         }
 

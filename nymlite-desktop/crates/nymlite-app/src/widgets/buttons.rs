@@ -100,7 +100,7 @@ fn paint_button_at(
         StrokeKind::Inside,
     );
 
-    let font = theme::font(font_size);
+    let font = theme::font_semibold(font_size);
     let text_w = text_width(painter, label, font.clone());
     let icon_w = if icon.is_some() { 16.0 + 8.0 } else { 0.0 };
     let group_w = text_w + icon_w;
@@ -132,7 +132,7 @@ fn paint_button_at(
 
 /// `.btn` widget (height 36, padding 16, 13px semibold).
 pub fn button(ui: &mut Ui, label: &str, style: ButtonStyle) -> Response {
-    let font = theme::font(13.0);
+    let font = theme::font_semibold(13.0);
     let width = text_width(ui.painter(), label, font) + 34.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
     paint_button_at(
@@ -166,7 +166,7 @@ pub fn button_busy(
     busy: bool,
     time: f64,
 ) -> Response {
-    let font = theme::font(13.0);
+    let font = theme::font_semibold(13.0);
     let text_w = text_width(ui.painter(), label, font.clone());
     let spinner_w = if busy { 16.0 + 8.0 } else { 0.0 };
     let width = text_w + spinner_w + 34.0;
@@ -409,7 +409,7 @@ pub fn nav_button_at(
         // `.top-nav-btn svg { opacity: 0.85 }`
         fg.gamma_multiply(0.85)
     };
-    let text_font = theme::font(13.0);
+    let text_font = theme::font_semibold(13.0);
     let text_w = text_width(painter, label, text_font.clone());
     let dot_w = if live_dot { 6.0 + 8.0 } else { 0.0 };
     let group_w = 16.0 + 8.0 + text_w + dot_w;
@@ -420,7 +420,7 @@ pub fn nav_button_at(
         16.0,
         icon,
         icon_color,
-        1.8,
+        1.8 * 16.0 / 24.0,
     );
     painter.text(
         Pos2::new(start_x + 24.0, rect.center().y),
@@ -438,7 +438,7 @@ pub fn nav_button_at(
 }
 
 pub fn nav_button_size(ui: &Ui, label: &str, live_dot: bool) -> Vec2 {
-    let text_w = text_width(ui.painter(), label, theme::font(13.0));
+    let text_w = text_width(ui.painter(), label, theme::font_semibold(13.0));
     let dot_w = if live_dot { 14.0 } else { 0.0 };
     vec2(15.0 + 16.0 + 8.0 + text_w + dot_w + 15.0, 34.0)
 }
@@ -490,7 +490,7 @@ pub fn connect_action_at(
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_CTA), fill);
 
-    let font = theme::font(theme::FONT_CTA);
+    let font = theme::font_bold(theme::FONT_CTA);
     let text_w = text_width(painter, label, font.clone());
     let spinner_w = if busy { 16.0 + 9.0 } else { 0.0 };
     let group_w = text_w + spinner_w;

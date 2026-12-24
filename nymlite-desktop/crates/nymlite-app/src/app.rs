@@ -10,10 +10,10 @@ use eframe::egui::{
     Vec2, pos2, vec2,
 };
 use nym_vpn_lib_types::{
-    AccountControllerState, BridgeMode, BridgeTransport, CustomDnsSettings, DnsServer, ExitPoint,
-    FrontingMode, Gateway, GatewayIndependence, GatewayType, GeoExclusionSettings,
-    MixnetTrafficConfig, NetworkStatisticsConfig, ParsedAccountLinks, RecentGateways, TunnelState,
-    TunnelType, VpnAccountSummary, VpnServiceConfig,
+    AccountControllerState, BridgeMode, BridgeTransport, CustomDnsSettings, DnsServer,
+    EstablishConnectionState, ExitPoint, FrontingMode, Gateway, GatewayIndependence, GatewayType,
+    GeoExclusionSettings, MixnetTrafficConfig, NetworkStatisticsConfig, ParsedAccountLinks,
+    RecentGateways, TunnelState, TunnelType, VpnAccountSummary, VpnServiceConfig,
 };
 
 use crate::bridge::{
@@ -46,16 +46,19 @@ pub enum NoticeKind {
     Danger,
 }
 
+/// How long a notice toast stays up before it dismisses itself (all kinds).
+pub const NOTICE_TTL_MS: i64 = 5_000;
+
 #[derive(Debug, Clone)]
 pub struct Notice {
     pub kind: NoticeKind,
     pub text: String,
+    pub expires_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnimTarget {
-    Main,
-    Connect,
+/// True once `now_ms` reaches the notice expiry.
+pub fn notice_expired(notice: &Notice, now_ms: i64) -> bool {
+    now_ms >= notice.expires_at_ms
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +67,6 @@ pub struct Anim {
     pub to: MapView,
     pub start: f64,
     pub duration: f64,
-    pub target: AnimTarget,
 }
 
 pub struct Bench {
@@ -161,7 +163,6 @@ struct PendingSetting {
 pub(crate) enum ChainKind {
     CustomDns,
     Mixnet,
-    SplitTunnel,
     GeoExclusion,
 }
 
@@ -173,7 +174,7 @@ struct ChainStep {
 }
 
 /// An ordered chain of settings commands (custom DNS enable+servers, mixnet
-/// tuning, split tunnel clear+re-add, geo exclusion port+countries), mirroring
+/// tuning, geo exclusion port+countries), mirroring
 /// the Locations apply chain: the next command is only sent after the previous
 /// one succeeds, the first failure aborts the chain and rolls back the failed
 /// step's optimistic value, and the in-screen draft is kept for retry. The
@@ -208,7 +209,7 @@ pub struct AccountBookkeeping {
     pub forget_busy: bool,
     pending_forget: Option<RequestId>,
     pending_settings: HashMap<RequestId, PendingSetting>,
-    /// In-flight ordered settings chain (custom DNS / split tunnel / geo
+    /// In-flight ordered settings chain (custom DNS / mixnet / geo
     /// exclusion); at most one runs at a time.
     pending_chain: Option<PendingChain>,
     /// Cached `is_split_tunnel_supported` (queried once per session).
@@ -267,6 +268,8 @@ struct PendingRefresh {
     class_done: bool,
     exit_done: bool,
     error: Option<String>,
+    /// Tunnel was active at Refresh time: reconnect after the exit change.
+    reconnect: bool,
 }
 
 pub struct NymLiteApp {
@@ -307,8 +310,19 @@ pub struct NymLiteApp {
     last_status: Option<StatusInfo>,
     pub tunnel_error: Option<String>,
     pub busy_connect: bool,
+    /// Connecting-phase tracking for the Connect card progress line:
+    /// when the current Connecting phase (and stage) began, Unix ms.
+    pub connecting_since_ms: Option<i64>,
+    pub connecting_stage: Option<EstablishConnectionState>,
+    pub connecting_stage_since_ms: Option<i64>,
+    connecting_retry_attempt: u32,
+    /// Connect watchdog already restarted this attempt (once per manual connect).
+    connect_watchdog_fired: bool,
+    /// Watchdog-initiated disconnect in flight; reconnect once Disconnected.
+    connect_auto_reconnect: bool,
     pub pending_connect: Option<RequestId>,
     pending_disconnect: Option<RequestId>,
+    pending_reconnect: Option<RequestId>,
     pending_mode: Option<PendingMode>,
     /// Last `enable_two_hop` reported by the daemon (not optimistic UI state).
     authoritative_two_hop: Option<bool>,
@@ -319,6 +333,8 @@ pub struct NymLiteApp {
     refresh_watchdog: Option<Instant>,
     /// Lowercase exit country code -> last used Unix ms (24h rotation).
     exit_history: HashMap<String, i64>,
+    /// Persist exit history to locations-prefs.ini (false in unit tests).
+    exit_history_persist: bool,
 
     // Gateways for the route map and node summaries
     pub exit_class_pref: ExitClass,
@@ -427,15 +443,23 @@ impl NymLiteApp {
             last_status: None,
             tunnel_error: None,
             busy_connect: false,
+            connecting_since_ms: None,
+            connecting_stage: None,
+            connecting_stage_since_ms: None,
+            connecting_retry_attempt: 0,
+            connect_watchdog_fired: false,
+            connect_auto_reconnect: false,
             pending_connect: None,
             pending_disconnect: None,
+            pending_reconnect: None,
             pending_mode: None,
             authoritative_two_hop: None,
             refresh_busy: false,
             pending_refresh: None,
             refresh_wait: None,
             refresh_watchdog: None,
-            exit_history: HashMap::new(),
+            exit_history: crate::screens::locations::load_exit_history(),
+            exit_history_persist: true,
             exit_class_pref: ExitClass::Any,
             gateways: HashMap::new(),
             gateways_loading: HashSet::new(),
@@ -455,6 +479,126 @@ impl NymLiteApp {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
+    }
+
+    /// Maintains Connecting-phase start/stage timestamps from the current
+    /// tunnel state. Idempotent per stage; clears outside Connecting.
+    pub fn track_connecting(&mut self) {
+        let now = Self::now_ms();
+        // Extract owned facts first: the watchdog arms below call
+        // `disconnect()`/`connect()` (&mut self) while tracking.
+        #[derive(Clone, Copy)]
+        enum Phase {
+            Connecting {
+                state: EstablishConnectionState,
+                retry_attempt: u32,
+            },
+            Connected,
+            Disconnected,
+            Error,
+            Other,
+        }
+        let phase = match self.tunnel.as_ref() {
+            Some(TunnelState::Connecting {
+                state,
+                retry_attempt,
+                ..
+            }) => Phase::Connecting {
+                state: *state,
+                retry_attempt: *retry_attempt,
+            },
+            Some(TunnelState::Connected { .. }) => Phase::Connected,
+            Some(TunnelState::Disconnected) => Phase::Disconnected,
+            Some(TunnelState::Error(_)) => Phase::Error,
+            _ => Phase::Other,
+        };
+        match phase {
+            Phase::Connecting {
+                state,
+                retry_attempt,
+            } => {
+                let state = &state;
+                let retry_attempt = &retry_attempt;
+                // Connect watchdog: a first try stuck in the final stage
+                // restarts once with a fresh gateway selection instead of
+                // waiting out the daemon's longer retry timeout.
+                if !self.connect_watchdog_fired
+                    && !self.busy_connect
+                    && nodes::connect_watchdog_should_fire(
+                        *state,
+                        *retry_attempt,
+                        self.connecting_stage_since_ms
+                            .map(|since| now - since)
+                            .unwrap_or(0),
+                        self.connect_watchdog_fired,
+                        self.busy_connect,
+                    )
+                {
+                    crate::shell::logger::info(
+                        "connect watchdog: final stage exceeded 20s; restarting connection",
+                    );
+                    self.disconnect();
+                    self.connect_watchdog_fired = true;
+                    self.connect_auto_reconnect = true;
+                }
+                if self.connecting_since_ms.is_none() {
+                    self.connecting_since_ms = Some(now);
+                    self.connecting_stage = Some(*state);
+                    self.connecting_stage_since_ms = Some(now);
+                    self.connecting_retry_attempt = *retry_attempt;
+                    crate::shell::logger::info(&format!(
+                        "connecting stage: {} (try #{}, +0ms)",
+                        nodes::progress_label(*state),
+                        (*retry_attempt).max(1)
+                    ));
+                } else if self.connecting_stage != Some(*state)
+                    || self.connecting_retry_attempt != *retry_attempt
+                {
+                    let stage_ms = self
+                        .connecting_stage_since_ms
+                        .map(|since| (now - since).max(0))
+                        .unwrap_or(0);
+                    self.connecting_stage = Some(*state);
+                    self.connecting_stage_since_ms = Some(now);
+                    self.connecting_retry_attempt = *retry_attempt;
+                    crate::shell::logger::info(&format!(
+                        "connecting stage: {} (try #{}, previous stage {}ms)",
+                        nodes::progress_label(*state),
+                        (*retry_attempt).max(1),
+                        stage_ms
+                    ));
+                }
+            }
+            Phase::Connected => {
+                self.connecting_since_ms = None;
+                self.connecting_stage = None;
+                self.connecting_stage_since_ms = None;
+                self.connecting_retry_attempt = 0;
+                self.connect_watchdog_fired = false;
+                self.connect_auto_reconnect = false;
+            }
+            Phase::Disconnected => {
+                self.connecting_since_ms = None;
+                self.connecting_stage = None;
+                self.connecting_stage_since_ms = None;
+                self.connecting_retry_attempt = 0;
+                if self.connect_auto_reconnect && !self.busy_connect {
+                    self.connect_auto_reconnect = false;
+                    crate::shell::logger::info("connect watchdog: reconnecting after restart");
+                    self.connect();
+                }
+            }
+            Phase::Error | Phase::Other => {
+                self.connecting_since_ms = None;
+                self.connecting_stage = None;
+                self.connecting_stage_since_ms = None;
+                self.connecting_retry_attempt = 0;
+                if matches!(phase, Phase::Error) {
+                    self.connect_watchdog_fired = false;
+                    self.connect_auto_reconnect = false;
+                }
+            }
+        }
     }
 
     pub fn mode(&self) -> VpnMode {
@@ -482,6 +626,7 @@ impl NymLiteApp {
         self.notice = Some(Notice {
             kind,
             text: text.into(),
+            expires_at_ms: Self::now_ms() + NOTICE_TTL_MS,
         });
     }
 
@@ -543,6 +688,7 @@ impl NymLiteApp {
                         None
                     };
                     self.tunnel = Some(state);
+                    self.track_connecting();
                     self.tunnel_error = None;
                     if let Some(code) = connected_exit {
                         self.record_exit(&code);
@@ -607,6 +753,7 @@ impl NymLiteApp {
         self.busy_connect = false;
         self.pending_connect = None;
         self.pending_disconnect = None;
+        self.pending_reconnect = None;
         self.pending_mode = None;
         self.cancel_refresh_state();
         self.pending_gateways.clear();
@@ -777,6 +924,15 @@ impl NymLiteApp {
             }
             return;
         }
+        if self.pending_reconnect == Some(id) {
+            self.pending_reconnect = None;
+            self.busy_connect = false;
+            if let Err(err) = result {
+                let text = friendly_error(command, &err);
+                self.push_notice(NoticeKind::Danger, text);
+            }
+            return;
+        }
         // Ordered settings chain (custom DNS / split tunnel apps / geo
         // exclusion): a success sends the next step, a failure aborts the
         // chain, rolls back the failed step's optimistic value (unless a
@@ -891,6 +1047,11 @@ impl NymLiteApp {
                                 pending.name
                             ),
                         );
+                        // Refresh must take effect on a live tunnel now, not
+                        // on the next manual connect.
+                        if pending.reconnect && self.tunnel_active() {
+                            self.request_reconnect();
+                        }
                     }
                 }
                 return;
@@ -1069,6 +1230,38 @@ impl NymLiteApp {
         }
     }
 
+    /// Reconnects the tunnel in place (daemon-side `reconnect_tunnel`):
+    /// used after Refresh / Locations apply changes the exit while connected
+    /// so the new selection takes effect immediately.
+    pub fn request_reconnect(&mut self) {
+        if self.pending_reconnect.is_some() {
+            return;
+        }
+        let id = self
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.send(Command::ReconnectTunnel));
+        match id {
+            Some(id) => {
+                self.pending_reconnect = Some(id);
+                self.busy_connect = true;
+            }
+            None => {
+                let text = friendly_error("Reconnect", "Bridge unavailable");
+                self.push_notice(NoticeKind::Danger, text);
+                self.mark_bridge_down("The VPN service bridge is not running.");
+            }
+        }
+    }
+
+    /// True when a tunnel is up (Connected or still Connecting).
+    pub fn tunnel_active(&self) -> bool {
+        matches!(
+            self.tunnel,
+            Some(TunnelState::Connected { .. } | TunnelState::Connecting { .. })
+        )
+    }
+
     pub fn disconnect(&mut self) {
         if self.busy_connect {
             return;
@@ -1081,6 +1274,10 @@ impl NymLiteApp {
             Some(id) => {
                 self.busy_connect = true;
                 self.pending_disconnect = Some(id);
+                // A manual disconnect cancels any watchdog restart cycle
+                // (the watchdog re-arms its flags right after calling this).
+                self.connect_watchdog_fired = false;
+                self.connect_auto_reconnect = false;
             }
             None => {
                 self.push_notice(NoticeKind::Danger, "The VPN service bridge is not running.");
@@ -1598,33 +1795,56 @@ impl NymLiteApp {
         self.start_chain(ChainKind::CustomDns, steps);
     }
 
-    /// Applies the split tunnel app list as `clear` + re-add of the full
-    /// desired list — the simplest strategy that is always correct for any
-    /// add/remove mix (no per-item diffing against a stale snapshot). The
-    /// daemon treats a clear with no adds as an empty exclusion list.
-    pub fn apply_split_tunnel_apps(&mut self, apps: Vec<nym_vpn_lib_types::SplitApp>) {
+    /// Adds one split tunnel app immediately (single RPC, optimistic write
+    /// with rollback on failure). Unlike the previous clear+re-add chain, a
+    /// single add never briefly tunnels the currently excluded apps.
+    pub fn add_split_tunnel_app(&mut self, path: String) {
         let Some(config) = self.config.as_ref() else {
             return;
         };
-        if config.split_tunnel.apps == apps {
+        if config.split_tunnel.apps.iter().any(|app| app.path == path) {
             return;
         }
-        let previous = config.split_tunnel.apps.clone();
-        let mut steps = vec![ChainStep {
-            field: SettingField::SplitTunnelApps,
-            previous: SettingValue::SplitApps(previous),
-            command: Command::SplitTunnelClear,
-        }];
-        let mut evolving: Vec<nym_vpn_lib_types::SplitApp> = Vec::new();
-        for app in apps {
-            steps.push(ChainStep {
-                field: SettingField::SplitTunnelApps,
-                previous: SettingValue::SplitApps(evolving.clone()),
-                command: Command::SplitTunnelAddApp(app.path.clone()),
-            });
-            evolving.push(app);
+        let previous = SettingValue::SplitApps(config.split_tunnel.apps.clone());
+        self.send_setting(
+            SettingField::SplitTunnelApps,
+            previous,
+            Command::SplitTunnelAddApp(path.clone()),
+            "Add split tunnel app",
+            |config| {
+                config
+                    .split_tunnel
+                    .apps
+                    .push(nym_vpn_lib_types::SplitApp::new(path));
+            },
+        );
+    }
+
+    /// Removes one split tunnel app immediately (single RPC, optimistic
+    /// write with rollback on failure).
+    pub fn remove_split_tunnel_app(&mut self, path: String) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if !config.split_tunnel.apps.iter().any(|app| app.path == path) {
+            return;
         }
-        self.start_chain(ChainKind::SplitTunnel, steps);
+        let previous = SettingValue::SplitApps(config.split_tunnel.apps.clone());
+        self.send_setting(
+            SettingField::SplitTunnelApps,
+            previous,
+            Command::SplitTunnelRemoveApp(path.clone()),
+            "Remove split tunnel app",
+            |config| config.split_tunnel.apps.retain(|app| app.path != path),
+        );
+    }
+
+    /// True while a split tunnel app add/remove RPC is in flight.
+    pub fn split_tunnel_apps_busy(&self) -> bool {
+        self.account_ui
+            .pending_settings
+            .values()
+            .any(|pending| pending.field == SettingField::SplitTunnelApps)
     }
 
     /// Applies the geo exclusion block as an ordered chain: enable flag,
@@ -1987,6 +2207,9 @@ impl NymLiteApp {
 
     pub(crate) fn record_exit(&mut self, code: &str) {
         nodes::record_exit_location(&mut self.exit_history, code, Self::now_ms());
+        if self.exit_history_persist {
+            crate::screens::locations::save_exit_history(&self.exit_history);
+        }
     }
 
     /// Records the live exit country once both the tunnel state and the
@@ -2141,6 +2364,7 @@ impl NymLiteApp {
                     class_done: false,
                     exit_done: false,
                     error: None,
+                    reconnect: self.tunnel_active(),
                 });
                 self.refresh_busy = true;
                 self.refresh_watchdog = Some(Instant::now());
@@ -2164,15 +2388,7 @@ impl NymLiteApp {
         let target = target.clamp();
         if same_view(self.view, target) {
             self.view = target;
-            if matches!(
-                self.anim,
-                Some(Anim {
-                    target: AnimTarget::Main,
-                    ..
-                })
-            ) {
-                self.anim = None;
-            }
+            self.anim = None;
             return;
         }
         self.anim = Some(Anim {
@@ -2180,47 +2396,7 @@ impl NymLiteApp {
             to: target,
             start: now,
             duration: 0.24,
-            target: AnimTarget::Main,
         });
-    }
-
-    pub fn animate_connect_to(&mut self, from: MapView, target: MapView, now: f64) {
-        let from = from.clamp();
-        let target = target.clamp();
-        if same_view(from, target) {
-            self.connect_view = Some(target);
-            if matches!(
-                self.anim,
-                Some(Anim {
-                    target: AnimTarget::Connect,
-                    ..
-                })
-            ) {
-                self.anim = None;
-            }
-            return;
-        }
-        self.connect_view = Some(from);
-        self.anim = Some(Anim {
-            from,
-            to: target,
-            start: now,
-            duration: 0.24,
-            target: AnimTarget::Connect,
-        });
-    }
-
-    pub fn reset_connect_view(&mut self) {
-        self.connect_view = None;
-        if matches!(
-            self.anim,
-            Some(Anim {
-                target: AnimTarget::Connect,
-                ..
-            })
-        ) {
-            self.anim = None;
-        }
     }
 
     fn step_animation(&mut self, now: f64) {
@@ -2234,10 +2410,7 @@ impl NymLiteApp {
             height: anim.from.height + (anim.to.height - anim.from.height) * k,
         }
         .clamp();
-        match anim.target {
-            AnimTarget::Main => self.view = view,
-            AnimTarget::Connect => self.connect_view = Some(view),
-        }
+        self.view = view;
         if t >= 1.0 {
             self.anim = None;
         }
@@ -2442,6 +2615,15 @@ impl NymLiteApp {
         let Some(notice) = self.notice.clone() else {
             return;
         };
+        let now_ms = Self::now_ms();
+        if notice_expired(&notice, now_ms) {
+            self.notice = None;
+            return;
+        }
+        // Wake up when the notice expires so it dismisses even while idle.
+        ctx.request_repaint_after(std::time::Duration::from_millis(
+            (notice.expires_at_ms - now_ms).max(0) as u64,
+        ));
         let (fill, border, text_color, icon_color) = match notice.kind {
             NoticeKind::Info => (
                 theme::INFO_SOFT,
@@ -2616,11 +2798,14 @@ impl NymLiteApp {
         show_grid: bool,
     ) {
         let fit = view.fit(rect);
-        let painter = painter.with_clip_rect(rect);
-        painter.rect_filled(rect, CornerRadius::ZERO, theme::OCEAN);
-        if show_grid {
-            paint_grid(&painter, &view, fit, rect);
-        }
+        // Keep any outer clip supplied by the caller (Connect clips the
+        // oversized map frame to the visible stage, matching
+        // `.connect-stage { overflow: hidden }`).
+        let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+        // No ocean fill here: the legacy SVG map is transparent, so Connect
+        // shows the page background through the map and Locations paints its
+        // own `.loc-stage` backdrop. The graticule group is rendered after the
+        // country group in the legacy SVG, so grid lines sit above the land.
         update_mesh(
             &mut self.mesh,
             &self.world,
@@ -2632,6 +2817,9 @@ impl NymLiteApp {
         );
         painter.add(Shape::mesh(self.mesh.clone()));
         paint_outlines(&painter, &self.world, hovered, selected, &view, fit, rect);
+        if show_grid {
+            paint_grid(&painter, &view, fit, rect);
+        }
     }
 
     fn hover_tooltip(&self, ctx: &egui::Context) {
@@ -2666,14 +2854,6 @@ fn optimistic_write_for_command(
         Command::SetEnableCustomDns(value) => config.custom_dns.enabled = *value,
         Command::SetCustomDns(servers) => config.custom_dns.dns_servers = servers.clone(),
         Command::SetMixnetTraffic(cfg) => config.mixnet_traffic = cfg.clone(),
-        Command::SplitTunnelClear => config.split_tunnel.apps = Vec::new(),
-        Command::SplitTunnelAddApp(path) => config
-            .split_tunnel
-            .apps
-            .push(nym_vpn_lib_types::SplitApp::new(path.clone())),
-        Command::SplitTunnelRemoveApp(path) => {
-            config.split_tunnel.apps.retain(|app| app.path != *path)
-        }
         Command::GeoExclusionSetEnabled(value) => config.geo_exclusion.enabled = *value,
         Command::GeoExclusionSetListenPort(port) => config.geo_exclusion.listen_port = *port,
         Command::GeoExclusionSetCountries(countries) => {
@@ -2887,7 +3067,7 @@ fn paint_grid(painter: &egui::Painter, view: &MapView, fit: MapFit, rect: Rect) 
     let stroke = Stroke::new(0.7_f32, theme::GRID);
 
     for lat in map::graticule_lats() {
-        let y = map::lat_to_y(*lat);
+        let y = map::lat_to_y(lat);
         painter.add(Shape::line_segment(
             [
                 fit.to_screen(pos2(0.0, y), *view, rect),
@@ -2948,14 +3128,17 @@ fn paint_outlines(
     fit: MapFit,
     rect: Rect,
 ) {
-    let base = Stroke::new(0.55_f32, theme::COUNTRY_STROKE);
+    // Same stroke weight and dateline-seam skipping as the Locations
+    // painter, so both screens render country borders identically.
+    let base = Stroke::new(0.9_f32, theme::COUNTRY_STROKE);
     for country in &world.countries {
         for ring in &country.rings {
-            let points: Vec<Pos2> = ring
-                .iter()
-                .map(|point| fit.to_screen(*point, *view, rect))
-                .collect();
-            painter.add(Shape::closed_line(points, base));
+            for (a, b) in map::ring_visible_segments(ring) {
+                painter.add(Shape::line_segment(
+                    [fit.to_screen(a, *view, rect), fit.to_screen(b, *view, rect)],
+                    base,
+                ));
+            }
         }
     }
 
@@ -2972,11 +3155,12 @@ fn paint_outlines(
             continue;
         };
         for ring in &world.countries[country_index].rings {
-            let points: Vec<Pos2> = ring
-                .iter()
-                .map(|point| fit.to_screen(*point, *view, rect))
-                .collect();
-            painter.add(Shape::closed_line(points, stroke));
+            for (a, b) in map::ring_visible_segments(ring) {
+                painter.add(Shape::line_segment(
+                    [fit.to_screen(a, *view, rect), fit.to_screen(b, *view, rect)],
+                    stroke,
+                ));
+            }
         }
     }
 }
@@ -3068,8 +3252,15 @@ pub(crate) mod tests {
             last_status: None,
             tunnel_error: None,
             busy_connect: false,
+            connecting_since_ms: None,
+            connecting_stage: None,
+            connecting_stage_since_ms: None,
+            connecting_retry_attempt: 0,
+            connect_watchdog_fired: false,
+            connect_auto_reconnect: false,
             pending_connect: None,
             pending_disconnect: None,
+            pending_reconnect: None,
             pending_mode: None,
             authoritative_two_hop: None,
             refresh_busy: false,
@@ -3077,6 +3268,7 @@ pub(crate) mod tests {
             refresh_wait: None,
             refresh_watchdog: None,
             exit_history: HashMap::new(),
+            exit_history_persist: false,
             exit_class_pref: ExitClass::Any,
             gateways: HashMap::new(),
             gateways_loading: HashSet::new(),
@@ -3088,6 +3280,21 @@ pub(crate) mod tests {
             notice: None,
         };
         (app, commands, events)
+    }
+
+    #[test]
+    fn notice_expires_after_five_seconds_for_all_kinds() {
+        for kind in [NoticeKind::Info, NoticeKind::Warn, NoticeKind::Danger] {
+            let notice = Notice {
+                kind,
+                text: "x".to_owned(),
+                expires_at_ms: 6_000,
+            };
+            assert!(!notice_expired(&notice, 5_999));
+            assert!(notice_expired(&notice, 6_000));
+            assert!(notice_expired(&notice, 6_001));
+        }
+        assert_eq!(NOTICE_TTL_MS, 5_000);
     }
 
     #[test]
@@ -3773,62 +3980,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn split_tunnel_apply_chain_clears_then_readds() {
+    fn split_tunnel_add_remove_apply_immediately() {
         let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
 
-        // Start with two apps configured.
+        // Start with one app configured.
         let mut config = VpnServiceConfig::default();
         config.split_tunnel.enabled = true;
         config
             .split_tunnel
             .apps
             .push(nym_vpn_lib_types::SplitApp::new("C:\\keep.exe".to_owned()));
-        config
-            .split_tunnel
-            .apps
-            .push(nym_vpn_lib_types::SplitApp::new("C:\\drop.exe".to_owned()));
         events_replay_config(&mut app, config);
         // apply_config pre-loads gateways for the mode; drain that traffic.
         while commands.try_recv().is_ok() {}
 
-        // Desired list: only C:\\add.exe — implemented as clear + re-add.
-        app.apply_split_tunnel_apps(vec![nym_vpn_lib_types::SplitApp::new(
-            "C:\\add.exe".to_owned(),
-        )]);
-
-        let clear = commands.try_recv().expect("SplitTunnelClear queued");
-        assert!(matches!(clear.command, Command::SplitTunnelClear));
-        // Optimistic write already cleared the local list.
-        assert!(app.config.as_ref().unwrap().split_tunnel.apps.is_empty());
-
-        // Success advances to the re-add step.
-        app.handle_command_result(clear.id, "Clear split tunnel apps", Ok(CommandOutput::Unit));
+        // Add: one RPC, optimistic write lands immediately, no Clear.
+        app.add_split_tunnel_app("C:\\add.exe".to_owned());
         let add = commands.try_recv().expect("SplitTunnelAddApp queued");
         assert!(
             matches!(add.command, Command::SplitTunnelAddApp(ref path) if path == "C:\\add.exe")
         );
-
-        // Failure of the add step rolls it back (no config event in between).
-        app.handle_command_result(
-            add.id,
-            "Add split tunnel app",
-            Err(crate::bridge::SETTINGS_RPC_FAILED_CODE.to_owned()),
-        );
-        assert!(app.config.as_ref().unwrap().split_tunnel.apps.is_empty());
-        assert!(app.account_ui.pending_chain.is_none());
-
-        // Fresh full chain succeeds end to end.
-        app.apply_split_tunnel_apps(vec![
-            nym_vpn_lib_types::SplitApp::new("C:\\a.exe".to_owned()),
-            nym_vpn_lib_types::SplitApp::new("C:\\b.exe".to_owned()),
-        ]);
-        let clear = commands.try_recv().expect("SplitTunnelClear queued");
-        app.handle_command_result(clear.id, "Clear split tunnel apps", Ok(CommandOutput::Unit));
-        let add_a = commands.try_recv().expect("first add queued");
-        app.handle_command_result(add_a.id, "Add split tunnel app", Ok(CommandOutput::Unit));
-        let add_b = commands.try_recv().expect("second add queued");
-        app.handle_command_result(add_b.id, "Add split tunnel app", Ok(CommandOutput::Unit));
-        assert!(app.account_ui.pending_chain.is_none());
         assert_eq!(
             app.config
                 .as_ref()
@@ -3836,10 +4007,49 @@ pub(crate) mod tests {
                 .split_tunnel
                 .apps
                 .iter()
-                .map(|app| app.path.clone())
+                .map(|a| a.path.clone())
                 .collect::<Vec<_>>(),
-            vec!["C:\\a.exe".to_owned(), "C:\\b.exe".to_owned()]
+            vec!["C:\\keep.exe".to_owned(), "C:\\add.exe".to_owned()]
         );
+        assert!(app.split_tunnel_apps_busy());
+
+        // Failure rolls back to the previous list.
+        app.handle_command_result(
+            add.id,
+            "Add split tunnel app",
+            Err(crate::bridge::SETTINGS_RPC_FAILED_CODE.to_owned()),
+        );
+        assert_eq!(
+            app.config
+                .as_ref()
+                .unwrap()
+                .split_tunnel
+                .apps
+                .iter()
+                .map(|a| a.path.clone())
+                .collect::<Vec<_>>(),
+            vec!["C:\\keep.exe".to_owned()]
+        );
+        assert!(!app.split_tunnel_apps_busy());
+
+        // Duplicate add is a no-op (no RPC).
+        app.add_split_tunnel_app("C:\\keep.exe".to_owned());
+        assert!(commands.try_recv().is_err());
+
+        // Remove: one RPC, optimistic retain, success keeps it removed.
+        app.remove_split_tunnel_app("C:\\keep.exe".to_owned());
+        let remove = commands.try_recv().expect("SplitTunnelRemoveApp queued");
+        assert!(
+            matches!(remove.command, Command::SplitTunnelRemoveApp(ref path) if path == "C:\\keep.exe")
+        );
+        assert!(app.config.as_ref().unwrap().split_tunnel.apps.is_empty());
+        app.handle_command_result(
+            remove.id,
+            "Remove split tunnel app",
+            Ok(CommandOutput::Unit),
+        );
+        assert!(app.config.as_ref().unwrap().split_tunnel.apps.is_empty());
+        assert!(!app.split_tunnel_apps_busy());
     }
 
     #[test]

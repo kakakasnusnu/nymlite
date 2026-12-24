@@ -35,8 +35,8 @@ use eframe::egui::{
 use nym_vpn_lib_types::{
     AccountControllerErrorStateReason, AccountControllerState, BridgeMode, BridgeTransport,
     CustomDnsSettings, DnsServer, ExitPoint, FrontingMode, GeoExclusionSettings,
-    MixnetTrafficConfig, NymVpnSubscriptionKind, NymVpnSubscriptionStatus, SplitApp,
-    VpnAccountSummary, VpnServiceConfig,
+    MixnetTrafficConfig, NymVpnSubscriptionKind, NymVpnSubscriptionStatus, VpnAccountSummary,
+    VpnServiceConfig,
 };
 
 use crate::app::{ChainKind, NoticeKind, NymLiteApp};
@@ -262,10 +262,11 @@ pub struct MixnetDraft {
     pub(crate) revision: u64,
 }
 
-/// Draft state of the split tunnel app list.
+/// Split tunnel input state. The app list itself is rendered from the
+/// authoritative config and add/remove apply immediately (single RPCs), so
+/// the only draft state is the "add app path" input buffer.
 #[derive(Debug, Clone, Default)]
 pub struct SplitDraft {
-    pub apps: Vec<String>,
     /// Input buffer for the "add app path" field.
     pub new_app: String,
     pub(crate) dirty: bool,
@@ -295,6 +296,8 @@ pub struct SettingsUiState {
     pub mixnet_error: Option<String>,
     pub split_draft: Option<SplitDraft>,
     pub split_error: Option<String>,
+    /// Cached split-tunnel app thumbnails by executable path.
+    pub split_icons: crate::widgets::app_icon::AppIconCache,
     pub geo_draft: Option<GeoDraft>,
     pub geo_error: Option<String>,
 }
@@ -312,6 +315,7 @@ impl Default for SettingsUiState {
             mixnet_error: None,
             split_draft: None,
             split_error: None,
+            split_icons: crate::widgets::app_icon::AppIconCache::default(),
             geo_draft: None,
             geo_error: None,
         }
@@ -388,12 +392,6 @@ pub(crate) fn finish_chain(app: &mut NymLiteApp, kind: ChainKind) {
             }
             ui.mixnet_error = None;
         }
-        ChainKind::SplitTunnel => {
-            if let Some(draft) = &mut ui.split_draft {
-                draft.dirty = false;
-            }
-            ui.split_error = None;
-        }
         ChainKind::GeoExclusion => {
             if let Some(draft) = &mut ui.geo_draft {
                 draft.dirty = false;
@@ -436,14 +434,8 @@ fn opt_to_text(value: Option<impl std::fmt::Display>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
 
-fn split_draft_from_config(config: &VpnServiceConfig, revision: u64) -> SplitDraft {
+fn split_draft_from_config(_config: &VpnServiceConfig, revision: u64) -> SplitDraft {
     SplitDraft {
-        apps: config
-            .split_tunnel
-            .apps
-            .iter()
-            .map(|app| app.path.clone())
-            .collect(),
         new_app: String::new(),
         dirty: false,
         revision,
@@ -477,6 +469,8 @@ struct Snapshot {
     advanced_open: bool,
     /// Cached `is_split_tunnel_supported` (`None` while unknown).
     split_supported: Option<bool>,
+    /// True while a split tunnel app add/remove RPC is in flight.
+    split_busy: bool,
     /// Kind of the in-flight ordered apply chain, if any (disables the
     /// matching Apply button).
     chain: Option<ChainKind>,
@@ -513,9 +507,7 @@ enum Action {
     ApplyMixnet(MixnetTrafficConfig),
     RevertMixnet,
     AddSplitApp,
-    RemoveSplitApp(usize),
-    ApplySplit(Vec<SplitApp>),
-    RevertSplit,
+    RemoveSplitApp(String),
     ApplyGeo(GeoExclusionSettings),
     RevertGeo,
     RefreshAccount,
@@ -559,6 +551,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
         launch_with_windows: crate::shell::launch_on_startup(),
         advanced_open: app.account_ui.settings_ui.advanced_open,
         split_supported: app.account_ui.split_tunnel_supported,
+        split_busy: app.split_tunnel_apps_busy(),
         chain: app.pending_chain_kind(),
         config_revision,
     };
@@ -588,7 +581,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                     |ui| {
                         ui.set_width(grid_w);
                         let ui_state = &mut app.account_ui.settings_ui;
-                        page_head(ui);
+                        // No page title: the top bar already labels this tab.
                         connection_card(ui, grid_w, &snapshot, &mut actions);
                         ui.add_space(18.0);
                         startup_card(ui, grid_w, &snapshot, &mut actions);
@@ -669,26 +662,30 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                 ui.mixnet_error = None;
             }
             Action::AddSplitApp => {
-                if let Some(draft) = &mut app.account_ui.settings_ui.split_draft {
-                    let path = draft.new_app.trim().to_owned();
-                    if !path.is_empty() && !draft.apps.iter().any(|existing| existing == &path) {
-                        draft.apps.push(path);
-                        draft.dirty = true;
-                    }
-                    draft.new_app = String::new();
-                }
-            }
-            Action::RemoveSplitApp(index) => {
-                if let Some(draft) = &mut app.account_ui.settings_ui.split_draft {
-                    draft.apps.remove(index);
-                    draft.dirty = true;
-                }
-            }
-            Action::ApplySplit(apps) => app.apply_split_tunnel_apps(apps),
-            Action::RevertSplit => {
                 let ui = &mut app.account_ui.settings_ui;
-                ui.split_draft = Some(split_draft_from_config(&snapshot.config, config_revision));
-                ui.split_error = None;
+                if let Some(draft) = &mut ui.split_draft {
+                    let existing: Vec<String> = snapshot
+                        .config
+                        .split_tunnel
+                        .apps
+                        .iter()
+                        .map(|a| a.path.clone())
+                        .collect();
+                    match validate_new_split_app(&draft.new_app, &existing) {
+                        Ok(path) => {
+                            draft.new_app = String::new();
+                            draft.dirty = false;
+                            ui.split_error = None;
+                            app.add_split_tunnel_app(path);
+                        }
+                        Err(text) => {
+                            ui.split_error = Some(text);
+                        }
+                    }
+                }
+            }
+            Action::RemoveSplitApp(path) => {
+                app.remove_split_tunnel_app(path);
             }
             Action::ApplyGeo(settings) => app.apply_geo_exclusion(settings),
             Action::RevertGeo => {
@@ -743,7 +740,7 @@ fn render_unavailable(ctx: &egui::Context) {
                         .layout(Layout::top_down(Align::Min)),
                     |ui| {
                         ui.set_width(grid_w);
-                        page_head(ui);
+                        // No page title: the top bar already labels this tab.
                         badges::banner(
                             ui,
                             BannerKind::Warn,
@@ -762,22 +759,6 @@ fn widget_scroll(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         .id_salt("settings-scroll")
         .auto_shrink([false, false])
         .show(ui, add);
-}
-
-fn page_head(ui: &mut Ui) {
-    ui.label(
-        RichText::new("Settings")
-            .size(theme::FONT_PAGE_TITLE)
-            .strong()
-            .color(theme::TEXT),
-    );
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new("Connection behaviour, defaults and account.")
-            .size(theme::FONT_BODY)
-            .color(theme::TEXT_DIM),
-    );
-    ui.add_space(18.0);
 }
 
 fn card(ui: &mut Ui, title: &str, width: f32, add: impl FnOnce(&mut Ui)) {
@@ -913,7 +894,7 @@ fn segmented_width(ui: &Ui, options: &[&str]) -> f32 {
 }
 
 fn small_btn_width(ui: &Ui, label: &str) -> f32 {
-    widgets::text_width(ui.painter(), label, theme::font(12.5)) + 26.0
+    widgets::text_width(ui.painter(), label, theme::font_semibold(12.5)) + 26.0
 }
 
 fn connection_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<Action>) {
@@ -1284,13 +1265,9 @@ fn field_row(
                 row_label(ui, title);
                 row_desc(ui, desc);
             });
-            ui.allocate_ui_with_layout(
-                vec2(control_w, 0.0),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    add_control(ui);
-                },
-            );
+            ui.allocate_ui_with_layout(vec2(control_w, 0.0), Layout::top_down(Align::Max), |ui| {
+                add_control(ui);
+            });
         });
     });
 }
@@ -1567,11 +1544,17 @@ fn split_tunnel_card(
     actions: &mut Vec<Action>,
 ) {
     let config = &snapshot.config;
+    let busy = snapshot.split_busy;
+    let app_paths: Vec<String> = config
+        .split_tunnel
+        .apps
+        .iter()
+        .map(|app| app.path.clone())
+        .collect();
     card(ui, "Split tunneling", width, |ui| {
         let Some(draft) = ui_state.split_draft.as_mut() else {
             return;
         };
-        let busy = snapshot.chain == Some(ChainKind::SplitTunnel);
 
         row(
             ui,
@@ -1579,7 +1562,7 @@ fn split_tunnel_card(
             40.0,
             |ui| {
                 row_label(ui, "Split tunneling");
-                row_desc(ui, "Let listed applications bypass the VPN tunnel.");
+                row_desc(ui, "Applications apply immediately when added or removed.");
             },
             |ui| {
                 if let Some(value) = toggle_control(
@@ -1593,27 +1576,51 @@ fn split_tunnel_card(
             },
         );
 
-        for index in 0..draft.apps.len() {
-            let path = draft.apps[index].clone();
-            block(ui, width, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&path)
-                                .size(12.5)
-                                .monospace()
-                                .color(theme::TEXT_2),
-                        )
-                        .selectable(true)
-                        .wrap(),
-                    );
-                    let remove = buttons::small_button(ui, "Remove", ButtonStyle::Ghost);
-                    if remove.clicked() {
-                        actions.push(Action::RemoveSplitApp(index));
-                    }
-                });
-            });
+        // App rows: thumbnail + name/path on the left, Remove right-aligned
+        // in the same column as the toggle above and the Add app button.
+        let remove_w = small_btn_width(ui, "Remove");
+        for path in &app_paths {
+            let clean = path.trim().trim_matches('"').to_owned();
+            let name = std::path::Path::new(&clean)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| clean.clone());
+            let path = path.clone();
+            row(
+                ui,
+                width,
+                remove_w,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                        ui_state
+                            .split_icons
+                            .paint(ui.ctx(), ui.painter(), rect, &clean);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(RichText::new(&name).size(13.0).strong().color(theme::TEXT));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&path)
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(theme::TEXT_DIM),
+                                )
+                                .selectable(true)
+                                .truncate(),
+                            );
+                        });
+                    });
+                },
+                |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if buttons::small_button(ui, "Remove", ButtonStyle::Ghost).clicked() {
+                            actions.push(Action::RemoveSplitApp(path.clone()));
+                        }
+                    });
+                },
+            );
         }
 
         let input_w = 190.0_f32;
@@ -1625,7 +1632,9 @@ fn split_tunnel_card(
             "Full path to an executable that should bypass the tunnel.",
             input_w + 8.0 + add_w,
             |ui| {
-                ui.horizontal(|ui| {
+                // Force left-to-right: field_row's right-aligned column
+                // otherwise flips this row's children (button before input).
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let input = inputs::text_input(
                         ui,
@@ -1636,31 +1645,20 @@ fn split_tunnel_card(
                     if input.changed() {
                         draft.dirty = true;
                     }
-                    if buttons::small_button(ui, "Add app", ButtonStyle::Secondary).clicked() {
-                        actions.push(Action::AddSplitApp);
-                    }
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if buttons::small_button(ui, "Add app", ButtonStyle::Secondary).clicked() {
+                            actions.push(Action::AddSplitApp);
+                        }
+                    });
                 });
             },
         );
 
-        let split_error = ui_state.split_error.clone();
-        apply_row(
-            ui,
-            width,
-            split_error.as_deref(),
-            draft.dirty,
-            busy,
-            "Apply list",
-            Action::RevertSplit,
-            || match build_split_apps(draft) {
-                Ok(apps) => Some(Action::ApplySplit(apps)),
-                Err(text) => {
-                    ui_state.split_error = Some(text);
-                    None
-                }
-            },
-            actions,
-        );
+        if let Some(text) = ui_state.split_error.clone() {
+            block(ui, width, |ui| {
+                ui.label(RichText::new(text).size(12.5).color(theme::DANGER));
+            });
+        }
     });
 }
 
@@ -1688,7 +1686,9 @@ fn advanced_card(
             snapshot.advanced_open,
         );
         painter.text(
-            pos2(header_rect.left() + 24.0, header_rect.center().y),
+            // Aligned with the row labels below (CARD_PAD_X inset), chevron
+            // sits in the left margin gutter.
+            pos2(header_rect.left() + CARD_PAD_X, header_rect.center().y),
             egui::Align2::LEFT_CENTER,
             "Advanced network settings",
             theme::font(13.5),
@@ -2381,19 +2381,20 @@ fn build_mixnet_config(draft: &MixnetDraft) -> Result<MixnetTrafficConfig, Strin
     })
 }
 
-/// Builds the split tunnel app list from the draft (dedup, no empty paths).
-fn build_split_apps(draft: &SplitDraft) -> Result<Vec<SplitApp>, String> {
-    let mut apps = Vec::new();
-    for path in &draft.apps {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return Err("Remove empty app paths before applying.".to_owned());
-        }
-        if !apps.iter().any(|app: &SplitApp| app.path == trimmed) {
-            apps.push(SplitApp::new(trimmed.to_owned()));
-        }
+/// Validates a new split tunnel app path (trimmed, non-empty, not already
+/// listed — Windows paths compare case-insensitively).
+fn validate_new_split_app(text: &str, existing: &[String]) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Enter the full path to an application first.".to_owned());
     }
-    Ok(apps)
+    if existing
+        .iter()
+        .any(|path| path.eq_ignore_ascii_case(trimmed))
+    {
+        return Err("That application is already in the list.".to_owned());
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Builds the geo exclusion settings from the draft (port + country codes).
@@ -3051,13 +3052,13 @@ mod tests {
         };
         assert!(build_geo_settings(&bad).is_err());
 
-        let split = SplitDraft {
-            apps: vec![" C:\\app.exe ".to_owned(), "C:\\app.exe".to_owned()],
-            ..SplitDraft::default()
-        };
-        let apps = build_split_apps(&split).unwrap();
-        assert_eq!(apps.len(), 1);
-        assert_eq!(apps[0].path, "C:\\app.exe");
+        let existing = vec!["C:\\other.exe".to_owned()];
+        assert_eq!(
+            validate_new_split_app(" C:\\app.exe ", &existing).unwrap(),
+            "C:\\app.exe"
+        );
+        assert!(validate_new_split_app("  ", &existing).is_err());
+        assert!(validate_new_split_app("c:\\OTHER.exe", &existing).is_err());
     }
 
     #[test]

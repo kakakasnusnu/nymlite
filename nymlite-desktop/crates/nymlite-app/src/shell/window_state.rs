@@ -247,8 +247,12 @@ pub fn clamp_window_state(state: WindowState, monitors: &[MonitorArea]) -> Windo
     }
 }
 
-/// Centers the default logical size on the primary monitor, converted to
-/// physical pixels at that monitor's DPI.
+/// Optimal startup geometry: sized to the primary monitor's work area
+/// (about 72% of its width and 82% of its height, clamped to the legacy
+/// logical min/max at that monitor's DPI) and centered on it. Frame insets
+/// (~16x39 logical px) plus an 8-logical-px margin per side are accounted
+/// for, so the outer window never overflows the work area; on a work area
+/// smaller than the legacy minimum the window shrinks to fit instead.
 pub fn default_window_state(monitors: &[MonitorArea]) -> WindowState {
     let mut state = WindowState::default_centered();
     if let Some(monitor) = monitors
@@ -259,10 +263,20 @@ pub fn default_window_state(monitors: &[MonitorArea]) -> WindowState {
     {
         let scale = monitor.scale();
         let (min_w, min_h, max_w, max_h) = size_bounds(scale);
-        state.width = (((DEFAULT_WIDTH as f32) * scale).round() as i32).clamp(min_w, max_w);
-        state.height = (((DEFAULT_HEIGHT as f32) * scale).round() as i32).clamp(min_h, max_h);
-        state.x = monitor.x + (monitor.width - state.width).max(0) / 2;
-        state.y = monitor.y + (monitor.height - state.height).max(0) / 2;
+        let frame_w = (16.0 * scale).round() as i32;
+        let frame_h = (39.0 * scale).round() as i32;
+        let margin_w = (8.0 * scale).round() as i32;
+        let margin_h = (8.0 * scale).round() as i32;
+        let avail_w = (monitor.width - frame_w - 2 * margin_w).max(1);
+        let avail_h = (monitor.height - frame_h - 2 * margin_h).max(1);
+        let preferred_w = ((monitor.width as f32 * 0.72).round() as i32).clamp(min_w, max_w);
+        let preferred_h = ((monitor.height as f32 * 0.82).round() as i32).clamp(min_h, max_h);
+        state.width = preferred_w.min(avail_w);
+        state.height = preferred_h.min(avail_h);
+        let outer_w = state.width + frame_w;
+        let outer_h = state.height + frame_h;
+        state.x = monitor.x + (monitor.width - outer_w).max(0) / 2;
+        state.y = monitor.y + (monitor.height - outer_h).max(0) / 2;
     }
     state
 }
@@ -661,21 +675,18 @@ mod tests {
             (MIN_WIDTH * 2, MIN_HEIGHT * 2)
         );
 
+        // Optimal size: ~72% x ~82% of the 1920x1040 primary work area,
+        // centered accounting for the ~16x39 frame.
         let default = default_window_state(&monitors);
-        assert_eq!(
-            (default.width, default.height),
-            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
-        );
-        assert_eq!(default.x, (1920 - DEFAULT_WIDTH) / 2);
-        assert_eq!(default.y, (1040 - DEFAULT_HEIGHT) / 2);
+        assert_eq!((default.width, default.height), (1382, 853));
+        assert_eq!(default.x, (1920 - (1382 + 16)) / 2);
+        assert_eq!(default.y, (1040 - (853 + 39)) / 2);
 
         let only_high_dpi = [monitor_dpi(0, 0, 3840, 2160, 192, true)];
         let default = default_window_state(&only_high_dpi);
-        assert_eq!(
-            (default.width, default.height),
-            (DEFAULT_WIDTH * 2, DEFAULT_HEIGHT * 2)
-        );
-        assert_eq!(default.x, (3840 - DEFAULT_WIDTH * 2) / 2);
+        assert_eq!((default.width, default.height), (2765, 1771));
+        assert_eq!(default.x, (3840 - (2765 + 32)) / 2);
+        assert_eq!(default.y, (2160 - (1771 + 78)) / 2);
     }
 
     #[test]
@@ -781,11 +792,11 @@ mod tests {
         // Legacy minimum size is enforced even when the work area is smaller.
         assert_eq!((centered.width, centered.height), (MIN_WIDTH, MIN_HEIGHT));
 
+        // Work area smaller than the legacy minimum: shrink to fit with an
+        // 8px margin around the frame instead of overflowing.
         let default = default_window_state(&monitors);
-        assert_eq!(default.width, DEFAULT_WIDTH);
-        assert_eq!(default.height, DEFAULT_HEIGHT);
-        assert_eq!(default.x, 0); // 800 wide primary, window wider -> anchored left
-        assert_eq!(default.y, 0);
+        assert_eq!((default.width, default.height), (768, 545));
+        assert_eq!((default.x, default.y), (8, 8));
     }
 
     #[test]

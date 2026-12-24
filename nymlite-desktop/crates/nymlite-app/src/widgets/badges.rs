@@ -48,7 +48,7 @@ pub fn paint_badge(
     font_size: f32,
     padding_x: f32,
 ) -> Rect {
-    let font = theme::font(font_size);
+    let font = theme::font_semibold(font_size);
     let text_w = text_width(painter, text, font.clone());
     let width = text_w + padding_x * 2.0;
     let rect = Rect::from_min_size(top_left, vec2(width, height));
@@ -60,12 +60,12 @@ pub fn paint_badge(
 
 /// Public size helper for layout code that needs to place route meta badges.
 pub fn badge_width(painter: &Painter, text: &str, font_size: f32, padding_x: f32) -> f32 {
-    text_width(painter, text, theme::font(font_size)) + padding_x * 2.0
+    text_width(painter, text, theme::font_semibold(font_size)) + padding_x * 2.0
 }
 
 /// Inline `.badge` widget (height 21, padding 8, 11px bold).
 pub fn badge(ui: &mut Ui, text: &str, tone: BadgeTone) -> Response {
-    let font = theme::font(11.0);
+    let font = theme::font_semibold(11.0);
     let width = text_width(ui.painter(), text, font) + 16.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, 21.0), Sense::hover());
     paint_badge(ui.painter(), rect.min, text, tone, 21.0, 11.0, 8.0);
@@ -74,7 +74,7 @@ pub fn badge(ui: &mut Ui, text: &str, tone: BadgeTone) -> Response {
 
 /// `.count-chip` (height 20, padding 7, 11.5px).
 pub fn count_chip(ui: &mut Ui, text: &str, tone: BadgeTone, icon: Option<Icon>) -> Response {
-    let font = theme::font(11.5);
+    let font = theme::font_semibold(11.5);
     let text_w = text_width(ui.painter(), text, font.clone());
     let icon_w = if icon.is_some() { 11.0 + 4.0 } else { 0.0 };
     let width = text_w + icon_w + 14.0;
@@ -94,7 +94,7 @@ pub fn count_chip(ui: &mut Ui, text: &str, tone: BadgeTone, icon: Option<Icon>) 
             11.0,
             icon,
             fg,
-            1.2,
+            1.8 * 11.0 / 24.0,
         );
         x += 15.0;
     }
@@ -273,7 +273,7 @@ pub fn paint_error_banner(painter: &Painter, rect: Rect, strong: &str, text: &st
 
     let text_left = rect.left() + 14.0 + 16.0 + 10.0;
     let max_width = (rect.width() - (text_left - rect.left()) - 14.0).max(10.0);
-    let strong_font = theme::font(theme::FONT_BODY);
+    let strong_font = theme::font_bold(theme::FONT_BODY);
     let body_font = theme::font(theme::FONT_BODY);
     let strong_rect = painter.text(
         Pos2::new(text_left, rect.top() + 11.0),
@@ -294,7 +294,7 @@ pub fn paint_error_banner(painter: &Painter, rect: Rect, strong: &str, text: &st
 pub fn error_banner_height(painter: &Painter, width: f32, strong: &str, text: &str) -> f32 {
     let text_left = 14.0 + 16.0 + 10.0;
     let max_width = (width - text_left - 14.0).max(10.0);
-    let strong_font = theme::font(theme::FONT_BODY);
+    let strong_font = theme::font_bold(theme::FONT_BODY);
     let strong_w = truncate_text(painter, strong, strong_font.clone(), max_width);
     let _ = strong_w;
     let strong_height = painter

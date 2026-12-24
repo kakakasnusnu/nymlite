@@ -9,8 +9,11 @@ step 2) and Wave 5.** The native shell now builds as **`NymLite.exe`** (owner
 naming
 decision; the Cargo package/lib target stays `nymlite-app`), with all Phases
 0–5 complete and the pre-cutover polish round merged. Wave 5 gate in this
-worktree: **187/187 unit tests green**, `cargo fmt --check` clean, release build
-produces `C:\ta-nymlite-w6\release\NymLite.exe`. Earlier cutover gate: release
+worktree: **187/187 unit tests green** at that gate; the current main-checkout
+gate (Connect parity + polish + daemon auto-start + declutter/connect-progress
+rounds, see below) is
+**203/203 unit tests green**, `cargo fmt --check` clean, release build
+produces `C:\ta-nymlite\release\NymLite.exe`. Earlier cutover gate: release
 build `C:\ta-nymlite-w5\release\NymLite.exe` (8,911,872 bytes at the
 cutover review-fix commit), and both
 core uniffi checks are green. The shell talks to the system `nym-vpnd` service
@@ -50,24 +53,34 @@ crates/nymlite-app/
   src/screens/                connect.rs, locations.rs, settings.rs,
                               onboarding.rs (all full)
   src/widgets/                reusable widget kit (badges, buttons, inputs,
-                              lists, popovers, segmented, toggles, tooltips)
+                              lists, popovers, segmented, toggles, tooltips,
+                              app_icon (Win32 exe thumbnails for split tunneling))
   src/assets/mod.rs
-  src/assets/world_countries.rs   generated; 174 countries, 9,897 points
+  src/assets/world_countries.rs   generated from Natural Earth 110m (see below)
   src/assets/flags_atlas.png      generated 64x64-tile flag atlas
   src/assets/flags_gen.rs         generated atlas metadata + PNG bytes
-tools/gen-world-rs.mjs        regenerate world_countries.rs from the TS asset
+tools/gen-world-ne.mjs        regenerate world_countries.rs from Natural Earth
+tools/gen-world-rs.mjs        older generator from the legacy TS asset
 tools/gen-flags.py            regenerate flags_atlas.png / flags_gen.rs
 ```
 
 The generated map asset comes from Natural Earth 110m admin-0 countries
-(public domain), projected by `nym-vpn-app/scripts/generate-world-map.mjs`
-(Web Mercator, cropped 84°N..58°S, 1000 units wide). Regenerate with:
+(public domain), Web Mercator, cropped 84°N..72°S (Antarctica included,
+1000 units wide). Regenerate with:
 
 ```powershell
-node tools/gen-world-rs.mjs
+node tools/gen-world-ne.mjs
 ```
 
 ## Build and run
+
+Prerequisites: Windows with an MSVC Rust toolchain (≥ 1.85, edition 2024),
+`protoc` on PATH (proto codegen in `nym-vpn-proto`), and MinGW `windres`
+on PATH or `$WINDRES` set (release builds embed the exe icon and fail
+without it). Build from the repo root checkout — `nymlite-desktop/`
+depends on the sibling `nym-vpn-core/` crates via relative path deps, and
+the first build needs network access for the `nymtech/nym` git
+dependencies. This machine's local setup (optional):
 
 ```powershell
 $env:CARGO_HOME = 'C:\ch'
@@ -450,9 +463,9 @@ Onboarding (`src/screens/onboarding.rs`), ported from legacy `Onboarding.tsx`,
 is shown while the daemon reports `AccountControllerState::LoggedOut`: 24-word
 recovery phrase textarea with `n / 24 words` counter, Add account button with
 spinner, friendly error banner, Ctrl/Cmd+Enter submit, and Create an account /
-Sign in links loaded from `get_account_links` (`"en"` locale). External-link
-launching is a placeholder notice with a `TODO(Phase 5)` hook in
-`open_external`; link fetch failure hides the links like legacy.
+Sign in links loaded from `get_account_links` (`"en"` locale). External links
+open in the system browser via `shell::external::open_external`; link fetch
+failure hides the links like legacy.
 
 Secret handling guarantee:
 
@@ -529,8 +542,8 @@ Build/test in this worktree used `CARGO_HOME='C:\ch'` and
 - Onboarding appears when the daemon has no stored account; word counter and
   "A recovery phrase usually has 24 words." hint track input; Add account is
   disabled while empty/busy; invalid phrases show the friendly error without
-  echoing the phrase; create/sign-in links appear from the daemon and show the
-  Phase 5 placeholder notice when clicked.
+  echoing the phrase; create/sign-in links appear from the daemon and open in
+  the system browser when clicked.
 - About card shows app version, daemon version/network and the GPLv3 blurb.
 
 ## Merged Wave 2 gate results (Phase 3 + Phase 4)
@@ -820,7 +833,7 @@ Phase 5 manual checks (no screenshots; use the release binary):
 
 | Check | Evidence |
 | --- | --- |
-| `cargo tree -p nymlite-app --locked` | 616-line dependency tree; zero matches (case-insensitive) for `tauri`, `webview`, `wry`, or `node`. Direct deps are `earcutr`, `eframe`/`egui` (glow OpenGL), `png`, `raw-window-handle`, `semver`, `tokio`, `tokio-stream`, `windows-sys`, `zeroize`, `nym-vpn-lib-types`, `nym-vpn-proto`. |
+| `cargo tree -p nymlite-app --locked` | 616-line dependency tree; zero matches (case-insensitive) for `tauri`, `webview`, `wry`, or `node`. Direct deps are `earcutr`, `eframe`/`egui` (glow OpenGL), `png`, `raw-window-handle`, `rust_iso3166`, `semver`, `tokio`, `tokio-stream`, `windows-sys`, `zeroize`, `nym-vpn-lib-types`, `nym-vpn-proto`. |
 | Binary string scan (`NymLite.exe`, ASCII + UTF-16) | `WebView2`: 0 / 0; `msedgewebview2`: 0 / 0; `wry`: 0 / 0; `tauri`: 0 / 0; `node.exe`: 0 / 0; `vite`: 0 / 0. (An incidental ASCII `nPM` substring in UI key-name data is not npm tooling; no Node runtime is present.) |
 | PE import table (`objdump -p`) | Only expected Windows/system DLLs: `kernel32.dll`, `ntdll.dll`, `shlwapi.dll`, `shell32.dll`, `user32.dll`, `dwmapi.dll`, `advapi32.dll`, `gdi32.dll`, `ole32.dll`, `bcryptprimitives.dll`, `imm32.dll`, `uxtheme.dll`, `OPENGL32.dll`, API-set `api-ms-win-*` shims, and the MSVC CRT (`VCRUNTIME140.dll`, `api-ms-win-crt-*`). No WebView2 loader, no browser process, no Node/Electron runtime. |
 | Runtime shape | Single self-contained exe (8,915,968 bytes); requires only the system OpenGL/Win32 DLLs + MSVC runtime already present on the machine; daemon/CLI are separate `nym-vpnd.exe`/`nym-vpnc.exe` in `C:\Program Files\NymLite` (not touched). |
@@ -1004,6 +1017,108 @@ visual deltas were found.
 7. Toggle every Privacy row and confirm rollback text on failure (e.g. stop
    the service before toggling) — notices show fixed friendly text only.
 
+## Connect parity, polish and daemon auto-start gate (main checkout)
+
+Implemented in the main checkout against the legacy build
+(`C:\ta\release\NymLite.exe` reference only; `nym-vpn-app/` untouched):
+
+- **Connect parity**: synchronous view (no Connect pan/zoom/animation path or
+  country hover/selection), legacy map frame `min(100% - 32px, 1060px)`
+  (900px cap at ≤720px height), transparent ocean with the graticule painted
+  above country fills, legacy SVG route arc (dashed flow gradient), legacy
+  marker pins, border-box card heights and page glow. Scripted drag+wheel on
+  the Connect map gave 0 differing pixels vs legacy in the map region.
+- **Locations**: wheel zoom matches legacy (`exp(delta * 0.0018)`, clamp
+  [0.5, 2], per-event unit conversion; identical scripted input = 400% on
+  both), zoom HUD paint order (background before buttons), legend/Fit-label
+  ≤720px breakpoints. Drag pan, wheel-at-cursor, double-click zoom (180%),
+  keyboard shortcuts and Fit verified by scripted input + screenshots.
+- **Polish**: system Segoe UI Regular/Semibold/Bold registered at runtime
+  (`theme::install`; graceful fallback in headless tests) and applied at the
+  legacy-weighted sites; icon glyphs corrected to the legacy paths (Refresh,
+  Gear, Globe meridian, Power, Clock, Plus/Minus stroke); new Bolt/Layers
+  entry pills and Home/Server count-chip icons. Screenshot-verified.
+- **Country names**: legacy ISO-3166 long forms via `rust_iso3166`
+  (e.g. "United States of America", "Russian Federation"; XK/KS → Kosovo).
+- **Daemon auto-start on launch** (`bridge.rs`): if the named pipe is
+  unreachable *before this process ever connected* (service inactive at
+  launch), the bridge makes one elevated attempt — non-elevated PowerShell
+  `Start-Process sc.exe -ArgumentList 'start','nym-vpnd' -Verb RunAs -Wait`
+  (UAC) on a blocking thread — then reconnects. It never fires on
+  `AuthDenied` (service up), never re-fires after a mid-session drop, and
+  never stops/restarts the service (`sc start` only). Opt out with
+  `NYMLITE_NO_DAEMON_AUTOSTART=1`. The running-service path was verified live
+  (no prompt, "Service connected"); the down path is unit-tested (decision
+  matrix + command shape). The down path was subsequently live-tested with
+  owner permission (service stopped while disconnected): one UAC prompt,
+  `sc start nym-vpnd` succeeded, app flipped to "Service connected".
+- **Settings/Locations declutter + connect progress**: redundant "Settings"
+  and "Locations" page titles/subtitles removed (top bar already labels the
+  tab); Locations toolbar merged into one row (search + gateway-class
+  segmented + help tip left, chips + Map/List + Entry/Exit right; responsive
+  hiding below 950pt available width); Locations map stage filled with
+  `SURFACE` and stronger rail/stage borders. Split tunneling's Revert/Apply
+  staging removed — Add/Remove now apply immediately via single
+  `SplitTunnelAddApp`/`SplitTunnelRemoveApp` RPCs (optimistic + rollback,
+  never clear+re-add); listed apps show real Win32 thumbnails
+  (`widgets/app_icon.rs`, `SHGetFileInfoW`, quoted daemon paths normalized).
+  Advanced-card rows right-aligned to match split-tunnel toggle/Add-app
+  column. Connect now surfaces daemon progress: stage name, retry try #,
+  selector-fallback flag, and a "Still working…" hint after a stage exceeds
+  30s (`nodes::connecting_sub`, 100ms repaint while Connecting; no elapsed
+  timer while connecting — the session timer starts at full connection from
+  the daemon's `connected_at`), plus a 7-segment bar under the sub-line
+  shown only while Connecting (small segments, no labels; completed/
+  current/upcoming in three tones, current pulsing). Both the bar and the
+  sub-line text show the same paced stage
+  (`nodes::paced_progress_stage_index`, ~0.8s per stage, capped at the
+  daemon's actual stage via `nodes::progress_state_for_index`), so all
+  seven stage texts actually appear in order (the daemon itself races
+  through stages 1–5 in ~0.1s); the bar reaches the final segment at
+  ~4.8s, shortly before a typical connect completes — and a faster
+  connect simply leaves the schedule behind. A
+  client-side watchdog (`nodes::connect_watchdog_should_fire`, 20s in the
+  final stage on try #1) disconnects and reconnects once per manual connect
+  with a fresh gateway selection instead of waiting out the daemon's ~30s
+  retry timeout; a manual disconnect cancels the cycle. Stage transitions
+  (with per-stage duration and try #) are logged at INFO
+  (`connecting stage: …` in `app::track_connecting`); live timing shows
+  stages 1–5 take ~0.1s, Registering ~1.1s, and the final tunnel-establish
+  handshake the rest of a typical ~7s connect (daemon-side; a ~30s final
+  stage ends in the daemon's own retry on a different gateway).
+  Locations map round: graticule evenly spaced in screen space including
+  equator/prime meridian (`map::graticule_lats`/`graticule_lons`); world
+  regenerated to 72°S incl. Antarctica (`tools/gen-world-ne.mjs`, legacy
+  untouched); panning wraps around the dateline (`MapView::wrap_offsets`,
+  painters draw offset copies, hit-tests normalize x); collapsed regions
+  are per-hop and no longer cleared on hop/country changes, persisted to
+  `%APPDATA%/NymLite/locations-prefs.ini` together with pinned favorite
+  gateways (pin toggle on gateway rows, Favorites section in the rail);
+  Automatic/Random pills toggle off when clicked again while staged; the
+  redundant drag/scroll hint text removed from legend and empty rail.
+  Locations follow-ups: stage glow circle removed, country borders
+  brightened (`theme::COUNTRY_STROKE`), dateline seam stroke segments
+  skipped, rail country-header accent bar replaced by border + tint,
+  Favorites rows unpin via the left pin with load bars on the right and a
+  centered header. Refresh/apply round: Refresh and Locations
+  "Apply & reconnect" now send a daemon `reconnect_tunnel`
+  (`Command::ReconnectTunnel`) when the tunnel is active so the new exit
+  takes effect immediately; all notice toasts auto-dismiss after 5s
+  (`NOTICE_TTL_MS`, `notice_expired`); the 24h exit-rotation history is
+  persisted as `exit_history=CODE:MS` lines in `locations-prefs.ini`
+  (pruned at 24h); the Connect map fills the full stage width (legacy
+  1060px cap dropped) and shares the Locations outline painter (0.9px
+  stroke, `map::ring_visible_segments` seam skipping); rail/Favorites
+  scroll content uses the scroll-viewport width so gateway rows no longer
+  paint past the panel's right border, with trailing bottom padding.
+
+### Gate results
+| Check | Result |
+| --- | --- |
+| `cargo test -p nymlite-app` | 203 passed |
+| `cargo fmt --check` | clean |
+| `cargo build --release` | `C:\ta-nymlite\release\NymLite.exe` produced and launched screenshot-verified |
+
 ## Legacy retirement plan
 
 **Deletion is deferred until the owner's manual sign-off.** This cutover commit
@@ -1055,6 +1170,7 @@ When the owner signs off on the native shell:
 Phases 0–5 and the pre-cutover polish round are complete; the native shell is
 cutover-ready as `NymLite.exe` and the performance sign-off static checks pass.
 Remaining: the owner's manual runtime/rename checks above and sign-off before
-executing the legacy retirement plan. Locations disk persistence (view mode,
-exit-class preference, client region marks) remains intentionally deferred
-beyond Phase 5.
+executing the legacy retirement plan. Locations persistence now covers
+collapsed regions, favorite gateways and the 24h exit-rotation history in
+`%APPDATA%/NymLite/locations-prefs.ini` (see the Locations rounds above);
+view mode / client region marks remain session-only.

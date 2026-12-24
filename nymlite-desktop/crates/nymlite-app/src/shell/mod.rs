@@ -32,7 +32,7 @@ use crate::shell::single_instance::{Claim, SingleInstanceGuard};
 use crate::shell::startup::{StartupErrorAction, StartupMachine, StartupState};
 use crate::shell::tray::{TrayAction, TrayHandle};
 use crate::shell::window_state::{
-    MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, PersistedState, WindowState, clamp_window_state,
+    MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, PersistedState, WindowState,
     close_window_decision, default_window_state, load_persisted, save_persisted,
     validate_window_state,
 };
@@ -378,6 +378,7 @@ impl ShellState {
         // Apply the dark frame before anything can show the window (including
         // the simulated failure error screen).
         native::apply_dark_titlebar(hwnd);
+        tray::set_main_hwnd(hwnd);
 
         if std::env::var_os("NYMLITE_SIMULATE_STARTUP_FAILURE").is_some()
             && !self.simulated_failure_once
@@ -540,6 +541,12 @@ impl ShellState {
                     }
                 }
                 TrayAction::ShowWindow => self.show_window(ctx),
+                TrayAction::HideWindow => {
+                    self.hide_window(ctx);
+                    if let Some(hwnd) = self.main_hwnd {
+                        native::hide_window(hwnd);
+                    }
+                }
                 TrayAction::ShowConnect => {
                     app.screen = Screen::Connect;
                     self.show_window(ctx);
@@ -808,14 +815,16 @@ pub fn run() -> eframe::Result {
     let mut persisted = load_persisted();
     window_state::ensure_dpi_awareness();
     let monitors = window_state::enumerate_monitors_physical();
-    let restored = persisted
-        .window
-        .map(|state| clamp_window_state(state, &monitors));
-    if let Some(geometry) = restored {
-        persisted.window = Some(geometry);
-    }
 
+    // Startup always begins centered on the primary monitor at its optimal
+    // size for the current screen, regardless of the previous session's
+    // placement. A previously maximized window stays maximized.
     let default_geometry = default_window_state(&monitors);
+    let startup_geometry = WindowState {
+        maximized: persisted.window.is_some_and(|state| state.maximized),
+        ..default_geometry
+    };
+    persisted.window = Some(startup_geometry);
     let initial_scale = monitors
         .iter()
         .find(|monitor| monitor.primary)
@@ -833,6 +842,10 @@ pub fn run() -> eframe::Result {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(single_instance::APP_TITLE)
+        .with_position([
+            (default_geometry.x as f32 / initial_scale).max(0.0),
+            (default_geometry.y as f32 / initial_scale).max(0.0),
+        ])
         .with_inner_size([
             (default_geometry.width as f32 / initial_scale).max(1.0),
             (default_geometry.height as f32 / initial_scale).max(1.0),
@@ -844,7 +857,7 @@ pub fn run() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport,
-        centered: restored.is_none(),
+        centered: false,
         persist_window: false,
         ..Default::default()
     };
@@ -1050,7 +1063,9 @@ pub fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::bridge::{Command, DaemonInfo};
-    use crate::shell::window_state::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MonitorArea};
+    use crate::shell::window_state::{
+        DEFAULT_HEIGHT, DEFAULT_WIDTH, MonitorArea, clamp_window_state,
+    };
 
     #[test]
     fn legacy_window_constants_match() {
@@ -1085,11 +1100,11 @@ mod tests {
         assert_eq!(clamped.y, (1040 - MIN_HEIGHT) / 2);
         assert!(clamped.maximized);
 
+        // Startup geometry is the screen-optimal centered size.
         let default = default_window_state(&monitors);
-        assert_eq!(default.width, DEFAULT_WIDTH);
-        assert_eq!(default.height, DEFAULT_HEIGHT);
-        assert_eq!(default.x, (1920 - DEFAULT_WIDTH) / 2);
-        assert_eq!(default.y, (1040 - DEFAULT_HEIGHT) / 2);
+        assert_eq!((default.width, default.height), (1382, 853));
+        assert_eq!(default.x, (1920 - (1382 + 16)) / 2);
+        assert_eq!(default.y, (1040 - (853 + 39)) / 2);
     }
 
     #[test]

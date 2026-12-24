@@ -303,20 +303,27 @@ pub fn country_centroid(gateways: &[Gateway], code: &str) -> Option<(f64, f64)> 
     (count > 0).then(|| (lat / count as f64, lon / count as f64))
 }
 
-/// Built once from the embedded map dataset. The dataset uses long-form names
-/// ("United States of America"); the daemon country list shown in the legacy
-/// UI uses the short form, so `US` is overridden.
+/// Legacy country naming (`nym-vpn-app/src-tauri/src/country.rs`): ISO 3166
+/// alpha-2 long names via `rust_iso3166` ("United States of America"), with
+/// XK/KS special-cased to Kosovo. The embedded map dataset is only a fallback
+/// for codes ISO 3166-1 does not cover (e.g. Somaliland "-99").
 static COUNTRY_NAMES: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
-    let mut names = HashMap::with_capacity(COUNTRIES.len() + 1);
+    let mut names = HashMap::with_capacity(COUNTRIES.len());
     for country in COUNTRIES {
         names.insert(country.code.to_ascii_uppercase(), country.name);
     }
-    names.insert("US".to_owned(), "United States");
     names
 });
 
 pub fn country_name(code: &str) -> String {
     let upper = code.to_ascii_uppercase();
+    // XK (and its alias KS) is Kosovo — not in ISO 3166-1 but widely accepted.
+    if upper == "XK" || upper == "KS" {
+        return "Kosovo".to_owned();
+    }
+    if let Some(country) = rust_iso3166::from_alpha2(&upper) {
+        return country.name.to_owned();
+    }
     COUNTRY_NAMES
         .get(&upper)
         .map(|name| (*name).to_owned())
@@ -622,6 +629,133 @@ pub fn progress_label_opt(state: Option<EstablishConnectionState>) -> &'static s
         Some(state) => progress_label(state),
         None => "Setting up a secure route…",
     }
+}
+
+/// Number of daemon establish stages shown by the Connect progress bar.
+pub const PROGRESS_STAGE_COUNT: usize = 7;
+
+/// Inverse of [`progress_stage_index`]: the stage at a zero-based position
+/// in the establish sequence (clamped to the final stage).
+pub fn progress_state_for_index(index: usize) -> EstablishConnectionState {
+    match index {
+        0 => EstablishConnectionState::ResolvingApiAddresses,
+        1 => EstablishConnectionState::AwaitingAccountReadiness,
+        2 => EstablishConnectionState::AwaitingCredentialsAvailability,
+        3 => EstablishConnectionState::RefreshingGateways,
+        4 => EstablishConnectionState::SelectingGateways,
+        5 => EstablishConnectionState::RegisteringWithGateways,
+        _ => EstablishConnectionState::ConnectingTunnel,
+    }
+}
+
+/// Zero-based position of a stage in the establish sequence (for the
+/// segmented progress bar). Retries can move this backwards.
+pub fn progress_stage_index(state: EstablishConnectionState) -> usize {
+    match state {
+        EstablishConnectionState::ResolvingApiAddresses => 0,
+        EstablishConnectionState::AwaitingAccountReadiness => 1,
+        EstablishConnectionState::AwaitingCredentialsAvailability => 2,
+        EstablishConnectionState::RefreshingGateways => 3,
+        EstablishConnectionState::SelectingGateways => 4,
+        EstablishConnectionState::RegisteringWithGateways => 5,
+        EstablishConnectionState::ConnectingTunnel => 6,
+    }
+}
+
+/// Richer connecting detail carried by `TunnelState::Connecting`: the current
+/// establish stage, daemon retry attempt, and selector fallback flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectingInfo {
+    pub state: EstablishConnectionState,
+    pub retry_attempt: u32,
+    pub entry_fallback: bool,
+    pub exit_fallback: bool,
+}
+
+impl ConnectingInfo {
+    pub fn any_fallback(&self) -> bool {
+        self.entry_fallback || self.exit_fallback
+    }
+}
+
+pub fn connecting_info(tunnel: Option<&TunnelState>) -> Option<ConnectingInfo> {
+    match tunnel {
+        Some(TunnelState::Connecting {
+            retry_attempt,
+            state,
+            selector_fallback_state,
+            ..
+        }) => Some(ConnectingInfo {
+            state: *state,
+            retry_attempt: *retry_attempt,
+            entry_fallback: selector_fallback_state.entry_fallback,
+            exit_fallback: selector_fallback_state.exit_fallback,
+        }),
+        _ => None,
+    }
+}
+
+/// Stage duration after which the sub-line calls out that work is still
+/// ongoing (the elapsed timer alone can look frozen otherwise).
+pub const CONNECTING_STUCK_HINT_MS: i64 = 30_000;
+
+/// Final-stage dwell after which the client-side connect watchdog restarts
+/// the connection (once per manual connect). The daemon's own final-stage
+/// timeout before it retries on a different gateway is ~30s; restarting at
+/// 20s cuts the worst hangs roughly in half.
+pub const CONNECT_WATCHDOG_FINAL_STAGE_MS: i64 = 20_000;
+
+/// Whether the connect watchdog should restart a hung first-try connection:
+/// only in the final stage, only once, and never while a bridge command is
+/// still in flight.
+pub fn connect_watchdog_should_fire(
+    state: EstablishConnectionState,
+    retry_attempt: u32,
+    stage_elapsed_ms: i64,
+    already_fired: bool,
+    busy_connect: bool,
+) -> bool {
+    !already_fired
+        && !busy_connect
+        && retry_attempt <= 1
+        && state == EstablishConnectionState::ConnectingTunnel
+        && stage_elapsed_ms >= CONNECT_WATCHDOG_FINAL_STAGE_MS
+}
+
+/// Minimum dwell per progress segment (~0.8s): both the segment bar and the
+/// sub-line text step through all seven stages about a second apart instead
+/// of jumping straight to the last, so every stage's text is actually seen
+/// and reaching the final stage shortly precedes completion. The display
+/// never leads the daemon's actual stage, and a connect that finishes early
+/// simply leaves the schedule behind (Connected has no bar/text).
+pub const PROGRESS_SEGMENT_MIN_MS: i64 = 800;
+
+/// Stage index the progress UI should show: actual stage capped by elapsed
+/// connecting time at one segment per [`PROGRESS_SEGMENT_MIN_MS`]. Retries
+/// moving backwards still move the display backwards.
+pub fn paced_progress_stage_index(state: EstablishConnectionState, elapsed_ms: i64) -> usize {
+    let paced = (elapsed_ms.max(0) / PROGRESS_SEGMENT_MIN_MS) as usize;
+    progress_stage_index(state).min(paced)
+}
+
+/// Sub-line while connecting: the displayed stage label (paced through all
+/// seven stages by the caller via [`paced_progress_stage_index`], so each
+/// text dwells ~0.8s instead of flashing past), daemon try count (when
+/// retrying), fallback note, and a "still working" hint once one stage has
+/// been running at least `CONNECTING_STUCK_HINT_MS`. Elapsed connecting time
+/// is not shown; the session timer only starts once fully connected.
+pub fn connecting_sub(info: ConnectingInfo, stage_elapsed_ms: i64) -> String {
+    let mut text = progress_label(info.state).to_owned();
+    if info.retry_attempt > 1 {
+        text.push_str(&format!(" · try #{}", info.retry_attempt));
+    }
+    if info.any_fallback() {
+        text.push_str(" · using fallback gateway");
+    }
+    if stage_elapsed_ms >= CONNECTING_STUCK_HINT_MS {
+        text.push_str(" · Still working…");
+    }
+    text
 }
 
 /// Legacy `Connect.tsx` power/status text for the tunnel state.
@@ -1642,7 +1776,7 @@ mod tests {
             },
             &gws,
         );
-        assert_eq!(country.title, "United States");
+        assert_eq!(country.title, "United States of America");
         assert_eq!(country.detail, "2 gateways");
         assert_eq!(country.country_code.as_deref(), Some("US"));
 
@@ -1658,7 +1792,7 @@ mod tests {
             &gws,
         );
         assert_eq!(region.kind, NodeKind::Region);
-        assert_eq!(region.detail, "United States · Kansas");
+        assert_eq!(region.detail, "United States of America · Kansas");
     }
 
     #[test]
@@ -1809,6 +1943,132 @@ mod tests {
     }
 
     #[test]
+    fn connecting_sub_shows_stage_try_elapsed_fallback_and_stuck_hint() {
+        let info = ConnectingInfo {
+            state: EstablishConnectionState::SelectingGateways,
+            retry_attempt: 1,
+            entry_fallback: false,
+            exit_fallback: false,
+        };
+        // No elapsed timer while connecting (it starts on full connection).
+        assert_eq!(connecting_sub(info, 5_000), "Selecting gateways…");
+        let retrying = ConnectingInfo {
+            retry_attempt: 3,
+            exit_fallback: true,
+            ..info
+        };
+        assert_eq!(
+            connecting_sub(retrying, 31_000),
+            "Selecting gateways… · try #3 · using fallback gateway · Still working…"
+        );
+        // Just under the threshold: no hint.
+        assert!(!connecting_sub(info, 29_999).contains("Still working"));
+        assert!(connecting_sub(info, 30_000).contains("Still working"));
+    }
+
+    #[test]
+    fn progress_stage_index_covers_all_seven_stages_in_order() {
+        let stages = [
+            EstablishConnectionState::ResolvingApiAddresses,
+            EstablishConnectionState::AwaitingAccountReadiness,
+            EstablishConnectionState::AwaitingCredentialsAvailability,
+            EstablishConnectionState::RefreshingGateways,
+            EstablishConnectionState::SelectingGateways,
+            EstablishConnectionState::RegisteringWithGateways,
+            EstablishConnectionState::ConnectingTunnel,
+        ];
+        assert_eq!(stages.len(), PROGRESS_STAGE_COUNT);
+        for (index, stage) in stages.iter().enumerate() {
+            assert_eq!(progress_stage_index(*stage), index);
+            assert_eq!(progress_state_for_index(index), *stage);
+            assert!(!progress_label(*stage).is_empty());
+        }
+        assert_eq!(
+            progress_state_for_index(usize::MAX),
+            EstablishConnectionState::ConnectingTunnel
+        );
+    }
+
+    #[test]
+    fn connect_watchdog_fires_once_in_final_stage_after_threshold() {
+        use EstablishConnectionState::ConnectingTunnel as Last;
+        let threshold = CONNECT_WATCHDOG_FINAL_STAGE_MS;
+        assert!(!connect_watchdog_should_fire(
+            Last,
+            1,
+            threshold - 1,
+            false,
+            false
+        ));
+        assert!(connect_watchdog_should_fire(
+            Last, 1, threshold, false, false
+        ));
+        // Only the final stage, only on the first try, only once, never busy.
+        assert!(!connect_watchdog_should_fire(
+            EstablishConnectionState::SelectingGateways,
+            1,
+            threshold * 3,
+            false,
+            false
+        ));
+        assert!(!connect_watchdog_should_fire(
+            Last,
+            2,
+            threshold * 3,
+            false,
+            false
+        ));
+        assert!(!connect_watchdog_should_fire(
+            Last,
+            1,
+            threshold * 3,
+            true,
+            false
+        ));
+        assert!(!connect_watchdog_should_fire(
+            Last,
+            1,
+            threshold * 3,
+            false,
+            true
+        ));
+        assert!(connect_watchdog_should_fire(
+            Last, 0, threshold, false, false
+        ));
+    }
+
+    #[test]
+    fn paced_progress_index_dwells_about_a_second_per_segment() {
+        use EstablishConnectionState::ConnectingTunnel as Last;
+        // Daemon already at the final stage: bar dwells ~800ms per segment
+        // instead of jumping straight there, reaching the last at ~4.8s.
+        assert_eq!(paced_progress_stage_index(Last, 0), 0);
+        assert_eq!(
+            paced_progress_stage_index(Last, PROGRESS_SEGMENT_MIN_MS - 1),
+            0
+        );
+        assert_eq!(paced_progress_stage_index(Last, PROGRESS_SEGMENT_MIN_MS), 1);
+        assert_eq!(
+            paced_progress_stage_index(Last, PROGRESS_SEGMENT_MIN_MS * 3),
+            3
+        );
+        assert_eq!(
+            paced_progress_stage_index(
+                Last,
+                PROGRESS_SEGMENT_MIN_MS * (PROGRESS_STAGE_COUNT as i64 - 1)
+            ),
+            PROGRESS_STAGE_COUNT - 1
+        );
+        // Never ahead of the daemon's actual stage.
+        assert_eq!(
+            paced_progress_stage_index(EstablishConnectionState::SelectingGateways, 60_000),
+            4
+        );
+        // Negative elapsed clamps to the first segment.
+        assert_eq!(paced_progress_stage_index(Last, -5_000), 0);
+    }
+
+    #[test]
     fn power_sub_matches_legacy() {
         assert_eq!(
             power_sub(
@@ -1906,12 +2166,12 @@ mod tests {
         );
         let configured = describe_route(Some(&view), None);
         assert_eq!(configured.code.as_deref(), Some("US"));
-        assert_eq!(configured.title, "United States");
+        assert_eq!(configured.title, "United States of America");
         assert_eq!(configured.detail, "1 gateway");
 
         let actual = describe_route(Some(&view), Some(&gws[0]));
         assert_eq!(actual.code.as_deref(), Some("US"));
-        assert_eq!(actual.title, "United States, Kansas");
+        assert_eq!(actual.title, "United States of America, Kansas");
         assert_eq!(actual.detail, "Glyph");
 
         let loading = describe_route(None, None);
@@ -2423,7 +2683,10 @@ mod tests {
                 &gateway_view,
                 None
             ),
-            ("Glyph".to_owned(), "Kansas, United States".to_owned())
+            (
+                "Glyph".to_owned(),
+                "Kansas, United States of America".to_owned()
+            )
         );
         let region_view = resolve_location(
             &LocationNode::Region {
@@ -2444,7 +2707,10 @@ mod tests {
                 &region_view,
                 Some(&native_region)
             ),
-            ("United States — Kansas".to_owned(), "US state".to_owned())
+            (
+                "United States of America — Kansas".to_owned(),
+                "US state".to_owned()
+            )
         );
         let client_region = RegionDraft {
             country_code: "DE".into(),

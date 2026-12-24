@@ -39,28 +39,70 @@ use crate::widgets::{
     buttons, segmented, tooltips,
 };
 
+const CARD_BORDER: f32 = 1.0;
 const CARD_PAD_X: f32 = 18.0;
 const CARD_PAD_TOP: f32 = 16.0;
 const CARD_PAD_BOTTOM: f32 = 14.0;
+const CSS_LINE_HEIGHT: f32 = 1.45;
 const HEAD_H: f32 = 24.0;
 const SUB_GAP: f32 = 2.0;
 const SUB_H: f32 = 18.0;
+const STAGE_BAR_GAP: f32 = 6.0;
+const STAGE_BAR_H: f32 = 4.0;
+const STAGE_SEG_W: f32 = 16.0;
+const STAGE_SEG_GAP: f32 = 4.0;
 const ROUTE_MARGIN: f32 = 12.0;
-const ROUTE_CARD_H: f32 = 86.0;
+const ROUTE_SIDE_BORDER: f32 = 1.0;
+const ROUTE_PAD_X: f32 = 14.0;
+const ROUTE_PAD_TOP: f32 = 11.0;
+const ROUTE_PAD_BOTTOM: f32 = 12.0;
+const ROUTE_GAP: f32 = 3.0;
+const ROUTE_KICKER_FONT: f32 = 11.0;
+const ROUTE_KICKER_H: f32 = ROUTE_KICKER_FONT * CSS_LINE_HEIGHT;
+const ROUTE_MAIN_H: f32 = theme::FONT_ROUTE_MAIN * CSS_LINE_HEIGHT;
+const ROUTE_META_H: f32 = 21.0;
 const CTA_MARGIN: f32 = 12.0;
 const CTA_H: f32 = 46.0;
 const MODE_MARGIN: f32 = 12.0;
 const MODE_RULE_AND_PAD: f32 = 12.0; // 1px border + 11px padding-top
 const ERROR_MARGIN: f32 = 10.0;
 const ERROR_STRONG: &str = "Could not establish the tunnel.";
-/// Gap kept around each marker centre: the dashed route starts and ends
-/// outside the pin's halo, so no isolated leading dash reads as a stray stem
-/// between the marker and its circle.
-const ROUTE_MARKER_CLEARANCE: f32 = 12.0;
-const CONNECT_MAP_ID: &str = "connect-map";
+
+const ROUTE_DASH_ON: f32 = 2.0;
+const ROUTE_DASH_PERIOD: f32 = 8.0;
+const ROUTE_FLOW_DISTANCE: f32 = 16.0;
+const ROUTE_FLOW_SECONDS: f64 = 1.1;
+const ROUTE_STROKE_W: f32 = 2.0;
+
+const MARKER_HIT_SIZE: f32 = 30.0;
+const MARKER_PIN_RADIUS: f32 = 7.0;
+const MARKER_BORDER_W: f32 = 2.5;
+const MARKER_RING: f32 = 5.0;
+const MARKER_GLOW_BLUR: u8 = 20;
+const MARKER_GHOST_RING: f32 = 3.0;
+const MARKER_HOVER_SCALE: f32 = 1.18;
+
+const MAP_HINT_PAD_X: f32 = 12.0;
+const MAP_HINT_PAD_Y: f32 = 4.0;
+const MAP_HINT_BORDER: f32 = 1.0;
+const MAP_HINT_FONT: f32 = 12.0;
+const MAP_HINT_H: f32 =
+    MAP_HINT_FONT * CSS_LINE_HEIGHT + MAP_HINT_PAD_Y * 2.0 + MAP_HINT_BORDER * 2.0;
 const MAP_HINT: &str =
     "Pick an entry and exit location — or connect and the map will show the route chosen for you.";
 const MODE_OPTIONS: [&str; 2] = ["WireGuard", "Mixnet"];
+
+/// CSS auto height of `.route-side` (border-box).
+fn route_card_height() -> f32 {
+    ROUTE_SIDE_BORDER * 2.0
+        + ROUTE_PAD_TOP
+        + ROUTE_KICKER_H
+        + ROUTE_GAP
+        + ROUTE_MAIN_H
+        + ROUTE_GAP
+        + ROUTE_META_H
+        + ROUTE_PAD_BOTTOM
+}
 
 /// Owned snapshot of everything the Connect card needs, taken before the UI
 /// closures borrow `app` mutably for map interaction and commands.
@@ -68,6 +110,9 @@ struct Snapshot {
     mode: VpnMode,
     kind: TunnelKind,
     progress: Option<EstablishConnectionState>,
+    connecting: Option<nodes::ConnectingInfo>,
+    connecting_elapsed_ms: i64,
+    connecting_stage_elapsed_ms: i64,
     connected_at_ms: Option<i64>,
     exit_endpoint: Option<String>,
     entry: RouteDisplay,
@@ -141,6 +186,16 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
         Some(TunnelState::Connecting { state, .. }) => Some(*state),
         _ => None,
     };
+    let connecting = nodes::connecting_info(app.tunnel.as_ref());
+    let now_ms = NymLiteApp::now_ms();
+    let connecting_elapsed_ms = app
+        .connecting_since_ms
+        .map(|since| (now_ms - since).max(0))
+        .unwrap_or(0);
+    let connecting_stage_elapsed_ms = app
+        .connecting_stage_since_ms
+        .map(|since| (now_ms - since).max(0))
+        .unwrap_or(0);
     let error = match app.tunnel.as_ref() {
         Some(TunnelState::Error(reason)) => Some(status::describe_tunnel_error(reason)),
         _ => app.tunnel_error.clone(),
@@ -150,6 +205,9 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
         mode,
         kind,
         progress,
+        connecting,
+        connecting_elapsed_ms,
+        connecting_stage_elapsed_ms,
         connected_at_ms: live.connected_at_ms,
         exit_endpoint: live.exit_endpoint,
         entry,
@@ -165,6 +223,7 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
 }
 
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
+    app.track_connecting();
     let Some(snap) = take_snapshot(app) else {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG))
@@ -172,9 +231,9 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         return;
     };
 
-    // Route key: when entry/exit markers change, frame them like the legacy
-    // connect map. The Connect map is static (no manual pan/zoom); Locations
-    // owns those interactions.
+    // Route key: when entry/exit markers change, frame them exactly like the
+    // legacy Connect map. The view is computed synchronously with no pan/zoom
+    // and no animation; the Connect map is a static, auto-framed stage.
     let route_key: RouteKey = (
         snap.entry_marker.as_ref().map(|m| (m.lat, m.lon, m.ghost)),
         snap.exit_marker.as_ref().map(|m| (m.lat, m.lon, m.ghost)),
@@ -185,12 +244,13 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         .map(|m| map::project(m.lat as f32, m.lon as f32))
         .collect();
     let target_view = view_for_points(&marker_points);
-    if app.connect_route_key != Some(route_key) {
-        app.connect_route_key = Some(route_key);
-        let from = app.connect_view.unwrap_or_else(MapView::full);
-        app.animate_connect_to(from, target_view, now);
-    }
-    let view = app.connect_view.unwrap_or(target_view);
+    app.connect_route_key = Some(route_key);
+    app.connect_view = Some(target_view);
+    let view = target_view;
+    // The legacy Connect map has no country hover/selection; clear any state
+    // left over from the Locations map so no tooltip or highlight leaks in.
+    app.hovered = None;
+    app.selected = None;
 
     let mut picked_hop: Option<Hop> = None;
     let mut picked_mode: Option<VpnMode> = None;
@@ -203,33 +263,44 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             let painter = ui.painter().clone();
             painter.rect_filled(rect, CornerRadius::ZERO, theme::BG);
 
-            // Subtle legacy page glow behind the map (`styles.css` .main
-            // radial-gradient: 900px 420px at 50% -10%, fading to transparent).
-            paint_page_glow(
-                &painter,
-                pos2(rect.center().x, rect.top() - 90.0),
-                540.0,
-                Color32::from_rgba_unmultiplied(20, 231, 111, 14),
-            );
+            // Subtle legacy page glow behind the map
+            // (styles.css `.main` radial-gradient: 900px 420px at 50% -10%,
+            // rgba(20, 231, 111, 0.055), fades to transparent at 70%).
+            paint_page_glow(&painter, rect);
 
             // ── card geometry (needed before the map stage) ────────────────
             let seg_options: [&str; 2] = MODE_OPTIONS;
             let seg_size = segmented::segmented_size(&painter, &seg_options);
             let card_w = ((rect.width() - 48.0).max(0.0)).min(theme::CONNECT_CARD_WIDTH);
-            let content_w = (card_w - CARD_PAD_X * 2.0).max(0.0);
+            let content_w = (card_w - CARD_BORDER * 2.0 - CARD_PAD_X * 2.0).max(0.0);
             let error_h = snap
                 .error
                 .as_deref()
                 .map(|text| badges::error_banner_height(&painter, content_w, ERROR_STRONG, text))
                 .unwrap_or(0.0);
+            let route_card_h = route_card_height();
+            // Segmented establish-progress bar sits under the sub-line only
+            // while connecting; reserve its height dynamically so other
+            // states keep the legacy card height.
+            let stage_bar_index = match (snap.kind, snap.connecting) {
+                (TunnelKind::Connecting, Some(info)) => Some(nodes::paced_progress_stage_index(
+                    info.state,
+                    snap.connecting_elapsed_ms,
+                )),
+                _ => None,
+            };
             let mut content_h = HEAD_H + SUB_GAP + SUB_H;
+            if stage_bar_index.is_some() {
+                content_h += STAGE_BAR_GAP + STAGE_BAR_H;
+            }
             if snap.error.is_some() {
                 content_h += ERROR_MARGIN + error_h;
             }
-            content_h += ROUTE_MARGIN + ROUTE_CARD_H;
+            content_h += ROUTE_MARGIN + route_card_h;
             content_h += CTA_MARGIN + CTA_H;
             content_h += MODE_MARGIN + MODE_RULE_AND_PAD + seg_size.y;
-            let card_h = CARD_PAD_TOP + content_h + CARD_PAD_BOTTOM;
+            // CSS border-box: the 1px card border is inside card_w/card_h.
+            let card_h = CARD_BORDER * 2.0 + CARD_PAD_TOP + content_h + CARD_PAD_BOTTOM;
             let card_bottom = rect.bottom() - 20.0;
             let card_top = card_bottom - card_h;
             let card_rect = Rect::from_min_size(
@@ -238,21 +309,14 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             );
 
             // ── map stage ──────────────────────────────────────────────────
-            let stage_bottom = (card_top + 10.0).max(rect.top());
-            let stage_h = (stage_bottom - rect.top()).max(0.0);
-            let max_w = (rect.width() - 32.0)
-                .max(0.0)
-                .min(theme::CONNECT_MAP_MAX_WIDTH);
-            let max_h = (stage_h - 4.0).max(0.0);
-            let mut map_w = max_w;
-            let mut map_h = map_w / map::map_aspect();
-            if map_h > max_h && map_h > 0.0 {
-                map_h = max_h;
-                map_w = map_h * map::map_aspect();
-            }
-            let map_center = pos2(rect.center().x, rect.top() + 4.0 + max_h * 0.5);
-            let map_rect = Rect::from_center_size(map_center, vec2(map_w, map_h));
-            let map_ok = map_rect.width() > 1.0 && map_rect.height() > 1.0;
+            // Legacy `.connect-stage` fills the space above the dock and clips
+            // an oversized `.connect-map` frame: width min(100% - 32px, 1060),
+            // aspect ratio from the map, centered vertically in the stage.
+            // It is NOT shrunk to fit the stage height.
+            let (stage_rect, map_rect) =
+                connect_stage_and_map(rect, card_top, ctx.screen_rect().height());
+            let map_ok =
+                map_rect.width() > 1.0 && map_rect.height() > 1.0 && stage_rect.height() > 0.0;
 
             // Baseline marker positions for hit-testing and painting.
             let (entry_pos, exit_pos) = markers_screen_points(
@@ -261,63 +325,16 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 snap.entry_marker.as_ref(),
                 snap.exit_marker.as_ref(),
             );
-            let pointer_near_marker = |pos: Pos2| {
-                let near = |m: Option<Pos2>| m.is_some_and(|p| p.distance(pos) <= 18.0);
-                near(entry_pos) || near(exit_pos)
-            };
+            let stage_painter = painter.with_clip_rect(stage_rect);
 
-            let map_response = if map_ok {
-                Some(ui.interact(map_rect, Id::new(CONNECT_MAP_ID), connect_map_sense()))
-            } else {
-                None
-            };
-
-            // Hover + click (country selection) use the frame's base view.
-            let pointer = ui.input(|i| i.pointer.hover_pos());
-            let map_hovered = map_response.as_ref().is_some_and(|r| r.hovered())
-                && pointer.is_some_and(|p| !card_rect.contains(p));
-            app.hovered = if map_ok && map_hovered {
-                pointer.and_then(|pos| {
-                    if pointer_near_marker(pos) {
-                        None
-                    } else {
-                        let fit = view.fit(map_rect);
-                        app.world.country_at(fit.to_map(pos, view, map_rect))
-                    }
-                })
-            } else {
-                None
-            };
-            if app.hovered.is_some() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-
-            if map_ok
-                && let Some(resp) = map_response.as_ref()
-                && resp.clicked()
-                && !ptr_primary_dragged(ui)
-                && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
-                && !pointer_near_marker(pos)
-            {
-                let fit = view.fit(map_rect);
-                app.selected = app.world.country_at(fit.to_map(pos, view, map_rect));
-            }
-
-            // Escape clears the country selection. Pan, zoom, double-click,
-            // +/-/0 and arrow shortcuts are intentionally absent here: the
-            // Connect map only auto-frames the entry/exit route.
-            if ctx.memory(|m| m.focused().is_none())
-                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            {
-                app.selected = None;
-            }
-
-            // Draw the world, route arc and markers.
+            // Draw the world, route arc and markers. The Connect map is the
+            // legacy static WorldMap: no country hover/selection and no map
+            // gestures; only the marker buttons are interactive.
             if map_ok {
-                app.paint_world(&painter, map_rect, view, app.hovered, app.selected, true);
+                app.paint_world(&stage_painter, map_rect, view, None, None, true);
                 if let (Some(from), Some(to)) = (entry_pos, exit_pos) {
                     paint_route_arc(
-                        &painter,
+                        &stage_painter,
                         from,
                         to,
                         map_rect,
@@ -326,12 +343,19 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                     );
                 }
                 if let (Some(marker), Some(pos)) = (snap.entry_marker.as_ref(), entry_pos) {
-                    if paint_marker(ui, &painter, pos, Hop::Entry, marker.ghost) {
+                    if paint_marker(
+                        ui,
+                        &stage_painter,
+                        stage_rect,
+                        pos,
+                        Hop::Entry,
+                        marker.ghost,
+                    ) {
                         picked_hop = Some(Hop::Entry);
                     }
                 }
                 if let (Some(marker), Some(pos)) = (snap.exit_marker.as_ref(), exit_pos) {
-                    if paint_marker(ui, &painter, pos, Hop::Exit, marker.ghost) {
+                    if paint_marker(ui, &stage_painter, stage_rect, pos, Hop::Exit, marker.ghost) {
                         picked_hop = Some(Hop::Exit);
                     }
                 }
@@ -339,7 +363,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
 
             // Map hint pill when neither marker is available.
             if entry_pos.is_none() && exit_pos.is_none() {
-                paint_map_hint(&painter, rect, stage_bottom);
+                paint_map_hint(&painter, rect, stage_rect.bottom());
             }
 
             // ── dock card ──────────────────────────────────────────────────
@@ -360,14 +384,15 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 StrokeKind::Inside,
             );
 
-            let content_left = card_rect.left() + CARD_PAD_X;
-            let content_right = card_rect.right() - CARD_PAD_X;
+            // CSS border-box: position content inside the 1px border + padding.
+            let content_left = card_rect.left() + CARD_BORDER + CARD_PAD_X;
+            let content_right = card_rect.right() - CARD_BORDER - CARD_PAD_X;
 
             // State head: dot + label (+ live timer).
-            let mut y = card_rect.top() + CARD_PAD_TOP;
+            let mut y = card_rect.top() + CARD_BORDER + CARD_PAD_TOP;
             let head_center_y = y + HEAD_H * 0.5;
             let now_ms = NymLiteApp::now_ms();
-            let state_font = theme::font(theme::FONT_CONNECT_STATE);
+            let state_font = theme::font_semibold(theme::FONT_CONNECT_STATE);
             let label = nodes::power_label(snap.kind);
             let label_w = widgets::text_width(&painter, label, state_font.clone());
             let timer = if snap.kind == TunnelKind::Connected {
@@ -436,12 +461,29 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
 
             // Sub status line.
             y += SUB_GAP;
-            let sub = nodes::power_sub(
-                snap.kind,
-                snap.mode,
-                snap.progress,
-                snap.exit_endpoint.as_deref(),
-            );
+            let sub = match (snap.kind, snap.connecting) {
+                (TunnelKind::Connecting, Some(info)) => {
+                    // Text and bar show the same paced stage so every one of
+                    // the seven stage texts actually appears (~0.8s each);
+                    // try/fallback still come from the actual daemon state.
+                    let shown_state = stage_bar_index
+                        .map(nodes::progress_state_for_index)
+                        .unwrap_or(info.state);
+                    nodes::connecting_sub(
+                        nodes::ConnectingInfo {
+                            state: shown_state,
+                            ..info
+                        },
+                        snap.connecting_stage_elapsed_ms,
+                    )
+                }
+                _ => nodes::power_sub(
+                    snap.kind,
+                    snap.mode,
+                    snap.progress,
+                    snap.exit_endpoint.as_deref(),
+                ),
+            };
             let sub_color = if snap.kind == TunnelKind::Connected {
                 theme::ACCENT_STRONG
             } else {
@@ -457,6 +499,39 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             );
             y += SUB_H;
 
+            // Segmented establish-progress bar (v7 style): small segments,
+            // no labels. Bar and sub-line text share the paced stage index,
+            // dwelling ~0.8s per stage and never leading the actual stage,
+            // so reaching the last segment shortly precedes Connected.
+            if let Some(current) = stage_bar_index {
+                y += STAGE_BAR_GAP;
+                let count = nodes::PROGRESS_STAGE_COUNT as f32;
+                let bar_w = count * STAGE_SEG_W + (count - 1.0) * STAGE_SEG_GAP;
+                let mut seg_x = card_rect.center().x - bar_w * 0.5;
+                // The current segment pulses so a long final stage still
+                // reads as active work rather than a stuck bar.
+                let pulse = (0.65 + 0.35 * (now * 2.5).sin()) as f32;
+                let current_color = theme::ACCENT_STRONG.gamma_multiply(pulse);
+                for index in 0..nodes::PROGRESS_STAGE_COUNT {
+                    let color = if index < current {
+                        theme::ACCENT
+                    } else if index == current {
+                        current_color
+                    } else {
+                        theme::LINE_STRONG
+                    };
+                    painter.rect(
+                        Rect::from_min_size(pos2(seg_x, y), vec2(STAGE_SEG_W, STAGE_BAR_H)),
+                        CornerRadius::same(2),
+                        color,
+                        Stroke::NONE,
+                        StrokeKind::Inside,
+                    );
+                    seg_x += STAGE_SEG_W + STAGE_SEG_GAP;
+                }
+                y += STAGE_BAR_H;
+            }
+
             // Error banner.
             if let Some(error) = snap.error.as_deref() {
                 y += ERROR_MARGIN;
@@ -470,13 +545,13 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             let gap = 8.0;
             let join_w = 30.0;
             let side_w = ((content_w - join_w - gap * 2.0) * 0.5).max(0.0);
-            let entry_rect = Rect::from_min_size(pos2(content_left, y), vec2(side_w, ROUTE_CARD_H));
+            let entry_rect = Rect::from_min_size(pos2(content_left, y), vec2(side_w, route_card_h));
             let join_rect = Rect::from_min_size(
                 pos2(entry_rect.right() + gap, y),
-                vec2(join_w, ROUTE_CARD_H),
+                vec2(join_w, route_card_h),
             );
             let exit_rect =
-                Rect::from_min_size(pos2(join_rect.right() + gap, y), vec2(side_w, ROUTE_CARD_H));
+                Rect::from_min_size(pos2(join_rect.right() + gap, y), vec2(side_w, route_card_h));
 
             let flags = app.flags.as_ref();
             let entry_meta = RouteMeta {
@@ -520,7 +595,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             ) {
                 picked_hop = Some(Hop::Exit);
             }
-            y += ROUTE_CARD_H;
+            y += route_card_h;
 
             // Connect / Disconnect action.
             y += CTA_MARGIN;
@@ -581,69 +656,94 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         app.open_locations(hop);
     }
 
-    // Keepalive repaint policy: while connected the session timer (and the
-    // live arc dash phase) tick once per wall-clock second. No other steady
-    // repaint happens on this screen; the busy spinner ticks at ~20 fps only
-    // while a connect/disconnect command is in flight.
+    // Keepalive repaint policy: while connected the session timer ticks and
+    // the live route-arc dash phase flows (CSS 1.1s / -16 offset), so request
+    // a bounded ~30 fps repaint only while connected and visible. Disconnected
+    // idle stays event-driven; the busy spinner ticks at ~20 fps only while a
+    // connect/disconnect command is in flight.
     if snap.kind == TunnelKind::Connected {
-        let ms = NymLiteApp::now_ms();
-        let wait = (1000 - ms.rem_euclid(1000)).max(1) as u64;
-        ctx.request_repaint_after(Duration::from_millis(wait));
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+    // While connecting, tick so the elapsed timer, stage changes and the
+    // pulsing dot keep moving (a frozen line reads as "stuck").
+    if snap.kind == TunnelKind::Connecting {
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
     if app.busy_connect {
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
 
-/// The Connect map surface only accepts clicks (country focus) and hover
-/// (selection/tooltip); pan and zoom input must never be wired here.
-fn connect_map_sense() -> Sense {
-    Sense::click()
-}
-
-/// Soft radial page glow matching the legacy `radial-gradient(...) transparent
-/// 70%` falloff. Painted as a two-ring triangle fan with per-vertex alpha so
-/// the edge fades out instead of banding (a single `circle_filled` showed a
-/// hard rim on the glow).
-fn paint_page_glow(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
-    if radius <= 0.0 {
+/// Soft radial page glow matching legacy
+/// `radial-gradient(900px 420px at 50% -10%, rgba(20,231,111,.055), transparent 70%)`:
+/// an ellipse reaching transparent at 70% of its 900x420 radii.
+fn paint_page_glow(painter: &Painter, rect: Rect) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let segments = 24;
-    let alpha_at = |ring: f32| -> u8 { (color.a() as f32 * (1.0 - ring) * (1.0 - ring)) as u8 };
+    let center = pos2(rect.center().x, rect.top() - rect.height() * 0.10);
+    let rx = 900.0_f32;
+    let ry = 420.0_f32;
+    let fade_end = 0.70_f32;
+    let base = Color32::from_rgba_unmultiplied(20, 231, 111, 14);
+    let segments = 48usize;
+    let rings = 12usize;
+    let vertex = |angle: f32, t: f32| -> egui::epaint::Vertex {
+        let alpha = if t >= fade_end {
+            0.0
+        } else {
+            base.a() as f32 * (1.0 - t / fade_end)
+        };
+        egui::epaint::Vertex {
+            pos: center + vec2(angle.cos() * rx * t, angle.sin() * ry * t),
+            uv: egui::epaint::WHITE_UV,
+            color: Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha as u8),
+        }
+    };
     let mut mesh = egui::Mesh::default();
-    // Center vertex (ring 0, full alpha).
-    mesh.vertices.push(egui::epaint::Vertex {
-        pos: center,
-        uv: egui::epaint::WHITE_UV,
-        color: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha_at(0.0)),
-    });
-    // Two rings at 45% and 100% of the radius, fading to fully transparent.
-    for ring in [0.45_f32, 1.0] {
-        let alpha = alpha_at(ring);
-        for i in 0..segments {
-            let angle = std::f32::consts::TAU * i as f32 / segments as f32;
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: center + vec2(angle.cos() * radius * ring, angle.sin() * radius * ring),
-                uv: egui::epaint::WHITE_UV,
-                color: Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
-            });
+    mesh.vertices.push(vertex(0.0, 0.0));
+    for ring in 1..=rings {
+        let t = ring as f32 / rings as f32;
+        for seg in 0..segments {
+            let angle = seg as f32 / segments as f32 * std::f32::consts::TAU;
+            mesh.vertices.push(vertex(angle, t));
         }
     }
-    for i in 0..segments {
-        let ring1 = 1 + i;
-        let ring1_next = 1 + (i + 1) % segments;
-        let ring2 = 1 + segments + i;
-        let ring2_next = 1 + segments + (i + 1) % segments;
-        mesh.add_triangle(0, ring1, ring1_next);
-        mesh.add_triangle(ring1, ring2_next, ring1_next);
-        mesh.add_triangle(ring1, ring2, ring2_next);
+    for seg in 0..segments {
+        let next = (seg + 1) % segments;
+        let first = 1 + seg as u32;
+        let first_next = 1 + next as u32;
+        mesh.add_triangle(0, first, first_next);
+        for ring in 1..rings {
+            let a = 1 + (ring - 1) as u32 * segments as u32 + seg as u32;
+            let a_next = 1 + (ring - 1) as u32 * segments as u32 + next as u32;
+            let b = 1 + ring as u32 * segments as u32 + seg as u32;
+            let b_next = 1 + ring as u32 * segments as u32 + next as u32;
+            mesh.add_triangle(a, b, b_next);
+            mesh.add_triangle(a, b_next, a_next);
+        }
     }
-    painter.add(mesh);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
-fn ptr_primary_dragged(ui: &Ui) -> bool {
-    ui.input(|i| i.pointer.primary_down() && i.pointer.is_decidedly_dragging())
+/// Legacy Connect geometry: `.connect-stage` is the clip region above the
+/// dock; the map fills the stage width (minus 16px margins each side) with
+/// the map aspect ratio, centered vertically in the stage and clipped (not
+/// shrunk) when it is taller than the stage. The legacy 1060px cap is dropped
+/// so large windows use the full stage instead of leaving dead space at both
+/// sides.
+fn connect_stage_and_map(rect: Rect, card_top: f32, _viewport_h: f32) -> (Rect, Rect) {
+    let stage_bottom = (card_top + 10.0).max(rect.top());
+    let stage_rect = Rect::from_min_max(
+        pos2(rect.left(), rect.top()),
+        pos2(rect.right(), stage_bottom),
+    );
+    let map_w = (rect.width() - 32.0).max(0.0);
+    let map_h = map_w / map::map_aspect();
+    let stage_content_h = (stage_bottom - rect.top() - 4.0).max(0.0);
+    let map_center = pos2(rect.center().x, rect.top() + 4.0 + stage_content_h * 0.5);
+    let map_rect = Rect::from_center_size(map_center, vec2(map_w, map_h));
+    (stage_rect, map_rect)
 }
 
 /// Projects the entry/exit markers into `map_rect` using the legacy
@@ -686,22 +786,13 @@ fn markers_screen_points(
     (entry_pct.map(to_screen), exit_pct.map(to_screen))
 }
 
-/// Builds the dashed route segments between `from` and `to`. The curve is
-/// trimmed by [`ROUTE_MARKER_CLEARANCE`] at both ends and the dash pattern is
-/// anchored to the trimmed arc, so the first/last dash is always a full 2 px
-/// dash well clear of the marker's dot/halo (no isolated leading dash reading
-/// like a stray stem between the marker and its circle).
-fn route_dash_segments(
-    from: Pos2,
-    to: Pos2,
-    map_rect: Rect,
-    live: bool,
-    now: f64,
-) -> Vec<(Pos2, Pos2, f32)> {
+/// Samples the legacy `M x1 y1 Q cx cy x2 y2` route arc in screen space and
+/// returns the points plus cumulative arc lengths.
+fn sample_route_curve(from: Pos2, to: Pos2, map_rect: Rect) -> (Vec<Pos2>, Vec<f32>, f32) {
     let w = map_rect.width();
     let h = map_rect.height();
     if w <= 0.0 || h <= 0.0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new(), 0.0);
     }
     let x1 = (from.x - map_rect.left()) / w * 100.0;
     let y1 = (from.y - map_rect.top()) / h * 100.0;
@@ -716,7 +807,7 @@ fn route_dash_segments(
     );
 
     let approx_len = from.distance(to) * 1.2 + 8.0;
-    let steps = ((approx_len / 1.25) as usize).clamp(24, 240);
+    let steps = ((approx_len / 1.0) as usize).clamp(48, 400);
     let mut pts = Vec::with_capacity(steps + 1);
     for i in 0..=steps {
         let t = i as f32 / steps as f32;
@@ -730,54 +821,120 @@ fn route_dash_segments(
         ));
     }
 
-    // Cumulative arc length along the sampled curve.
     let mut lengths = Vec::with_capacity(pts.len());
-    let mut total = 0.0f32;
     lengths.push(0.0);
+    let mut total = 0.0f32;
     for pair in pts.windows(2) {
         total += pair[0].distance(pair[1]);
         lengths.push(total);
     }
-    let visible_end = total - ROUTE_MARKER_CLEARANCE;
-    if visible_end <= ROUTE_MARKER_CLEARANCE {
+    (pts, lengths, total)
+}
+
+fn point_at_distance(pts: &[Pos2], lengths: &[f32], d: f32) -> Pos2 {
+    if pts.is_empty() {
+        return Pos2::ZERO;
+    }
+    if pts.len() == 1 {
+        return pts[0];
+    }
+    let d = d.clamp(0.0, *lengths.last().unwrap_or(&0.0));
+    let idx = lengths
+        .partition_point(|&l| l < d)
+        .saturating_sub(1)
+        .min(pts.len() - 2);
+    let seg_len = lengths[idx + 1] - lengths[idx];
+    let f = if seg_len > 0.0 {
+        (d - lengths[idx]) / seg_len
+    } else {
+        0.0
+    };
+    pts[idx] + (pts[idx + 1] - pts[idx]) * f
+}
+
+/// Clips the sampled curve to the arc-length interval `[a, b]`, interpolating
+/// exact endpoints so each dash is a complete round-capped stroke.
+fn route_polyline_between(pts: &[Pos2], lengths: &[f32], a: f32, b: f32) -> Vec<Pos2> {
+    let mut points = vec![point_at_distance(pts, lengths, a)];
+    for (i, &len) in lengths
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(lengths.len().saturating_sub(2))
+    {
+        if len > a + 0.01 && len < b - 0.01 {
+            points.push(pts[i]);
+        }
+    }
+    points.push(point_at_distance(pts, lengths, b));
+    points
+}
+
+/// Builds the legacy dashed route arc (`stroke-dasharray: 2 6`,
+/// `stroke-linecap: round`, `opacity: .9`) from marker centre to marker
+/// centre, exactly like the SVG path. Markers are painted on top afterwards,
+/// just as `.map-marker` (z-index 3) covers `.map-route` (z-index 1).
+fn route_dash_polylines(
+    from: Pos2,
+    to: Pos2,
+    map_rect: Rect,
+    live: bool,
+    now: f64,
+) -> Vec<Vec<Pos2>> {
+    let (pts, lengths, total) = sample_route_curve(from, to, map_rect);
+    if total <= 0.0 {
         return Vec::new();
     }
-
-    // CSS route-flow: stroke-dashoffset -16 over 1.1s with a 2/6 dash pattern.
+    // CSS route-flow: stroke-dashoffset goes 0 -> -16 over 1.1s, so the dash
+    // pattern advances by +16 along the path per cycle (period 8).
     let phase = if live {
-        (now / 1.1 * 16.0).rem_euclid(8.0) as f32
+        (now / ROUTE_FLOW_SECONDS * ROUTE_FLOW_DISTANCE as f64).rem_euclid(ROUTE_DASH_PERIOD as f64)
+            as f32
     } else {
         0.0
     };
     let mut dashes = Vec::new();
-    for i in 0..steps {
-        let s0 = lengths[i];
-        let s1 = lengths[i + 1];
-        let mid = (s0 + s1) * 0.5;
-        let rel = mid - ROUTE_MARKER_CLEARANCE - phase;
-        let dash_start = ROUTE_MARKER_CLEARANCE + phase + (rel / 8.0).floor() * 8.0;
-        let dash_end = dash_start + 2.0;
-        if s0 >= ROUTE_MARKER_CLEARANCE
-            && s1 <= visible_end
-            && dash_start >= ROUTE_MARKER_CLEARANCE
-            && dash_end <= visible_end
-            && mid >= dash_start
-            && mid < dash_end
-        {
-            let t = (mid / total).clamp(0.0, 1.0);
-            dashes.push((pts[i], pts[i + 1], t));
+    let last_k = ((total - phase) / ROUTE_DASH_PERIOD).ceil() as i32;
+    for k in -1..=last_k {
+        let start = phase + k as f32 * ROUTE_DASH_PERIOD;
+        let end = start + ROUTE_DASH_ON;
+        let a = start.max(0.0);
+        let b = end.min(total);
+        if b - a > 0.01 {
+            dashes.push(route_polyline_between(&pts, &lengths, a, b));
         }
     }
     dashes
 }
 
 /// Dashed, gradient route arc with the legacy `route-flow` dash animation
-/// while connected.
+/// while connected. Colours follow the legacy `userSpaceOnUse` linear
+/// gradient along the straight entry->exit vector (`#14e76f` -> `#a78bfa`).
 fn paint_route_arc(painter: &Painter, from: Pos2, to: Pos2, map_rect: Rect, live: bool, now: f64) {
-    for (a, b, t) in route_dash_segments(from, to, map_rect, live, now) {
-        let color = gradient_color(t);
-        painter.line_segment([a, b], Stroke::new(2.0_f32, color));
+    for dash in route_dash_polylines(from, to, map_rect, live, now) {
+        let Some(&first) = dash.first() else {
+            continue;
+        };
+        let last = *dash.last().unwrap_or(&first);
+        let mid = first + (last - first) * 0.5;
+        let color = route_gradient_color(from, to, mid);
+        painter.add(egui::Shape::line(dash, Stroke::new(ROUTE_STROKE_W, color)));
+        // SVG `stroke-linecap: round`: 1px end caps for the 2px stroke.
+        let cap = ROUTE_STROKE_W * 0.5;
+        painter.circle_filled(first, cap, color);
+        painter.circle_filled(last, cap, color);
     }
+}
+
+fn route_gradient_color(from: Pos2, to: Pos2, p: Pos2) -> Color32 {
+    let dir = to - from;
+    let len2 = dir.length_sq();
+    let t = if len2 > 1e-6 {
+        ((p - from).dot(dir) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    gradient_color(t)
 }
 
 fn gradient_color(t: f32) -> Color32 {
@@ -796,19 +953,49 @@ fn gradient_color(t: f32) -> Color32 {
     )
 }
 
-/// Paints a clickable entry/exit pin. Returns true when clicked.
-/// Deliberately paints only the marker halo and concentric circle rings: no
-/// pin glyph or connector/stem line is drawn between the icon slot and the
-/// dot (the only line on the Connect map is the entry<->exit route arc).
-fn paint_marker(ui: &Ui, painter: &Painter, center: Pos2, hop: Hop, ghost: bool) -> bool {
-    let rect = Rect::from_center_size(center, vec2(30.0, 30.0));
+/// Soft CSS `box-shadow: 0 0 <blur>px <color>` approximation around a circle
+/// using egui's blurred rounded rect.
+fn paint_circle_glow(painter: &Painter, center: Pos2, diameter: f32, blur: u8, color: Color32) {
+    if diameter <= 0.0 || color.a() == 0 {
+        return;
+    }
+    let rect = Rect::from_center_size(center, vec2(diameter, diameter));
+    let radius = CornerRadius::same((diameter * 0.5).round().clamp(1.0, 255.0) as u8);
+    painter.add(
+        Shadow {
+            offset: [0, 0],
+            blur,
+            spread: 0,
+            color,
+        }
+        .as_shape(rect, radius),
+    );
+}
+
+/// Paints a clickable entry/exit pin matching legacy `.map-marker` /
+/// `.marker-pin`: 14px circle with a 2.5px dark border, a 5px soft ring and
+/// a 20px glow (`box-shadow`), ghost = 0.55 opacity + 3px white ring, hover
+/// scale 1.18. Returns true when clicked.
+fn paint_marker(
+    ui: &Ui,
+    painter: &Painter,
+    stage_rect: Rect,
+    center: Pos2,
+    hop: Hop,
+    ghost: bool,
+) -> bool {
+    let hit = Rect::from_center_size(center, vec2(MARKER_HIT_SIZE, MARKER_HIT_SIZE))
+        .intersect(stage_rect);
+    if hit.width() <= 0.0 || hit.height() <= 0.0 {
+        return false;
+    }
     let response = ui.interact(
-        rect,
+        hit,
         Id::new(("connect-marker", hop.lower())),
         Sense::click(),
     );
     let hovered = response.hovered();
-    let scale = if hovered { 1.18 } else { 1.0 };
+    let scale = if hovered { MARKER_HOVER_SCALE } else { 1.0 };
     let opacity = if ghost { 0.55 } else { 1.0 };
     let (fill, border, (r, g, b)) = match hop {
         Hop::Entry => (theme::ACCENT, theme::PIN_BORDER, (20u8, 231u8, 111u8)),
@@ -818,32 +1005,32 @@ fn paint_marker(ui: &Ui, painter: &Painter, center: Pos2, hop: Hop, ghost: bool)
     let border = border.gamma_multiply(opacity);
 
     if ghost {
+        // Ghost: `box-shadow: 0 0 0 3px rgba(255,255,255,.07)` under the
+        // element's 0.55 opacity.
         painter.circle_filled(
             center,
-            (7.0 + 3.0) * scale,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * opacity) as u8),
+            (MARKER_PIN_RADIUS + MARKER_GHOST_RING) * scale,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (255.0_f32 * 0.07 * 0.55).round() as u8),
         );
     } else {
-        // box-shadow: 0 0 0 5px rgba(color,.16), 0 0 20px rgba(color,.65)
-        painter.circle_filled(
+        // Glow: `0 0 20px rgba(color,.65)` behind the pin.
+        paint_circle_glow(
+            painter,
             center,
-            20.0 * scale,
-            Color32::from_rgba_unmultiplied(r, g, b, (22.0 * opacity) as u8),
+            MARKER_PIN_RADIUS * 2.0 * scale,
+            MARKER_GLOW_BLUR,
+            Color32::from_rgba_unmultiplied(r, g, b, 166),
         );
+        // Ring: `0 0 0 5px rgba(color,.16)` (spread around the border-box).
         painter.circle_filled(
             center,
-            13.5 * scale,
-            Color32::from_rgba_unmultiplied(r, g, b, (46.0 * opacity) as u8),
-        );
-        painter.circle_filled(
-            center,
-            12.0 * scale,
-            Color32::from_rgba_unmultiplied(r, g, b, (41.0 * opacity) as u8),
+            (MARKER_PIN_RADIUS + MARKER_RING) * scale,
+            Color32::from_rgba_unmultiplied(r, g, b, 41),
         );
     }
 
-    let outer = 7.0 * scale;
-    let inner = outer - 2.5 * scale;
+    let outer = MARKER_PIN_RADIUS * scale;
+    let inner = outer - MARKER_BORDER_W * scale;
     painter.circle_filled(center, outer, border);
     painter.circle_filled(center, inner, fill);
 
@@ -868,12 +1055,13 @@ fn paint_marker(ui: &Ui, painter: &Painter, center: Pos2, hop: Hop, ghost: bool)
 }
 
 fn paint_map_hint(painter: &Painter, rect: Rect, stage_bottom: f32) {
-    let font = theme::font(theme::FONT_SM);
+    let font = theme::font(MAP_HINT_FONT);
     let max_w = (rect.width() - 48.0).max(0.0);
-    let text = widgets::truncate_text(painter, MAP_HINT, font.clone(), (max_w - 24.0).max(0.0));
+    let chrome_w = MAP_HINT_PAD_X * 2.0 + MAP_HINT_BORDER * 2.0;
+    let text = widgets::truncate_text(painter, MAP_HINT, font.clone(), (max_w - chrome_w).max(0.0));
     let text_w = widgets::text_width(painter, &text, font.clone());
-    let width = (text_w + 24.0).min(max_w);
-    let height = 24.0;
+    let width = (text_w + chrome_w).min(max_w);
+    let height = MAP_HINT_H;
     let pill = Rect::from_min_size(
         pos2(rect.center().x - width * 0.5, stage_bottom - 4.0 - height),
         vec2(width, height),
@@ -881,8 +1069,8 @@ fn paint_map_hint(painter: &Painter, rect: Rect, stage_bottom: f32) {
     painter.rect(
         pill,
         CornerRadius::same(theme::RADIUS_PILL),
-        Color32::from_rgba_unmultiplied(11, 14, 18, 170),
-        Stroke::new(1.0_f32, theme::LINE),
+        Color32::from_rgba_unmultiplied(11, 14, 18, 153),
+        Stroke::new(MAP_HINT_BORDER, theme::LINE),
         StrokeKind::Inside,
     );
     painter.text(
@@ -930,20 +1118,34 @@ fn paint_route_side(
         StrokeKind::Inside,
     );
 
-    let left = rect.left() + 14.0;
-    let right = rect.right() - 14.0;
+    let left = rect.left() + ROUTE_SIDE_BORDER + ROUTE_PAD_X;
+    let right = rect.right() - ROUTE_SIDE_BORDER - ROUTE_PAD_X;
     let accent = match hop {
         Hop::Entry => theme::ACCENT,
         Hop::Exit => theme::VIOLET,
     };
+    let accent_rgb = match hop {
+        Hop::Entry => (20u8, 231u8, 111u8),
+        Hop::Exit => (167u8, 139u8, 250u8),
+    };
 
-    // Kicker row: hop dot + uppercase label + "Change ›".
-    let kicker_y = rect.top() + 11.0 + 7.5;
+    // Row geometry follows the CSS line boxes (`line-height: 1.45`) inside
+    // the 1px border + padding.
+    let content_top = rect.top() + ROUTE_SIDE_BORDER + ROUTE_PAD_TOP;
+    let kicker_y = content_top + ROUTE_KICKER_H * 0.5;
+    let main_top = content_top + ROUTE_KICKER_H + ROUTE_GAP;
+    let main_y = main_top + ROUTE_MAIN_H * 0.5;
+    let meta_top = main_top + ROUTE_MAIN_H + ROUTE_GAP;
+    let meta_y = meta_top + ROUTE_META_H * 0.5;
+
+    // Kicker row: hop dot (6px + 8px glow) + uppercase label + "Change ›".
     let dot_center = pos2(left + 3.0, kicker_y);
-    painter.circle_filled(
+    paint_circle_glow(
+        painter,
         dot_center,
         6.0,
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46),
+        8,
+        Color32::from_rgba_unmultiplied(accent_rgb.0, accent_rgb.1, accent_rgb.2, 179),
     );
     painter.circle_filled(dot_center, 3.0, accent);
     let kicker = hop.label().to_uppercase();
@@ -951,7 +1153,7 @@ fn paint_route_side(
         pos2(left + 6.0 + 7.0, kicker_y),
         Align2::LEFT_CENTER,
         kicker,
-        theme::font(11.0),
+        theme::font_semibold(ROUTE_KICKER_FONT),
         theme::TEXT_DIM,
     );
     let edit_color = if hovered {
@@ -964,7 +1166,7 @@ fn paint_route_side(
         pos2(chev_left - 1.0, kicker_y),
         Align2::RIGHT_CENTER,
         "Change",
-        theme::font(11.0),
+        theme::font_semibold(ROUTE_KICKER_FONT),
         edit_color,
     );
     paint_icon(
@@ -977,7 +1179,6 @@ fn paint_route_side(
     );
 
     // Main row: flag/globe + truncated title.
-    let main_y = rect.top() + 11.0 + 15.0 + 3.0 + 10.5;
     let icon_left = left;
     let (icon_w, text_left) = match display.code.as_deref() {
         Some(code) => {
@@ -1022,19 +1223,18 @@ fn paint_route_side(
     let title = widgets::truncate_text(
         painter,
         &display.title,
-        theme::font(theme::FONT_ROUTE_MAIN),
+        theme::font_semibold(theme::FONT_ROUTE_MAIN),
         title_max,
     );
     painter.text(
         pos2(text_left, main_y),
         Align2::LEFT_CENTER,
         title,
-        theme::font(theme::FONT_ROUTE_MAIN),
+        theme::font_semibold(theme::FONT_ROUTE_MAIN),
         theme::TEXT,
     );
 
     // Meta row: detail + pinned / class badges.
-    let meta_y = rect.top() + 11.0 + 15.0 + 3.0 + 21.0 + 3.0 + 10.5;
     let mut badges_list: Vec<(&str, BadgeTone)> = Vec::new();
     if let Some(class) = meta.class_badge {
         badges_list.push(class_badge(class));
@@ -1157,66 +1357,106 @@ mod tests {
         let _ = ctx.run(input, |ctx| show(app, ctx, now));
     }
 
-    #[test]
-    fn connect_map_surface_is_click_only() {
-        let sense = connect_map_sense();
-        assert!(sense.senses_click(), "country focus still uses map clicks");
-        assert!(
-            !sense.senses_drag(),
-            "Connect map must not request drag gestures"
-        );
+    fn polyline_length(points: &[Pos2]) -> f32 {
+        points
+            .windows(2)
+            .map(|pair| pair[0].distance(pair[1]))
+            .sum()
     }
 
     #[test]
-    fn route_dashes_clear_marker_halos_but_render_between_markers() {
+    fn connect_map_frame_uses_full_stage_width_and_is_clipped_by_stage() {
+        let rect = Rect::from_min_size(pos2(0.0, 60.0), vec2(1280.0, 740.0));
+        let (stage, map) = connect_stage_and_map(rect, 420.0, 800.0);
+
+        // Width fills the stage minus 32px (legacy 1060px cap dropped); the
+        // frame is not shrunk to fit the stage height (clipped by the stage).
+        assert!((map.width() - 1248.0).abs() < 0.01);
+        assert!((map.height() - 1248.0 / map::map_aspect()).abs() < 0.05);
+        assert!(map.height() > stage.height());
+        assert!((map.center().x - rect.center().x).abs() < 0.01);
+
+        // Vertically centered inside stage content box (padding-top 4px).
+        let content_center = rect.top() + 4.0 + (stage.bottom() - rect.top() - 4.0) * 0.5;
+        assert!((map.center().y - content_center).abs() < 0.01);
+        assert!(
+            (stage.bottom() - 430.0).abs() < 0.01,
+            "stage overlaps dock by 10px"
+        );
+
+        // Narrower window: 32px horizontal stage padding is respected.
+        let narrow = Rect::from_min_size(pos2(0.0, 60.0), vec2(800.0, 740.0));
+        let (_, narrow_map) = connect_stage_and_map(narrow, 380.0, 800.0);
+        assert!((narrow_map.width() - 768.0).abs() < 0.01);
+        assert!((narrow_map.height() - 768.0 / map::map_aspect()).abs() < 0.05);
+
+        // Short viewports use the same full width (no legacy 900px cap).
+        let (_, short_map) = connect_stage_and_map(rect, 420.0, 720.0);
+        assert!((short_map.width() - 1248.0).abs() < 0.01);
+        assert!((short_map.height() - 1248.0 / map::map_aspect()).abs() < 0.05);
+    }
+
+    #[test]
+    fn route_arc_matches_legacy_dash_pattern_and_gradient() {
         let map_rect = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 668.0));
         let from = pos2(250.0, 240.0);
         let to = pos2(780.0, 310.0);
+        let (_, _, total) = sample_route_curve(from, to, map_rect);
+        assert!(total > 400.0);
 
         for &now in &[0.0, 0.17, 0.55, 1.1, 2.73] {
-            let dashes = route_dash_segments(from, to, map_rect, false, now);
+            let dashes = route_dash_polylines(from, to, map_rect, false, now);
             assert!(
                 dashes.len() >= 20,
-                "entry<->exit route arc must still render (got {})",
+                "entry<->exit route arc must render (got {})",
                 dashes.len()
             );
-            for &(a, b, t) in &dashes {
-                assert!(
-                    (0.0..=1.0).contains(&t),
-                    "gradient parameter must stay on the arc"
-                );
-                for p in [a, b] {
-                    assert!(
-                        p.distance(from) >= ROUTE_MARKER_CLEARANCE * 0.9,
-                        "dash point {p:?} too close to the start marker ({:.2}px)",
-                        p.distance(from)
-                    );
-                    assert!(
-                        p.distance(to) >= ROUTE_MARKER_CLEARANCE * 0.9,
-                        "dash point {p:?} too close to the end marker ({:.2}px)",
-                        p.distance(to)
-                    );
-                }
-            }
+            // Starts at the entry marker centre, exactly like the SVG path
+            // (markers are painted on top; there is no clearance gap hack).
+            assert!(dashes[0][0].distance(from) < 0.05);
+            assert!(
+                dashes
+                    .iter()
+                    .all(|dash| polyline_length(dash) <= ROUTE_DASH_ON + 0.15),
+                "each dash is at most 2px of arc"
+            );
+            assert!(
+                dashes.iter().filter(|d| polyline_length(d) > 1.5).count() >= 20,
+                "full-length 2px dashes must be present"
+            );
         }
 
-        // Live dash animation keeps the same clearance as the phase advances.
-        for &now in &[0.0, 0.4, 0.9, 1.6] {
-            for (a, b, _) in route_dash_segments(from, to, map_rect, true, now) {
-                for p in [a, b] {
-                    assert!(p.distance(from) >= ROUTE_MARKER_CLEARANCE * 0.9);
-                    assert!(p.distance(to) >= ROUTE_MARKER_CLEARANCE * 0.9);
-                }
-            }
-        }
-
-        // Overlapping markers have no visible arc span between their halos.
-        let small_map = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
-        let close = route_dash_segments(pos2(50.0, 50.0), pos2(52.0, 50.0), small_map, false, 0.0);
+        // Live phase advances the pattern: a quarter CSS cycle (1.1s / -16)
+        // moves dashes 4px forward; a full cycle repeats the pattern.
+        let idle = route_dash_polylines(from, to, map_rect, false, 0.0);
+        let quarter =
+            route_dash_polylines(from, to, map_rect, true, ROUTE_FLOW_SECONDS as f64 * 0.25);
         assert!(
-            close.is_empty(),
-            "markers inside the clearance should not draw a stray dot/dash"
+            quarter[0][0].distance(from) > 3.5,
+            "live dash pattern must advance along the arc"
         );
+        let full = route_dash_polylines(from, to, map_rect, true, ROUTE_FLOW_SECONDS as f64);
+        assert_eq!(full.len(), idle.len());
+        for (a, b) in full.iter().zip(idle.iter()) {
+            assert!((a[0] - b[0]).length() < 0.05);
+        }
+
+        // Degenerate map rect draws nothing.
+        let empty_map = Rect::from_min_size(Pos2::ZERO, vec2(0.0, 0.0));
+        assert!(route_dash_polylines(from, to, empty_map, false, 0.0).is_empty());
+
+        // Gradient runs along the straight entry->exit vector, matching SVG
+        // userSpaceOnUse (#14e76f at the entry -> #a78bfa at the exit, .9).
+        let start = route_gradient_color(from, to, from);
+        let end = route_gradient_color(from, to, to);
+        assert_eq!(start, Color32::from_rgba_unmultiplied(20, 231, 111, 230));
+        assert_eq!(end, Color32::from_rgba_unmultiplied(167, 139, 250, 230));
+    }
+
+    #[test]
+    fn route_card_height_matches_legacy_css_line_boxes() {
+        // 2px border + 11 + 15.95 + 3 + 22.475 + 3 + 21 + 12 = 90.425px
+        assert!((route_card_height() - 90.425).abs() < 0.05);
     }
 
     #[test]
@@ -1234,6 +1474,8 @@ mod tests {
         let expected = Some(MapView::full());
         assert_eq!(app.connect_view, expected);
         assert!(app.anim.is_none());
+        assert!(app.hovered.is_none());
+        assert!(app.selected.is_none());
 
         // Wheel zoom + all legacy keyboard shortcuts while hovering the map.
         let map_pos = pos2(640.0, 250.0);

@@ -18,6 +18,7 @@ eframe = { version = "0.32", default-features = false, features = [
 egui = "0.32"
 png = "0.18"
 raw-window-handle = "0.6"
+rust_iso3166 = "0.2"
 semver = "1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-stream = "0.1"

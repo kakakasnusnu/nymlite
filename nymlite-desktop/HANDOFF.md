@@ -1,9 +1,12 @@
 # NymLite native desktop — handoff for Hermes orchestration
 
-Updated: 2026-12-21
+Updated: 2026-12-22 (late night)
 Repo: `C:\Users\kiwi\Documents\Default Project`
-Current branch / base commit at handoff: `main` at `7f2a5c1`
-Old OpenCode plan session: `ses_d68f7a27fffd84D3opdNkGZgMd` (do not resume it; it is 1,262 messages and ended in Plan mode with no handoff written)
+Branch / HEAD: `nymlite/native-shell` (post-Wave-5 rounds committed on top of `29ae5e0`)
+Worker model: `opencode-go/deepseek-v4.1-flash#high` for ALL OpenCode build and
+reviewer runs (owner directive). The orchestrator (Hermes) never edits project
+code; it plans, launches OpenCode runs in worktrees, verifies gates, merges, and
+reports.
 
 ## What this project is
 
@@ -12,248 +15,162 @@ NymLite is a Windows-only fork of `nym-vpn-client` (`nym-vpn-v2026.18.1`) with:
 - a patched Rust daemon/core (`nym-vpnd` / `nym-vpn-core`), and
 - a new lightweight native Rust + egui desktop shell under `nymlite-desktop/`.
 
-The legacy Tauri app in `nym-vpn-app/` stays untouched as the fallback and
-visual/behavioural reference until the owner's manual sign-off. The native
-shell cutover to `NymLite.exe` (Wave 4 step 2) is complete; legacy retirement
-is deferred until sign-off — see the Legacy retirement plan in
-`nymlite-desktop/README.md`. Do not remove `nym-vpn-app/` before sign-off.
+The legacy Tauri app in `nym-vpn-app/` stays runnable, untouched, as fallback and
+visual reference. Cutover is COMPLETE (binary is `NymLite.exe`); legacy
+retirement (deleting `nym-vpn-app/`, its CI/build entries, doc updates, legacy
+Run-value cleanup) is DEFERRED until the owner's manual sign-off. The full
+retirement plan is in `nymlite-desktop/README.md` — do not delete anything before
+sign-off.
 
 ## Ground truth files
 
-Read these before changing anything:
+- `nymlite-desktop/README.md` — status, architecture, per-wave gate history,
+  manual verification checklists, retirement plan.
+- `nymlite-desktop/crates/nymlite-app/src/` — the native shell.
+- `NYMLITE.md` — feature/project notes.
+- Legacy UI reference (READ-ONLY): `nym-vpn-app/src/screens/*.tsx`,
+  `nym-vpn-app/src/store/app.ts`, `nym-vpn-app/src/lib/*`,
+  `nym-vpn-app/src/styles.css`, `nym-vpn-app/src-tauri/`.
 
-- `nymlite-desktop/README.md` — status, architecture, gate results, build commands.
-- `nymlite-desktop/crates/nymlite-app/src/` — current native shell.
-- `NYMLITE.md` — feature and project notes.
-- Legacy UI reference: `nym-vpn-app/src/screens/Connect.tsx`, `Locations.tsx`,
-  `Settings.tsx`, `Onboarding.tsx`, `nym-vpn-app/src/store/app.ts`,
-  `nym-vpn-app/src/lib/` (`nodes.ts`, `exit-rotation.ts`, `errors.ts`, `map.ts`),
-  `nym-vpn-app/src/styles.css`, and `nym-vpn-app/src-tauri/` for RPC usage.
+## Status: ALL WAVES COMPLETE AND REVIEWER-SHIPped
 
-## Completed and verified
+Owner has been verifying UI fixes manually by eye; ask the owner to CONFIRM a
+specific fix before treating it as done. No screenshots — the owner verifies.
 
-### Phase 0 — map spike: complete
+### Current gate (post-Wave-5 rounds)
 
-- Workspace `nymlite-desktop/` scaffolded; generated `world_countries.rs`
-  (174 countries, 9,897 vertices, 9,062 triangles).
-- Renderer decided: **eframe 0.32.3 + egui 0.32 with the glow OpenGL backend**.
-  Do not switch to wgpu: it kept a DX12 worker thread at 100% CPU while idle.
-- Gate passed: 164.8 fps sustained pan, zero idle repaints/CPU, 83–102 MB working set,
-  4/4 tests.
+- 203/203 tests green, `cargo fmt --check` clean, release build produces
+  `C:\ta-nymlite\release\NymLite.exe`.
+- Core uniffi checks green (run from `nym-vpn-core/`:
+  `cargo check -p nym-vpn-lib-types --features uniffi-bindings`,
+  `cargo check -p nym-vpn-lib-uniffi`).
+- No `nym-vpn-core` changes since the Phase 4 zeroization work.
 
-### Phase 1 — daemon bridge + live status: complete
+### Commit chain (oldest → newest, all on `nymlite/native-shell`)
 
-- `src/bridge.rs`: background thread + current-thread Tokio runtime;
-  `RpcClient` snapshot (`get_info`, `get_config`, `get_tunnel_state`,
-  `get_account_state`) then `listen_to_events`; reconnect after 2 s or on Retry.
-- `src/status.rs`: legacy status semantics and error text; 8 tests.
-- Top bar live status pill, tooltip, Retry; `build.rs` checks daemon semver against
-  `vpnd_compat.toml` (`>=2026.18.1`).
-- Gate passed: 12/12 tests, live service connected, idle CPU 0 ms, release exe ~6.33 MB.
+| Commit | Wave | Content |
+|---|---|---|
+| `07e9464` | 0–1b | Map spike, daemon bridge, live status, lockdown core patch |
+| `aba1e09` → `1ab48d0` | 1 | Phase 2: module split, command bridge, widget kit, Connect screen + review fixes (refresh wedge, snapshot failure, bridge death, command concurrency, mode rollback) |
+| `ac90816` → `5faa59f` | 2A | Phase 4: Settings + Onboarding, account RPCs, lockdown, auto-connect + 2 fix rounds (phrase zeroization via `ZeroizingStoreAccountRequest`, closed-set account error codes) |
+| `b1fc7ea` → `1fc5948` | 2B | Phase 3: Locations (map/list, staged draft apply, regions) + 2 fix rounds (config_revision rollback guard, apply invariants) |
+| `42a9888` + `cb179db` | 2-int | Integration merge + follow-up (exit-class pref rollback, cross-phase class guard, exit-class logic unified) |
+| `6d27abc` → `586046d` | 3 | Phase 5: Windows shell (tray, autostart, toasts, single instance, https-only links, startup error screen, logger) + review fixes (window show lifecycle, tray gating, quit semantics, physical-px DPI geometry) |
+| `81287b8` | 4-pre | Pre-cutover polish (DPI rescale settle, bounded quit deadline, logger try_lock, hex/octal IPv4 rejection, autostart dual-name compare) |
+| `e94a656` | 4-cut | Cutover: `NymLite.exe` rename (mutex alias covers old+new), autostart writes new name, no-WebView2 confirmation, perf sign-off table, retirement plan |
+| `99083cf` | 4-fix | Cutover review fixes (maximized DPI settle, autostart auto-upgrade of legacy Run values, best-effort quit Disconnect, docs) |
+| `8fae809` | 5 | Wave 5: center-line fix (shared `graticule_lats/lons` helpers, equator + prime meridian removed from both painters), Settings + banner horizontal centering, connect glow gradient, 20 new daemon bridge commands, full settings surface (Two-hop, Custom DNS card w/ 5-server editor, Privacy, Split tunneling w/ clear+re-add chain, collapsed Advanced: netstack/gateway-independence/fronting/transport/mixnet-tuning/geo-exclusion). `min_gateway_vpn_performance` NOT exposed — no proto RPC exists. Friendly error codes: `settings-rpc-failed`, `bridge-transport-disabled`, `dns-too-many-servers`, `dns-empty-server-name` |
+| `29ae5e0` | 5-polish | Stray marker line fix (route dashes cleared marker halos), Connect map made fully STATIC (pan/zoom/double-click/keys removed; Locations keeps pan/zoom), polish pass (buttons/segmented inset highlights, input focus borders, legacy pop shadows, settings margins, top-bar spacing) |
 
-Current shell is still mostly the Phase 0 spike surface:
-- `src/main.rs` is ~32 KB and contains the app, top bar, spike map stage and list.
-- `src/bridge.rs` is currently one-way (daemon → UI). Phase 2 must add a UI → daemon
-  command channel for connect/disconnect/config/node/mode/settings operations.
-- Map and list are spike surfaces, not the product Connect/Locations screens.
-- Top bar status is already built; theme/status helpers exist in `src/theme.rs` and
-  `src/status.rs`.
+### Worktrees under `C:\Users\kiwi\.local\share\opencode\worktree\75c163\`
 
-### Phase 1b / Track B — lockdown core patch: complete and verified live
+`brave-wolf` (P2), `misty-river` (P3), `neon-otter` (P4), `lucky-nebula`
+(integration), `proud-moon` (P5), `cosmic-tiger` (pre-cutover polish),
+`neon-engine` (cutover), `tidy-cabin` (wave 5), `neon-cactus` (wave 5 polish).
+Each has its own `CARGO_TARGET_DIR` (`C:\ta-nymlite-w1` … `w7`);
+`CARGO_HOME=C:\ch` shared. Long runs: `terminal(background=true, notify=true)`;
+if a foreground run dies at 600 s, resume the surviving session with
+`opencode run --auto -s <ses_id>` in the SAME worktree. Briefs longer than a few
+KB must be passed via a file (`$(cat brief.txt)`) — inline heredocs get
+truncated by the shell wrapper (this bit once).
 
-- Core (uncommitted, in working tree):
-  - `lockdown_mode` persisted in config v17 with serde default; migrated as false
-    from v13–v16; exposed in `VpnServiceConfig` and proto field 39.
-  - `SetLockdownMode` RPC in proto, RPC client, `nym-vpnd` command interface, service
-    command; `TunnelSettings.lockdown_mode` + diff field.
-  - State-machine checks: Disconnected / Offline(reconnect=false) / explicit offline
-    disconnect apply blocked firewall policy when lockdown is on; toggling off resets
-    firewall; cold start with persisted lockdown initializes `Blocked(vec![])`;
-    graceful shutdown resets firewall in all desktop states so a service stop does
-    not leave persistent WFP boot-time blocks; ErrorState remains blocked.
-  - CLI escape hatch: `nym-vpnc lockdown get`, `nym-vpnc lockdown set on|off`.
-- Built daemon/CLI and installed in `C:\Program Files\NymLite` (elevated step was
-  done); daemon unit tests 150 passed; live gate 73/73 checks passed.
-- **Native UI does not expose lockdown yet.** That belongs in Phase 4 Settings plus
-  bridge extension.
+## Architecture (current)
 
-### Current uncommitted state (important)
+- `crates/nymlite-app/src/main.rs` — thin entry + shell wiring.
+- `src/app.rs` — app state, router, top bar, map painting (`paint_grid` uses
+  shared `map::graticule_lats/lons`), settings actions (`send_setting`,
+  `bool_setting`, `PendingChain` ordered apply chains with per-step rollback,
+  config-revision guard).
+- `src/bridge.rs` — background thread + current-thread Tokio; UI→daemon command
+  channel: ordered execution (pinned future), 10 s per-RPC timeout, reconnect,
+  `BridgeExitGuard`, error sanitization (closed-set friendly codes, raw daemon/
+  transport text never reaches traces/events/notices), `SessionClient` trait +
+  `FakeClient` test double. Commands: Connect/Disconnect, SetMode, Set entry/exit
+  point/class, 13 config setters, account ops (AddAccount via
+  `ZeroizingStoreAccountRequest` — recovery phrase zeroize-on-drop end-to-end,
+  never logged/displayed), gateway lists, split-tunnel/geo-exclusion/stats.
+- `src/screens/{connect,locations,settings,onboarding}.rs` — full screens.
+  Connect: static map (auto-frame only), route card, markers, CTA. Locations:
+  pan/zoom map + list views, staged draft + Apply bar, regions. Settings: all
+  daemon-backed rows + DNS/Privacy/Split-tunnel/Advanced cards. Onboarding:
+  24-word phrase input with friendly errors.
+- `src/shell/` — Windows integration: tray (change-gated menu, state-aware),
+  window state persistence (physical px, DPI settle), autostart (HKCU Run,
+  legacy-value auto-upgrade), single instance (mutex alias old+new exe name),
+  toasts, external links (strict https-only validation), rotating logger
+  (panic-hook safe), startup error screen (`NYMLITE_SIMULATE_STARTUP_FAILURE=1`).
+- `src/widgets/` — buttons, toggles, segmented, inputs, badges, popovers
+  (HelpTip), legacy-styled shadows/inset highlights.
+- `src/nodes.rs` `exit_class_from_flags/config` — single unified exit-class
+  implementation (Settings delegates to locations' revision-guarded path).
 
-As of this handoff, `git status` shows the completed work is **not committed**:
+## Invariants that must never regress
 
-- Modified: `.gitignore`, `NYMLITE.md`, and 22 core files under `nym-vpn-core/`
-  (config, proto, service, state machine, `nym-vpnd`, `nym-vpnc`).
-- Untracked: `nymlite-desktop/` and
-  `nym-vpn-core/crates/nym-vpnc/src/commands/lockdown.rs`.
-- `.worktrees/` is empty and ignored (added for Hermes worktree isolation).
+1. RPC stays off the UI thread; daemon config events are authoritative over
+   optimistic UI state; ordered command chains abort on first failure and keep
+   the screen draft; rollback skipped when a newer config event arrived
+   (`config_revision` guard).
+2. Recovery phrase: zeroize-on-drop through the whole RPC path
+   (`ZeroizingStoreAccountRequest`), redacted Debug, never logged/persisted/
+   echoed; account errors remap to fixed codes before any trace/event/notice.
+3. Idle CPU ~0, repaints only event-driven or bounded while busy/connected-
+   visible; no polling threads; tray menu rebuilt only on state change.
+4. External links: https-only, no shell interpolation, hex/octal host labels
+   rejected. Registry: HKCU only. No secrets in logs.
+5. Renderer stays eframe/egui glow — do NOT switch to wgpu.
+6. Never stop/restart the nym-vpnd service; never touch `C:\Program Files\NymLite`
+   or `nym-vpn-app/`. Exception (owner-authorized): the bridge may *start*
+   `nym-vpnd` once at launch when the pipe is unreachable before ever
+   connecting (elevated `sc start` via UAC; never on AuthDenied/mid-session
+   drops; `NYMLITE_NO_DAEMON_AUTOSTART=1` opts out). Screenshots are
+   authorized for verification when the owner asks.
 
-**Worktree warning:** `opencode run --worktree` and Hermes worktree-isolated
-subagents start from `HEAD`. Until the completed work is committed, they will not
-see `nymlite-desktop/` or the lockdown proto/RPC changes, and compilation will fail.
-Checkpoint/commit before any orchestrated phase run.
+## Open follow-ups (from reviews, non-blocking)
 
-Suggested checkpoint (user should inspect first; do not include unrelated files):
+- Done: README status/counts updated (203) and the Connect parity/polish/
+  daemon-auto-start/declutter/connect-progress/Locations/refresh-reconnect
+  gates recorded in README. Refresh + Locations Apply now auto-reconnect an
+  active tunnel (`Command::ReconnectTunnel`, live-verified: exit changed to
+  Spain and reconnected without manual action); notices auto-dismiss after
+  5s; 24h exit history persists in `locations-prefs.ini` (`exit_history=`);
+  Connect map fills the stage width with the shared outline painter; rail
+  scroll rows no longer overflow the panel's right border.
+- Settings chain tests missing: superseded-rollback-skip, mid-chain bridge-gone,
+  DNS step-1 abort; geo-exclusion chain has no e2e test.
+- Auto-framing-on-route-change on Connect is untested (pre-seeded route key).
+- Live-dash test lacks `!dashes.is_empty()` assertion; overlap test uses synthetic
+  2 px geometry instead of the real 1.8% nudge; marker click→open_locations
+  untested.
+- Split-tunnel support query: no retry on Err (card stays hidden for the session
+  after a transient failure).
+- `sanitize_setting_error` couples to exact daemon wording (drift degrades to
+  generic message; safe but loses specificity).
+- Post-ship backlog: WM_DPICHANGED window-proc subclass (mixed-DPI late
+  rescale), CI job for nymlite-desktop (incl. windres release gate), disk
+  persistence (view mode/class pref/region marks/shell-state beyond geometry),
+  uniffi pre-first-poll zeroization window, `connect_client` RPC timeout,
+  refresh watchdog margin, keyboard/AccessKit.
 
-```powershell
-$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
-cd 'C:\Users\kiwi\Documents\Default Project'
-git switch -c nymlite/native-shell
-git status --short
-git add .gitignore NYMLITE.md nym-vpn-core nymlite-desktop
-git commit -m "nymlite: native egui phases 0-1b and lockdown mode"
-```
+## Owner verification model
 
-Keep `C:\Program Files\NymLite` and the runnable legacy app untouched unless a phase
-explicitly says otherwise.
+The owner granted full self-verification (scripted input + screenshots) for
+the Connect parity / Locations / polish rounds; all were verified against the
+legacy build at 1600×1000 (Connect drag+wheel: 0 differing map pixels;
+Locations wheel: identical 400%, double-click 180%). Current build:
+`C:\ta-nymlite\release\NymLite.exe` (main checkout `CARGO_TARGET_DIR`).
+Launch with `nym-vpnd` Running verified live ("Service connected", no UAC).
+Daemon-down auto-start also live-tested with owner permission (service
+stopped while disconnected → one UAC → Running → "Service connected");
+split-tunnel immediate Add/Remove (notepad.exe) and live Connect/Disconnect
+with stage+elapsed progress likewise verified live, agent unaffected.
 
-## Remaining phases (in order)
+## If resuming from scratch
 
-### Phase 2 — Theme/widget kit, command bridge, Connect screen
-
-Build on the Phase 1 bridge and top bar. This is also the **parallelization
-foundation**:
-
-- Split `src/main.rs` into clear modules before screens grow, e.g.:
-  - app state/actions and screen router,
-  - docs/reference parity for Connect/Locations/Settings/Onboarding,
-  - `screens/connect.rs`, `screens/locations.rs`, `screens/settings.rs`,
-    `screens/onboarding.rs` placeholders,
-  - `widgets/` reusable kit (buttons, toggles, segmented controls, badges,
-    inputs, popovers, scrollable lists, tooltips).
-- Extend `Bridge` with a command channel (UI → daemon thread → `RpcClient` calls)
-  and response/error events or an action-result channel. Keep daemon events
-  authoritative; do not move RPC into the UI thread.
-- Port the theme/spacing/typography/icons/flags needed by Connect; build the Connect
-  screen: route map, entry/exit summary, connection timer, Connect/Disconnect, mode
-  toggle, live status/keepalive behavior.
-- Gate: full Connect parity with legacy `Connect.tsx`; tests pass; `cargo fmt --check`;
-  idle CPU near zero; timer repaints only while connected and visible; release build
-  starts and runs; report manual checks (no screenshots).
-- Commit the Phase 2 result in its worktree and report commit SHA + worktree path.
-  This commit is the base for parallel Phase 3/4/5 work.
-
-### Phase 3 — Locations (largest phase)
-
-Port legacy `Locations.tsx` on top of the Phase 2 module/command contract:
-
-- Map + List views, search, filters and counts, Entry/Exit selector,
-  Automatic/Random, class badges, help tooltip.
-- Map pan/zoom/hover/click, country dots, right-hand country panel, staged
-  highlight, map rail.
-- Draft state and Apply bar semantics: Cancel / Apply / Apply & reconnect; only
-  while a draft exists; daemon state is authoritative and failures preserve draft.
-- Regions exactly as legacy:
-  - region header click only collapses/expands;
-  - separate selector stages the region;
-  - native US state / client-side random gateway on Apply;
-  - `Other` selectable client-side;
-  - remember active-region origin so header and gateway row both show Active;
-  - exit class filter rules and client-side region marks persisted as in legacy.
-- Gate: wire-by-wire parity with the Locations checklist/legacy behavior; unit tests
-  for selection keys, region grouping/native detection, class flag rules; `cargo test`,
-  `cargo fmt --check`; report manual verification items.
-
-### Phase 4 — Settings and Onboarding
-
-- Extend `Bridge` with settings/account RPC commands needed by legacy
-  `Settings.tsx` / `Onboarding.tsx`: mode, exit class, LAN, IPv6, ad-block, conflict
-  detection, bridge, account state/ID/traffic, forget device; include the new
-  **lockdown mode** RPC (`set_lockdown_mode`) and **auto-connect** settings so the
-  native UI can drive them.
-- Add Settings screen and Onboarding (recovery phrase entry, create/sign-in links).
-  Recovery phrase handling: send only to daemon, zeroize after use, never log or
-  persist in UI state.
-- Do not change core RPC/config semantics unless a verified bug requires it; if a
-  core change is needed, keep it isolated and flag it for review.
-- Gate: every current setting works through the daemon; lockdown and auto-connect
-  toggles work live; secret handling verified; tests/fmt; manual checks.
-
-### Phase 5 — Windows integration and polish
-
-- Tray icon/state-aware menu, single-instance mutex, autostart (`HKCU\...\Run`),
-  toast notifications for tunnel state changes/failures, window position/size
-  restore, dark title bar/no startup flash, external links via default browser,
-  startup error screen, logging.
-- Startup settings surface: launch with Windows (UI registry), Connect on startup
-  (daemon `auto_connect`), lockdown (daemon-enforced) — wire labels/behavior to match
-  Mullvad-style semantics and existing config.
-- Trim expensive animations/blur effects where they cost GPU time.
-- Gate: shell behaves like legacy app; manual verification of tray/close-to-tray/
-  reopen/second launch/sleep-resume/autostart; tests/fmt.
-
-### Cutover and performance sign-off (after Phases 2–5)
-
-- **Done in Wave 4 step 2**: release binary renamed/built as `NymLite.exe`
-  (Cargo package/lib remains `nymlite-app`; single-instance mutex, autostart
-  write path, icon embedding, docs updated). Confirmed no Node/npm/Vite/Tauri/
-  WebView2 in runtime or build (`cargo tree` + binary scan + PE imports), and
-  filled the performance sign-off table in `nymlite-desktop/README.md`
-  (static measurements recorded; live runtime metrics remain manual checks for
-  the owner).
-- Legacy `nym-vpn-app` stays runnable and untouched until the owner's manual
-  sign-off; retirement is prepared as a plan only in
-  `nymlite-desktop/README.md` (delete `nym-vpn-app/` and its build entries,
-  then update `NYMLITE.md`, `CLAUDE.md`/READMEs).
-- Compare against Phase 0 baseline targets: idle repaints only when visible timer
-  active, 60 fps map pan/zoom, startup to usable UI < 1 s, idle CPU ~0%, single exe
-  well below Tauri bundle size and working set; run manual verification checklist
-  (no screenshots).
-
-## Phase dependencies / parallelization rules
-
-```
-Checkpoint commit (required)
-  -> Wave 1: ONE OpenCode run: Phase 2 foundation + Connect (module split, command bridge, widget kit, Connect)
-     -> merge/gate
-       -> Wave 2: up to TWO parallel OpenCode runs in separate worktrees:
-            A) Phase 3 Locations (owns screens/locations + map interactions)
-            B) Phase 4 Settings + Onboarding (owns screens/settings, screens/onboarding, settings bridge extension)
-       -> integrate both, run full tests, QA/review
-         -> Wave 3: Phase 5 Windows shell/polish (can optionally overlap with late Wave 2 only if Phase 2 froze its main.rs hook; default: after Wave 2)
-           -> Cutover + performance sign-off (single run)
-```
-
-Rules:
-
-- **Do not parallelize Phase 2 before the scaffold/contract exists.** Today
-  `main.rs`, `bridge.rs`, and `Cargo.toml` are shared by every screen; parallel
-  writers will collide and each worktree only sees its own base commit.
-- Hard cap: 2 concurrent OpenCode runs; never point two runs at the same worktree;
-  never let an OpenCode brief use the original checkout path for writing. Verify
-  `worktree <path>` printed by each `opencode run`.
-- Use separate `CARGO_TARGET_DIR` per worktree if building in parallel, e.g.
-  `C:\ta-nymlite-w1` and `C:\ta-nymlite-w2` (shared `C:\ta-nymlite` causes Cargo
-  target locking/serialization and both could overwrite the same release exe).
-  `$env:CARGO_HOME='C:\ch'` stays shared.
-- Each worker commits in its own worktree and reports commit SHA, worktree path,
-  diff summary, test output, and manual-check results. Do not merge automatically
-  without a phase gate; Hermes may inspect/cherry-pick commits after verification, and
-  any conflict resolution goes back to OpenCode.
-- Use OpenCode `reviewer` (or `hard-reviewer` for security/firewall/secrets) on the
-  committed diff before integration sign-off. Hermes subagents are research/QA only,
-  never coders; because their worktrees start from `HEAD`, commit first.
-- Current shell environment notes: fresh shells may lack `git` on PATH — refresh
-  Machine+User PATH as above; core builds use `$env:CARGO_TARGET_DIR='C:\t'`,
-  `$env:CARGO_HOME='C:\ch'`; UI builds use `$env:CARGO_TARGET_DIR='C:\ta-nymlite'`
-  and must not overwrite `C:\ta\release\NymLite.exe`. Service install/stop/start and
-  copying into `C:\Program Files\NymLite` need elevation/UAC.
-- Do not take screenshots; the user verifies UI manually. Do not print or persist
-  recovery phrases, secrets, or `.env` contents.
-
-## Hermes kickoff behavior
-
-Hermes is the outer orchestrator; OpenCode is the coding engine. Start a Hermes
-session in the repo and give it the phase order above. Hermes should:
-
-1. Read this handoff and `nymlite-desktop/README.md`; verify branch/HEAD and that
-   git status is clean (checkpoint committed). If dirty, stop and report.
-2. For Wave 1, launch one OpenCode build run in a new worktree with the Phase 2
-   brief (goal, file ownership, frozen contract, tests, commit/report requirements).
-   Use `timeout=600`; if over ~10 minutes use `background=true` + `process_manage`.
-3. Verify the worktree diff and tests; report gate results and wait for approval
-   before merging/starting Wave 2.
-4. For Wave 2, launch two OpenCode runs concurrently (background) in separate
-   worktrees with disjoint ownership and the Phase 2 contract as base. Do not start
-   either until Phase 2 is on the integration branch/HEAD.
-5. Integrate, retest, ask OpenCode to run reviewer/hard-reviewer on the integrated
-   diff, then proceed to Phase 5 and cutover one wave at a time.
+1. Read this file + `nymlite-desktop/README.md`; verify branch
+   `nymlite/native-shell`, HEAD `29ae5e0` (or newer), `git status --short` clean.
+2. Ask the owner which pending verification items passed/failed.
+3. Failed items → one OpenCode fix run (brief via file, new worktree,
+   `C:\ta-nymlite-w<N+1>`), gate, hard-reviewer, ff-merge, ask owner again.
+4. When all UI items are confirmed: run the legacy retirement pass per the
+   README plan (owner must explicitly approve deletion of `nym-vpn-app/`).
+5. Backlog items are optional; run them only on owner request.

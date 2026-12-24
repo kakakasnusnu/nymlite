@@ -185,6 +185,18 @@ pub fn show_and_focus(hwnd: isize, maximized: bool) {
     }
 }
 
+/// Natively hides the window. Used by the tray wake-up path where a native
+/// show (issued to restart the event loop while hidden) must be undone
+/// immediately; the egui `Visible(false)` command alone can race that show.
+pub fn hide_window(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd as windows_sys::Win32::Foundation::HWND, SW_HIDE);
+        }
+    }
+}
+
 /// Runtime window/taskbar icon decoded from the embedded 128 px PNG. The
 /// executable resource itself embeds the multi-size `icon.ico` via build.rs.
 pub fn window_icon_data() -> eframe::egui::IconData {

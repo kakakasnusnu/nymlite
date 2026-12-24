@@ -12,7 +12,7 @@ use crate::assets::COUNTRIES;
 
 pub const MAP_WIDTH: f32 = 1000.0;
 pub const MAP_LAT_TOP: f32 = 84.0;
-pub const MAP_LAT_BOTTOM: f32 = -58.0;
+pub const MAP_LAT_BOTTOM: f32 = -72.0;
 /// Deepest interactive zoom (10× relative to the full world).
 pub const MIN_ZOOM_WIDTH: f32 = 100.0;
 
@@ -54,20 +54,50 @@ pub fn project(lat: f32, lon: f32) -> Pos2 {
     pos2(lon_to_x(lon), lat_to_y(lat))
 }
 
-/// Graticule latitudes drawn by the map painters (`app.rs` paint_grid and
-/// `locations.rs` paint_locations_world). The equator (lat 0) is skipped: it
-/// reads as a seam across the map and the country outlines already carry the
-/// same information.
-pub fn graticule_lats() -> &'static [f32] {
-    const LATS: &[f32] = &[-30.0, 30.0, 60.0];
-    LATS
+/// Consecutive point pairs of a ring (including the closing pair), skipping
+/// artificial dateline edges: segments lying on the lon ±180 cut (both
+/// endpoints at x=0 / x=MAP_WIDTH) and segments jumping >400 map units in x
+/// (ring-closing dateline jump). Shared by the Connect and Locations
+/// outline painters so neither draws a spurious seam line.
+pub fn ring_visible_segments(ring: &[Pos2]) -> Vec<(Pos2, Pos2)> {
+    if ring.len() < 2 {
+        return Vec::new();
+    }
+    let on_cut = |x: f32| x <= 0.01 || x >= MAP_WIDTH - 0.01;
+    (0..ring.len())
+        .map(|i| (ring[i], ring[(i + 1) % ring.len()]))
+        .filter(|(a, b)| !(on_cut(a.x) && on_cut(b.x)) && (b.x - a.x).abs() <= 400.0)
+        .collect()
 }
 
-/// Graticule longitudes drawn by the map painters. The prime meridian (lon 0)
-/// is skipped: `lon_to_x(0)` is the exact horizontal centre of the default
-/// full-map view, where a straight line reads as a seam.
+fn mercator_inv_deg(merc: f32) -> f32 {
+    let rad = merc * DEG_TO_RAD;
+    (2.0 * rad.exp().atan() - std::f32::consts::FRAC_PI_2) / DEG_TO_RAD
+}
+
+/// Latitude whose Mercator y is `y` map units from the top.
+pub fn y_to_lat(y: f32) -> f32 {
+    mercator_inv_deg(*MERCATOR_TOP - y / PX_PER_LON_DEGREE)
+}
+
+/// Graticule latitudes: evenly spaced in screen (Mercator) space — the map
+/// height divided into 6 equal bands, lines at each interior boundary. This
+/// deliberately includes the equator and avoids the legacy double-height
+/// gap at the centre caused by skipping lat 0.
+pub fn graticule_lats() -> Vec<f32> {
+    let h = map_height();
+    (1..6).map(|i| y_to_lat(h * i as f32 / 6.0)).collect()
+}
+
+/// Graticule longitudes drawn by the map painters: every 30°, including the
+/// prime meridian, so gaps are uniform (no double-width centre gap).
 pub fn graticule_lons() -> impl Iterator<Item = i32> {
-    (-150..=150).step_by(30).filter(|lon| *lon != 0)
+    (-150..=150).step_by(30)
+}
+
+/// Normalize a map x into `[0, MAP_WIDTH)` for the wrap-around world.
+pub fn wrap_x(x: f32) -> f32 {
+    x.rem_euclid(MAP_WIDTH)
 }
 
 /// Crop of the full map that is currently visible, in map units.
@@ -93,11 +123,29 @@ impl MapView {
         let width = self.width.clamp(MIN_ZOOM_WIDTH, MAP_WIDTH);
         let height = width / map_aspect();
         Self {
-            x: self.x.clamp(0.0, MAP_WIDTH - width),
-            y: self.y.clamp(0.0, map_height() - height),
+            // Horizontal wraps around the dateline: x is normalized into
+            // [0, MAP_WIDTH) and the viewport may extend past MAP_WIDTH,
+            // where painters draw the world again at +MAP_WIDTH.
+            x: if width >= MAP_WIDTH {
+                0.0
+            } else {
+                wrap_x(self.x)
+            },
+            y: self.y.clamp(0.0, (map_height() - height).max(0.0)),
             width,
             height,
         }
+    }
+
+    /// World x-offsets (in map units) to paint for this view: `0` always,
+    /// plus `+MAP_WIDTH` when the viewport wraps past the right edge.
+    pub fn wrap_offsets(self) -> Vec<f32> {
+        let v = self.clamp();
+        let mut offsets = vec![0.0];
+        if v.x + v.width > MAP_WIDTH + 1e-3 {
+            offsets.push(MAP_WIDTH);
+        }
+        offsets
     }
 
     pub fn zoom_factor(self) -> f32 {
@@ -334,6 +382,7 @@ impl World {
     }
 
     pub fn country_at(&self, p: Pos2) -> Option<usize> {
+        let p = pos2(wrap_x(p.x), p.y);
         self.countries
             .iter()
             .position(|c| c.bbox.contains(p) && c.contains(p))
@@ -372,8 +421,8 @@ mod tests {
         assert!((lon_to_x(180.0) - 1000.0).abs() < 1e-3);
         // Web Mercator y for the equator, in the cropped frame.
         assert!((lat_to_y(0.0) - 469.33).abs() < 0.5);
-        assert!((map_height() - 668.1).abs() < 0.5);
-        assert!((map_aspect() - 1.4968).abs() < 0.01);
+        assert!(map_height() > 668.1, "southern crop extended past 58°S");
+        assert!(map_aspect() < 1.4968);
     }
 
     #[test]
@@ -395,25 +444,52 @@ mod tests {
         }
         .clamp();
         assert!(view.width >= MIN_ZOOM_WIDTH);
-        assert!(view.x >= 0.0);
+        assert!(view.x >= 0.0 && view.x < MAP_WIDTH);
         assert!(view.y + view.height <= map_height() + 1e-3);
     }
 
     #[test]
-    fn graticule_lines_skip_the_map_centre() {
-        assert!(!graticule_lats().contains(&0.0));
-        assert!(graticule_lats().contains(&-30.0));
-        assert!(graticule_lats().contains(&30.0));
-        assert!(graticule_lats().contains(&60.0));
+    fn clamp_wraps_around_the_dateline() {
+        let view = MapView {
+            x: MAP_WIDTH - 50.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        }
+        .clamp();
+        assert!((view.x - (MAP_WIDTH - 50.0)).abs() < 1e-3);
+        assert!(view.x + view.width > MAP_WIDTH);
+        assert_eq!(view.wrap_offsets(), vec![0.0, MAP_WIDTH]);
+        // Panning left past 0 wraps to the other side.
+        let wrapped = MapView {
+            x: 10.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0,
+        }
+        .pan_by(-60.0, 0.0);
+        assert!((wrapped.x - (MAP_WIDTH - 50.0)).abs() < 1e-3);
+        // Full-world view never wraps.
+        assert_eq!(MapView::full().clamp().wrap_offsets(), vec![0.0]);
+    }
+
+    #[test]
+    fn graticule_is_evenly_spaced_including_centre_lines() {
+        let lats = graticule_lats();
+        assert_eq!(lats.len(), 5);
+        let ys: Vec<f32> = lats.iter().map(|lat| lat_to_y(*lat)).collect();
+        let mut prev = 0.0;
+        for y in &ys {
+            assert!((y - prev - map_height() / 6.0).abs() < 1.0, "even gaps");
+            prev = *y;
+        }
+        assert!((map_height() - prev - map_height() / 6.0).abs() < 1.0);
         let lons: Vec<i32> = graticule_lons().collect();
-        assert!(!lons.contains(&0));
-        assert_eq!(lons.first().copied(), Some(-150));
-        assert_eq!(lons.last().copied(), Some(150));
-        assert_eq!(lons.len(), 10);
-        // The prime meridian sits exactly at the horizontal centre of the
-        // full map (within float precision), which is why it is excluded
-        // from the graticule.
-        assert!((lon_to_x(0.0) - MAP_WIDTH * 0.5).abs() < 1e-3);
+        assert!(lons.contains(&0), "prime meridian included");
+        assert_eq!(lons.len(), 11);
+        for w in lons.windows(2) {
+            assert_eq!(w[1] - w[0], 30);
+        }
     }
 
     #[test]
@@ -429,6 +505,25 @@ mod tests {
         assert!((both.width / both.height - map_aspect()).abs() < 1e-3);
         assert!(both.x >= 0.0 && both.x + both.width <= MAP_WIDTH + 1e-3);
         assert!(both.y >= 0.0 && both.y + both.height <= map_height() + 1e-3);
+    }
+
+    #[test]
+    fn ring_segments_skip_dateline_cut_and_jump() {
+        // Normal segment kept (incl. closing pair).
+        let ring = vec![pos2(10.0, 10.0), pos2(20.0, 10.0), pos2(20.0, 20.0)];
+        assert_eq!(ring_visible_segments(&ring).len(), 3);
+        // Segment lying on the cut (x=0 to x=1000) skipped.
+        let cut = vec![pos2(0.0, 10.0), pos2(MAP_WIDTH, 10.0), pos2(500.0, 20.0)];
+        let segs = ring_visible_segments(&cut);
+        assert!(
+            segs.iter()
+                .all(|(a, b)| !(a.x <= 0.01 && b.x >= MAP_WIDTH - 0.01)
+                    && !(b.x <= 0.01 && a.x >= MAP_WIDTH - 0.01))
+        );
+        // Closing dateline jump (>400) skipped.
+        let jump = vec![pos2(990.0, 10.0), pos2(5.0, 10.0), pos2(5.0, 30.0)];
+        let segs = ring_visible_segments(&jump);
+        assert!(segs.iter().all(|(a, b)| (b.x - a.x).abs() <= 400.0));
     }
 
     #[test]

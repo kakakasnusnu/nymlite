@@ -63,6 +63,9 @@ pub struct PendingApply {
     /// `BridgeEvent::Config`), never for in-place optimistic UI mutations.
     pub config_revision: u64,
     pub error: Option<String>,
+    /// Tunnel was active at apply time: reconnect after the chain succeeds
+    /// so the new selection takes effect on the live tunnel.
+    pub reconnect: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +83,9 @@ pub struct PendingExitClass {
     pub config_revision: u64,
 }
 
-/// In-memory Locations state (no disk persistence this phase). Owned by the
+/// Collapsed-region and favorite-gateway preferences persist across restarts
+/// in `%APPDATA%/NymLite/locations-prefs.ini` (see `load_prefs`/`save_prefs`).
+/// Owned by the
 /// app so the screen can take it for the frame while still allowing deferred
 /// app actions afterwards.
 pub struct LocationsUi {
@@ -92,6 +97,9 @@ pub struct LocationsUi {
     pub active_code: Option<String>,
     pub last_active_code: Option<String>,
     pub collapsed_regions: HashSet<String>,
+    /// Pinned gateway identity keys, prefixed with the hop (`entry:`/`exit:`).
+    pub favorite_gateways: HashSet<String>,
+    prefs_loaded: bool,
     pub client_regions: HashMap<Hop, ClientRegionMark>,
     pub pending_apply: Option<PendingApply>,
     pub pending_class: Option<PendingExitClass>,
@@ -114,6 +122,8 @@ impl Default for LocationsUi {
             active_code: None,
             last_active_code: None,
             collapsed_regions: HashSet::new(),
+            favorite_gateways: HashSet::new(),
+            prefs_loaded: false,
             client_regions: HashMap::new(),
             pending_apply: None,
             pending_class: None,
@@ -125,7 +135,114 @@ impl Default for LocationsUi {
     }
 }
 
+pub fn collapsed_key(hop: Hop, country_code: &str, region: &str) -> String {
+    format!("{}:{country_code}:{region}", hop.lower())
+}
+
+pub fn favorite_key(hop: Hop, gateway_id: &str) -> String {
+    format!("{}:{gateway_id}", hop.lower())
+}
+
+fn prefs_path() -> std::path::PathBuf {
+    crate::shell::window_state::data_dir().join("locations-prefs.ini")
+}
+
+fn read_pref_lines() -> Vec<String> {
+    std::fs::read_to_string(prefs_path())
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+fn write_pref_lines(lines: &[String]) {
+    let path = prefs_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let _ = std::fs::write(&path, out);
+}
+
+/// Loads the persisted 24h exit-rotation history (`exit_history=CODE:MS`
+/// lines in the same prefs file), pruning anything older than 24h.
+pub fn load_exit_history() -> HashMap<String, i64> {
+    let mut history: HashMap<String, i64> = HashMap::new();
+    for line in read_pref_lines() {
+        let Some(value) = line.strip_prefix("exit_history=") else {
+            continue;
+        };
+        let Some((code, ts)) = value.rsplit_once(':') else {
+            continue;
+        };
+        if let Ok(ts) = ts.parse::<i64>()
+            && ts > 0
+            && !code.is_empty()
+        {
+            history.insert(code.to_ascii_lowercase(), ts);
+        }
+    }
+    let now = crate::app::NymLiteApp::now_ms();
+    nodes::prune_exit_history(&mut history, now);
+    history
+}
+
+/// Persists the exit-rotation history, preserving collapsed/favorite lines.
+pub fn save_exit_history(history: &HashMap<String, i64>) {
+    let mut lines: Vec<String> = read_pref_lines()
+        .into_iter()
+        .filter(|line| !line.starts_with("exit_history="))
+        .collect();
+    let mut entries: Vec<(&String, &i64)> = history.iter().collect();
+    entries.sort();
+    for (code, ts) in entries {
+        lines.push(format!("exit_history={code}:{ts}"));
+    }
+    write_pref_lines(&lines);
+}
+
 impl LocationsUi {
+    /// Load collapsed regions + favorites from disk into this state.
+    pub fn load_prefs(&mut self) {
+        let Ok(text) = std::fs::read_to_string(prefs_path()) else {
+            return;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key.trim() {
+                "collapsed" if !value.is_empty() => {
+                    self.collapsed_regions.insert(value.to_owned());
+                }
+                "favorite" if !value.is_empty() => {
+                    self.favorite_gateways.insert(value.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn save_prefs(&self) {
+        // Preserve exit_history lines owned by the app-level rotation history.
+        let mut lines: Vec<String> = read_pref_lines()
+            .into_iter()
+            .filter(|line| line.starts_with("exit_history="))
+            .collect();
+        let mut collapsed: Vec<&String> = self.collapsed_regions.iter().collect();
+        collapsed.sort();
+        for key in collapsed {
+            lines.push(format!("collapsed={key}"));
+        }
+        let mut favorites: Vec<&String> = self.favorite_gateways.iter().collect();
+        favorites.sort();
+        for key in favorites {
+            lines.push(format!("favorite={key}"));
+        }
+        write_pref_lines(&lines);
+    }
+
     fn invalidate_gateways(&mut self) {
         self.gateway_generation = self.gateway_generation.wrapping_add(1);
     }
@@ -272,6 +389,7 @@ pub fn apply_location(
         prev_datacenter,
         config_revision,
         error: None,
+        reconnect: app.tunnel_active(),
     });
 }
 
@@ -404,6 +522,11 @@ fn finish_pending_apply(app: &mut NymLiteApp, pending: PendingApply) {
         .is_some_and(|draft| draft.hop == pending.hop)
     {
         app.locations_ui.draft = None;
+    }
+    // "Apply & reconnect": the daemon only stores the new node on
+    // SetEntry/ExitPoint, so cycle the live tunnel to apply it now.
+    if pending.reconnect && app.tunnel_active() {
+        app.request_reconnect();
     }
 }
 
@@ -724,6 +847,7 @@ enum RegionEvent {
         native: bool,
     },
     SelectGateway(String),
+    ToggleFavorite(String),
 }
 
 struct ApplyBarOwned {
@@ -775,6 +899,15 @@ fn try_stage_node(
         return;
     };
     ui.draft = nodes::stage_node(hop, current, active_key, active_region_key, node);
+}
+
+fn toggle_favorite(ui: &mut LocationsUi, hop: Hop, gateway_id: &str) {
+    let key = favorite_key(hop, gateway_id);
+    if ui.favorite_gateways.contains(&key) {
+        ui.favorite_gateways.remove(&key);
+    } else {
+        ui.favorite_gateways.insert(key);
+    }
 }
 
 fn try_stage_region(
@@ -856,7 +989,7 @@ fn note_hop(ui_state: &mut LocationsUi, hop: Hop) {
         ui_state.applying = ui_state.pending_apply.is_some();
         ui_state.last_hop = Some(hop);
         ui_state.active_code = None;
-        ui_state.collapsed_regions.clear();
+        // Collapsed regions intentionally survive hop switches (per-hop keys).
     }
 }
 
@@ -876,6 +1009,14 @@ fn change_hop(app: &mut NymLiteApp, next: Hop) -> bool {
 
 pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     let mut ui_state = std::mem::take(&mut app.locations_ui);
+    if !ui_state.prefs_loaded {
+        ui_state.prefs_loaded = true;
+        ui_state.load_prefs();
+    }
+    let prefs_snapshot = (
+        ui_state.collapsed_regions.clone(),
+        ui_state.favorite_gateways.clone(),
+    );
     let flags = app.flags.take();
     let hop = app.locations_hop;
 
@@ -919,7 +1060,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         ui_state.active_code = None;
     }
     if ui_state.last_active_code != ui_state.active_code {
-        ui_state.collapsed_regions.clear();
+        // Collapsed regions intentionally survive country selection changes.
         ui_state.last_active_code = ui_state.active_code.clone();
     }
 
@@ -1013,26 +1154,50 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 let painter = ui.painter().clone();
                 painter.rect_filled(full_rect, CornerRadius::ZERO, theme::BG);
 
-                // Page head: title/subtitle + view/hop segmented controls.
+                // Single toolbar row (no page title — the top bar already
+                // labels this tab): filter group on the left (search + class),
+                // view group on the right (hop + view segmented, count chips).
+                // The hop determines the subtitle meaning previously shown
+                // here (Entry = traffic enters, Exit = traffic leaves).
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("Locations")
-                                .size(theme::FONT_PAGE_TITLE)
-                                .strong()
-                                .color(theme::TEXT),
-                        );
-                        ui.label(
-                            egui::RichText::new(if is_exit {
-                                "Choose where your traffic leaves the network."
-                            } else {
-                                "Choose where your encrypted connection enters the network."
-                            })
-                            .size(theme::FONT_BODY)
-                            .color(theme::TEXT_DIM),
-                        );
-                    });
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let options = ["Any", "Residential", "Datacenter"];
+                    // Adaptive toolbar: shrink the search field (and drop the
+                    // count chips when very narrow) so the merged single row
+                    // never overflows at smaller effective widths / DPI.
+                    let avail_w = ui.available_width();
+                    let class_w = segmented::segmented_size(ui.painter(), &options).x;
+                    let right_est = segmented::segmented_size(ui.painter(), &["Entry", "Exit"]).x
+                        + segmented::segmented_size(ui.painter(), &["Map", "List"]).x
+                        + 170.0
+                        + 4.0 * 10.0;
+                    let search_w =
+                        (avail_w - class_w - 20.0 - right_est - 20.0).clamp(170.0, 300.0);
+                    let show_chips = avail_w >= 950.0;
+                    crate::widgets::inputs::search_input(
+                        ui,
+                        &mut ui_state.query,
+                        "Search country, city, gateway or ASN",
+                        search_w,
+                    );
+                    let selected = match pref {
+                        ExitClass::Any => 0,
+                        ExitClass::Residential => 1,
+                        ExitClass::Datacenter => 2,
+                    };
+                    let size = segmented::segmented_size(ui.painter(), &options);
+                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let class_click =
+                        segmented::segmented_at(ui, "loc-class", rect, &options, selected, true);
+                    if !pending_apply && let Some(index) = class_click {
+                        let cls = match index {
+                            0 => ExitClass::Any,
+                            1 => ExitClass::Residential,
+                            _ => ExitClass::Datacenter,
+                        };
+                        actions.push(Action::SetExitClass(cls));
+                    }
+                    popovers::help_tip(ui, "loc-class-help", HELP_TEXT);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if let Some(index) = segmented_click(
@@ -1063,59 +1228,22 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                                 }
                             }
                         }
-                    });
-                });
-                ui.add_space(12.0);
-
-                // Controls row: search, class filter, help tip, count chips.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    crate::widgets::inputs::search_input(
-                        ui,
-                        &mut ui_state.query,
-                        "Search country, city, gateway or ASN",
-                        300.0,
-                    );
-                    ui.label(
-                        egui::RichText::new("Gateway class")
-                            .size(12.5)
-                            .color(theme::TEXT_DIM),
-                    );
-                    let options = ["Any", "Residential", "Datacenter"];
-                    let selected = match pref {
-                        ExitClass::Any => 0,
-                        ExitClass::Residential => 1,
-                        ExitClass::Datacenter => 2,
-                    };
-                    let size = segmented::segmented_size(ui.painter(), &options);
-                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let class_click =
-                        segmented::segmented_at(ui, "loc-class", rect, &options, selected, true);
-                    if !pending_apply && let Some(index) = class_click {
-                        let cls = match index {
-                            0 => ExitClass::Any,
-                            1 => ExitClass::Residential,
-                            _ => ExitClass::Datacenter,
-                        };
-                        actions.push(Action::SetExitClass(cls));
-                    }
-                    popovers::help_tip(ui, "loc-class-help", HELP_TEXT);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let dc = badges::count_chip(
-                            ui,
-                            &totals.datacenter.to_string(),
-                            BadgeTone::Datacenter,
-                            None,
-                        );
-                        let _ = tooltips::attach_tooltip(dc, "Datacenter gateways");
-                        let res = badges::count_chip(
-                            ui,
-                            &totals.residential.to_string(),
-                            BadgeTone::Residential,
-                            None,
-                        );
-                        let _ = tooltips::attach_tooltip(res, "Residential gateways");
+                        if show_chips {
+                            let dc = badges::count_chip(
+                                ui,
+                                &totals.datacenter.to_string(),
+                                BadgeTone::Datacenter,
+                                Some(Icon::Server),
+                            );
+                            let _ = tooltips::attach_tooltip(dc, "Datacenter gateways");
+                            let res = badges::count_chip(
+                                ui,
+                                &totals.residential.to_string(),
+                                BadgeTone::Residential,
+                                Some(Icon::Home),
+                            );
+                            let _ = tooltips::attach_tooltip(res, "Residential gateways");
+                        }
                     });
                 });
                 ui.add_space(10.0);
@@ -1220,6 +1348,11 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
 
     app.flags = flags;
     ui_state.derived = derived;
+    if ui_state.collapsed_regions != prefs_snapshot.0
+        || ui_state.favorite_gateways != prefs_snapshot.1
+    {
+        ui_state.save_prefs();
+    }
     app.locations_ui = ui_state;
 
     if clear_filters_clicked {
@@ -1293,8 +1426,15 @@ fn show_map_view(
         vec2(pill_w(random_text_w), 34.0),
     );
 
+    // Legacy `@media (max-width: 720px)` hides the Fit label (icon only) and
+    // the legend hint. Viewport width = avail + 24px page padding per side.
+    let compact_chrome = avail.width() + 48.0 <= 720.0;
     let fit_text_w = widgets::text_width(ui.painter(), "Fit", theme::font(12.0));
-    let fit_w = 9.0 * 2.0 + 15.0 + 5.0 + fit_text_w;
+    let fit_w = if compact_chrome {
+        9.0 * 2.0 + 15.0
+    } else {
+        9.0 * 2.0 + 15.0 + 5.0 + fit_text_w
+    };
     let zoom_inner_w = 30.0 + 42.0 + 30.0 + 7.0 + fit_w + 4.0 * 2.0;
     let zoom_w = zoom_inner_w + 4.0 * 2.0;
     let zoom_h = 30.0 + 4.0 * 2.0;
@@ -1341,9 +1481,11 @@ fn show_map_view(
             let Some(point) = group.point else {
                 continue;
             };
-            let pos = fit.to_screen(point, view, stage_rect);
-            if stage_rect.expand(12.0).contains(pos) {
-                dot_hits.push((group.code.clone(), pos));
+            for off in view.wrap_offsets() {
+                let pos = fit.to_screen(pos2(point.x + off, point.y), view, stage_rect);
+                if stage_rect.expand(12.0).contains(pos) {
+                    dot_hits.push((group.code.clone(), pos));
+                }
             }
         }
     }
@@ -1385,10 +1527,32 @@ fn show_map_view(
             && let Some(pos) = pointer
             && !over_tools
         {
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
-            if scroll.abs() > 0.01 {
+            // Legacy wheel math (`Locations.tsx` onWheel): CSS-pixel deltaY
+            // (sign flipped: wheel-up is negative there, positive in egui),
+            // factor = exp(-deltaY * unit * 0.0018) clamped to [0.5, 2].
+            // egui reports wheel lines at 40pt/line in raw_scroll_delta,
+            // which would zoom far slower than the browser's ~120 physical
+            // px per notch, so convert per event unit instead: one notch is
+            // 120 physical px = 120 / pixels_per_point CSS px; point deltas
+            // arrive already in logical (CSS-like) points; page deltas use
+            // the stage height, mirroring deltaMode 2.
+            let ppp = ui.ctx().pixels_per_point();
+            let css_delta: f32 = ui.input(|i| {
+                let mut total = 0.0f32;
+                for event in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                        total += match unit {
+                            egui::MouseWheelUnit::Line => delta.y * 120.0 / ppp,
+                            egui::MouseWheelUnit::Point => delta.y,
+                            egui::MouseWheelUnit::Page => delta.y * stage_rect.height(),
+                        };
+                    }
+                }
+                total
+            });
+            if css_delta.abs() > 0.01 {
                 let (fx, fy) = fit.fraction(pos, stage_rect);
-                let factor = (scroll * 0.0018).exp().clamp(0.5, 2.0);
+                let factor = (css_delta * 0.0018).exp().clamp(0.5, 2.0);
                 view = view.zoom_at(factor, fx, fy);
                 ui_state.map_view = view;
             }
@@ -1501,15 +1665,9 @@ fn show_map_view(
         .as_shape(stage_rect, CornerRadius::same(22)),
     );
     let stage_clip = painter.with_clip_rect(stage_rect);
-    stage_clip.rect_filled(stage_rect, CornerRadius::same(22), theme::OCEAN);
-    stage_clip.circle_filled(
-        pos2(
-            stage_rect.center().x,
-            stage_rect.top() + stage_rect.height() * 0.42,
-        ),
-        stage_rect.width() * 0.6,
-        Color32::from_rgba_unmultiplied(28, 48, 70, 70),
-    );
+    // Filled stage panel (SURFACE against the BG page) so the map frame
+    // reads as a distinct panel, not just a hairline on the background.
+    stage_clip.rect_filled(stage_rect, CornerRadius::same(22), theme::SURFACE);
     paint_locations_world(
         ctx.world,
         ctx.mesh,
@@ -1530,7 +1688,7 @@ fn show_map_view(
     stage_clip.rect_stroke(
         stage_rect,
         CornerRadius::same(22),
-        Stroke::new(1.0_f32, theme::LINE_STRONG),
+        Stroke::new(1.5_f32, theme::LINE_STRONG),
         StrokeKind::Inside,
     );
 
@@ -1541,21 +1699,23 @@ fn show_map_view(
         let Some(point) = group.point else {
             continue;
         };
-        let pos = fit.to_screen(point, view, stage_rect);
-        if !stage_rect.expand(12.0).contains(pos) {
-            continue;
+        for off in view.wrap_offsets() {
+            let pos = fit.to_screen(pos2(point.x + off, point.y), view, stage_rect);
+            if !stage_rect.expand(12.0).contains(pos) {
+                continue;
+            }
+            let selected = ctx.selected_code == Some(group.code.as_str());
+            let current = ctx.current_code == Some(group.code.as_str());
+            let active = ui_state.active_code.as_deref() == Some(group.code.as_str());
+            let priority = if active {
+                3
+            } else if selected || current {
+                2
+            } else {
+                0
+            };
+            dots.push((group, pos, priority as f32));
         }
-        let selected = ctx.selected_code == Some(group.code.as_str());
-        let current = ctx.current_code == Some(group.code.as_str());
-        let active = ui_state.active_code.as_deref() == Some(group.code.as_str());
-        let priority = if active {
-            3
-        } else if selected || current {
-            2
-        } else {
-            0
-        };
-        dots.push((group, pos, priority as f32));
     }
     dots.sort_by(|a, b| a.2.total_cmp(&b.2));
     for (group, pos, _) in dots {
@@ -1658,24 +1818,34 @@ fn show_map_view(
         "loc-auto-pill",
         "Automatic",
         "Let the service pick the fastest gateway",
-        Icon::Globe,
+        Icon::Bolt,
         ctx.selected_auto,
         !overlay_open,
     ) && !overlay_open
     {
         ui_state.active_code = None;
-        let node = ctx
-            .current_node
-            .map(nodes::pick_auto_node)
-            .unwrap_or_else(LocationNode::default_auto);
-        try_stage_node(
-            ui_state,
-            ctx.hop,
-            ctx.current_node,
-            ctx.active_key,
-            ctx.active_region_key,
-            node,
-        );
+        // Clicking again while an Automatic draft is staged cancels it,
+        // reverting to the applied selection.
+        if matches!(
+            ui_state.draft.as_ref().map(|d| &d.node),
+            Some(LocationNode::Auto { .. })
+        ) && !ui_state.applying
+        {
+            ui_state.draft = None;
+        } else {
+            let node = ctx
+                .current_node
+                .map(nodes::pick_auto_node)
+                .unwrap_or_else(LocationNode::default_auto);
+            try_stage_node(
+                ui_state,
+                ctx.hop,
+                ctx.current_node,
+                ctx.active_key,
+                ctx.active_region_key,
+                node,
+            );
+        }
     }
     if paint_map_pill(
         ui,
@@ -1683,26 +1853,37 @@ fn show_map_view(
         "loc-random-pill",
         "Random",
         "Pick a random gateway for every connection",
-        Icon::Target,
+        Icon::Layers,
         ctx.selected_random,
         !overlay_open,
     ) && !overlay_open
     {
         ui_state.active_code = None;
-        try_stage_node(
-            ui_state,
-            ctx.hop,
-            ctx.current_node,
-            ctx.active_key,
-            ctx.active_region_key,
-            LocationNode::Random,
-        );
+        // Clicking again while a Random draft is staged cancels it.
+        if matches!(
+            ui_state.draft.as_ref().map(|d| &d.node),
+            Some(LocationNode::Random)
+        ) && !ui_state.applying
+        {
+            ui_state.draft = None;
+        } else {
+            try_stage_node(
+                ui_state,
+                ctx.hop,
+                ctx.current_node,
+                ctx.active_key,
+                ctx.active_region_key,
+                LocationNode::Random,
+            );
+        }
     }
 
     // Legend (pointer-events: none).
     paint_map_legend(&painter, stage_rect);
 
-    // Zoom controls.
+    // Zoom controls. The panel background must paint before the buttons:
+    // painting it afterwards would dim their icons under its translucent fill.
+    paint_zoom_panel_bg(&painter, zoom_rect);
     let at_min_zoom = view.width <= map::MIN_ZOOM_WIDTH + 0.5;
     let is_world = view.width >= map::MAP_WIDTH - 0.5;
     if paint_zoom_button(
@@ -1731,14 +1912,14 @@ fn show_map_view(
         ui,
         zoom_fit,
         Icon::Fit,
-        Some("Fit"),
+        if compact_chrome { None } else { Some("Fit") },
         !is_world && !overlay_open,
         "Show the full world (0)",
     ) {
         view = MapView::full();
         ui_state.map_view = view;
     }
-    paint_zoom_panel(&painter, zoom_rect, zoom_level, zoom_sep_x, view);
+    paint_zoom_panel_fg(&painter, zoom_rect, zoom_level, zoom_sep_x, view);
 
     // Loading / empty overlay.
     if overlay_open {
@@ -1763,6 +1944,26 @@ fn show_map_view(
     paint_rail(ui, ui_state, ctx, rail_rect, actions);
 }
 
+/// Paints one ring as individual segments, skipping artificial dateline
+/// edges: segments lying on the lon ±180 cut (x=0 / x=MAP_WIDTH in map
+/// space, both endpoints) and any segment jumping >400 map units in x
+/// (ring-closing dateline jump). Without this, wrapped views show a
+/// spurious straight seam line where the two world copies meet.
+fn paint_ring_segments(
+    painter: &egui::Painter,
+    ring: &[Pos2],
+    fit: &map::MapFit,
+    view: MapView,
+    rect: Rect,
+    off: f32,
+    stroke: Stroke,
+) {
+    let screen = |p: Pos2| fit.to_screen(pos2(p.x + off, p.y), view, rect);
+    for (a, b) in map::ring_visible_segments(ring) {
+        painter.add(egui::Shape::line_segment([screen(a), screen(b)], stroke));
+    }
+}
+
 fn paint_locations_world(
     world: &World,
     mesh: &mut egui::Mesh,
@@ -1774,61 +1975,67 @@ fn paint_locations_world(
     available_codes: &HashSet<String>,
 ) {
     let fit = view.fit(rect);
-    // Grid lines (shared graticule helpers: no equator, no prime meridian).
+    let offsets = view.wrap_offsets();
+    let shifted = |p: Pos2, off: f32| pos2(p.x + off, p.y);
+    // Grid lines (shared graticule helpers, evenly spaced in screen space).
     let grid = Stroke::new(0.7_f32, theme::GRID);
     for lat in map::graticule_lats() {
-        let y = map::lat_to_y(*lat);
-        painter.add(egui::Shape::line_segment(
-            [
-                fit.to_screen(pos2(0.0, y), view, rect),
-                fit.to_screen(pos2(map::MAP_WIDTH, y), view, rect),
-            ],
-            grid,
-        ));
+        let y = map::lat_to_y(lat);
+        for off in &offsets {
+            painter.add(egui::Shape::line_segment(
+                [
+                    fit.to_screen(shifted(pos2(0.0, y), *off), view, rect),
+                    fit.to_screen(shifted(pos2(map::MAP_WIDTH, y), *off), view, rect),
+                ],
+                grid,
+            ));
+        }
     }
     for lon in map::graticule_lons() {
         let x = map::lon_to_x(lon as f32);
-        painter.add(egui::Shape::line_segment(
-            [
-                fit.to_screen(pos2(x, 0.0), view, rect),
-                fit.to_screen(pos2(x, map::map_height()), view, rect),
-            ],
-            grid,
-        ));
-    }
-
-    let mut index = 0usize;
-    for country in &world.countries {
-        let color = if selected_code == Some(country.code) {
-            theme::LAND_SELECTED
-        } else if hovered_code == Some(country.code) {
-            theme::LAND_HOVER
-        } else if available_codes.contains(country.code) {
-            theme::LAND_AVAILABLE
-        } else {
-            theme::LAND
-        };
-        for ring in &country.rings {
-            for point in ring {
-                let vertex = &mut mesh.vertices[index];
-                vertex.pos = fit.to_screen(*point, view, rect);
-                vertex.color = color;
-                index += 1;
-            }
+        for off in &offsets {
+            painter.add(egui::Shape::line_segment(
+                [
+                    fit.to_screen(shifted(pos2(x, 0.0), *off), view, rect),
+                    fit.to_screen(shifted(pos2(x, map::map_height()), *off), view, rect),
+                ],
+                grid,
+            ));
         }
     }
-    if index == mesh.vertices.len() {
-        painter.add(egui::Shape::mesh(mesh.clone()));
+
+    for off in &offsets {
+        let mut index = 0usize;
+        for country in &world.countries {
+            let color = if selected_code == Some(country.code) {
+                theme::LAND_SELECTED
+            } else if hovered_code == Some(country.code) {
+                theme::LAND_HOVER
+            } else if available_codes.contains(country.code) {
+                theme::LAND_AVAILABLE
+            } else {
+                theme::LAND
+            };
+            for ring in &country.rings {
+                for point in ring {
+                    let vertex = &mut mesh.vertices[index];
+                    vertex.pos = fit.to_screen(shifted(*point, *off), view, rect);
+                    vertex.color = color;
+                    index += 1;
+                }
+            }
+        }
+        if index == mesh.vertices.len() {
+            painter.add(egui::Shape::mesh(mesh.clone()));
+        }
     }
 
-    let base = Stroke::new(0.55_f32, theme::COUNTRY_STROKE);
-    for country in &world.countries {
-        for ring in &country.rings {
-            let points: Vec<Pos2> = ring
-                .iter()
-                .map(|point| fit.to_screen(*point, view, rect))
-                .collect();
-            painter.add(egui::Shape::closed_line(points, base));
+    let base = Stroke::new(0.9_f32, theme::COUNTRY_STROKE);
+    for off in &offsets {
+        for country in &world.countries {
+            for ring in &country.rings {
+                paint_ring_segments(painter, ring, &fit, view, rect, *off, base);
+            }
         }
     }
     for (code, stroke) in [
@@ -1843,12 +2050,10 @@ fn paint_locations_world(
     ] {
         let Some(code) = code else { continue };
         if let Some(index) = world.index_of(code) {
-            for ring in &world.countries[index].rings {
-                let points: Vec<Pos2> = ring
-                    .iter()
-                    .map(|point| fit.to_screen(*point, view, rect))
-                    .collect();
-                painter.add(egui::Shape::closed_line(points, stroke));
+            for off in &offsets {
+                for ring in &world.countries[index].rings {
+                    paint_ring_segments(painter, ring, &fit, view, rect, *off, stroke);
+                }
             }
         }
     }
@@ -1926,13 +2131,7 @@ fn paint_map_legend(painter: &egui::Painter, stage_rect: Rect) {
     let font = theme::font(11.5);
     let res_w = widgets::text_width(painter, "Residential", font.clone());
     let dc_w = widgets::text_width(painter, "Datacenter", font.clone());
-    let hint = "Drag to pan · Scroll to zoom";
-    let hint_w = widgets::text_width(painter, hint, font.clone());
-    let show_hint = stage_rect.width() > 520.0;
-    let mut width = 12.0 * 2.0 + 8.0 + 5.0 + res_w + 13.0 + 8.0 + 5.0 + dc_w;
-    if show_hint {
-        width += 13.0 + hint_w;
-    }
+    let width = 12.0 * 2.0 + 8.0 + 5.0 + res_w + 13.0 + 8.0 + 5.0 + dc_w;
     let rect = Rect::from_min_size(
         pos2(stage_rect.left() + 16.0, stage_rect.bottom() - 16.0 - 24.0),
         vec2(width, 24.0),
@@ -1965,25 +2164,13 @@ fn paint_map_legend(painter: &egui::Painter, stage_rect: Rect) {
         font.clone(),
         theme::TEXT_DIM,
     );
-    x += dc_w + 13.0;
-    if show_hint {
-        painter.text(
-            pos2(x, cy),
-            Align2::LEFT_CENTER,
-            hint,
-            font,
-            theme::TEXT_DIM.gamma_multiply(0.75),
-        );
-    }
+    let _ = dc_w;
 }
 
-fn paint_zoom_panel(
-    painter: &egui::Painter,
-    rect: Rect,
-    level_rect: Rect,
-    sep_x: f32,
-    view: MapView,
-) {
+/// Zoom HUD container background. Painted before the buttons so their
+/// icons sit on top of the translucent panel fill (legacy `.map-zoom` is
+/// the flex container behind its buttons).
+fn paint_zoom_panel_bg(painter: &egui::Painter, rect: Rect) {
     // `.map-zoom { box-shadow: 0 8px 24px rgba(0,0,0,.35) }`.
     painter.add(
         Shadow {
@@ -2001,11 +2188,21 @@ fn paint_zoom_panel(
         Stroke::new(1.0_f32, theme::LINE_STRONG),
         StrokeKind::Inside,
     );
+}
+
+/// Zoom HUD level readout and separator, painted after the buttons.
+fn paint_zoom_panel_fg(
+    painter: &egui::Painter,
+    rect: Rect,
+    level_rect: Rect,
+    sep_x: f32,
+    view: MapView,
+) {
     painter.text(
         level_rect.center(),
         Align2::CENTER_CENTER,
         format!("{}%", (view.zoom_factor() * 100.0).round() as i32),
-        theme::font(11.5),
+        theme::font_semibold(11.5),
         theme::TEXT_2,
     );
     painter.line_segment(
@@ -2207,7 +2404,7 @@ fn paint_rail(
         rail_rect,
         CornerRadius::same(22),
         theme::SURFACE,
-        Stroke::new(1.0_f32, theme::LINE),
+        Stroke::new(1.5_f32, theme::LINE_STRONG),
         StrokeKind::Inside,
     );
     let inner = rail_rect.shrink(1.0);
@@ -2258,11 +2455,9 @@ fn paint_rail(
                 CornerRadius::same(12),
                 mix_color(theme::SURFACE, theme::VIOLET, 0.10),
             );
-            rail_clip.rect_filled(
-                Rect::from_min_size(pick_rect.min, vec2(3.0, pick_rect.height())),
-                CornerRadius::same(2),
-                theme::VIOLET,
-            );
+            // No accent bar here: at the box edge it collides with the
+            // rounded corner and reads as detached/misaligned. The tint,
+            // border, and Staged badge carry the state.
         } else if pick_hovered {
             rail_clip.rect_filled(
                 pick_rect,
@@ -2270,6 +2465,12 @@ fn paint_rail(
                 mix_color(theme::SURFACE, Color32::WHITE, 0.045),
             );
         }
+        rail_clip.rect_stroke(
+            pick_rect,
+            CornerRadius::same(12),
+            Stroke::new(1.2_f32, theme::COUNTRY_STROKE),
+            StrokeKind::Inside,
+        );
         let flag_rect = Rect::from_min_size(
             pos2(pick_rect.left() + 8.0, pick_rect.center().y - 11.5),
             vec2(32.0, 23.0),
@@ -2432,7 +2633,10 @@ fn paint_rail(
                         .id_salt(("loc-rail-scroll", &group.code))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(body_w);
+                            // Available width inside the scroll viewport
+                            // (excludes the scrollbar): forcing the full
+                            // panel width pushed rows past the right border.
+                            ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 0.0;
                             if let Some(event) = show_country_regions(
                                 ui,
@@ -2446,12 +2650,16 @@ fn paint_rail(
                                 active_region_key,
                                 shown_key,
                                 &mut ui_state.collapsed_regions,
+                                &mut ui_state.favorite_gateways,
                                 flags,
                                 false,
                                 hop,
                             ) {
                                 staged_event = Some(event);
                             }
+                            // Trailing padding so the last row sits inside
+                            // the panel border instead of flush against it.
+                            ui.add_space(10.0);
                         });
                 },
             );
@@ -2479,9 +2687,12 @@ fn paint_rail(
                         active_region_key,
                         LocationNode::Gateway { id },
                     ),
+                    RegionEvent::ToggleFavorite(id) => toggle_favorite(ui_state, hop, &id),
                 }
             }
         }
+    } else if paint_rail_favorites(ui, ui_state, ctx, content_rect) {
+        // Favorites list rendered (and handled) inside paint_rail_favorites.
     } else {
         paint_rail_empty(&rail_clip, content_rect);
     }
@@ -2511,6 +2722,183 @@ fn paint_rail(
     }
 }
 
+/// Favorites section shown in the rail when no country is active and the
+/// current hop has pinned gateways. Returns true when rendered.
+fn paint_rail_favorites(
+    ui: &mut Ui,
+    ui_state: &mut LocationsUi,
+    ctx: &ScreenCtx<'_>,
+    rect: Rect,
+) -> bool {
+    let favorites: Vec<&Gateway> = ctx
+        .gateways
+        .iter()
+        .filter(|gw| {
+            ui_state
+                .favorite_gateways
+                .contains(&favorite_key(ctx.hop, &gw.identity_key))
+        })
+        .collect();
+    if favorites.is_empty() {
+        return false;
+    }
+    let painter = ui.painter().clone();
+    let clip = painter.with_clip_rect(rect);
+    let header_h = 44.0;
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), header_h));
+    clip.text(
+        header.center(),
+        Align2::CENTER_CENTER,
+        format!("Favorites · {} pinned {}", favorites.len(), ctx.hop.lower()),
+        theme::font(13.5),
+        theme::TEXT,
+    );
+    clip.line_segment(
+        [header.left_bottom(), header.right_bottom()],
+        Stroke::new(1.0_f32, theme::LINE),
+    );
+    let body = Rect::from_min_max(header.left_bottom(), rect.max);
+    let hop = ctx.hop;
+    let mixnet = ctx.mixnet;
+    let current_node = ctx.current_node;
+    let active_key = ctx.active_key;
+    let active_region_key = ctx.active_region_key;
+    let mut staged: Option<String> = None;
+    let mut unpinned: Option<String> = None;
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(body)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_width(body.width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ScrollArea::vertical()
+                .id_salt("loc-favorites-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Scroll-viewport width (excludes scrollbar), as above.
+                    let row_w = ui.available_width();
+                    ui.set_width(row_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for gw in &favorites {
+                        let row_h = 52.0;
+                        let (row_rect, _) =
+                            ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                        let resp = ui.interact(
+                            row_rect,
+                            Id::new(("loc-favorite-row", &gw.identity_key)),
+                            Sense::click(),
+                        );
+                        let row_clip = clip.with_clip_rect(row_rect);
+                        if resp.hovered() {
+                            row_clip.rect_filled(
+                                row_rect,
+                                CornerRadius::ZERO,
+                                mix_color(theme::SURFACE, Color32::WHITE, 0.045),
+                            );
+                        }
+                        // Left pin is the unpin button (tooltip on hover).
+                        let pin_rect = Rect::from_center_size(
+                            pos2(row_rect.left() + 20.0, row_rect.center().y),
+                            vec2(30.0, 30.0),
+                        );
+                        let pin_resp = ui.interact(
+                            pin_rect,
+                            Id::new(("loc-favorite-unpin", &gw.identity_key)),
+                            Sense::click(),
+                        );
+                        if pin_resp.hovered() {
+                            row_clip.rect_filled(pin_rect, CornerRadius::same(8), theme::SURFACE_2);
+                        }
+                        paint_icon(
+                            &row_clip,
+                            pin_rect.center(),
+                            14.0,
+                            Icon::Pin,
+                            if pin_resp.hovered() {
+                                theme::TEXT
+                            } else {
+                                theme::ACCENT_STRONG
+                            },
+                            1.8 * 14.0 / 24.0,
+                        );
+                        let pin_resp = tooltips::attach_tooltip(pin_resp, "Unpin favorite gateway");
+                        let name = widgets::truncate_text(
+                            &row_clip,
+                            &gw.name,
+                            theme::font(13.5),
+                            (row_rect.width() - 48.0 - 36.0).max(0.0),
+                        );
+                        row_clip.text(
+                            pos2(row_rect.left() + 38.0, row_rect.center().y - 8.0),
+                            Align2::LEFT_CENTER,
+                            name,
+                            theme::font(13.5),
+                            theme::TEXT,
+                        );
+                        let meta = gw
+                            .location
+                            .as_ref()
+                            .map(|loc| {
+                                [
+                                    loc.city.clone(),
+                                    nodes::country_name(&loc.two_letter_iso_country_code),
+                                ]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                            })
+                            .unwrap_or_default();
+                        if !meta.is_empty() {
+                            row_clip.text(
+                                pos2(row_rect.left() + 38.0, row_rect.center().y + 11.0),
+                                Align2::LEFT_CENTER,
+                                widgets::truncate_text(
+                                    &row_clip,
+                                    &meta,
+                                    theme::font(11.5),
+                                    (row_rect.width() - 48.0 - 36.0).max(0.0),
+                                ),
+                                theme::font(11.5),
+                                theme::TEXT_DIM,
+                            );
+                        }
+                        // Right side: load/status score bars, like gateway rows.
+                        paint_score_bars(
+                            &row_clip,
+                            pos2(row_rect.right() - 24.0, row_rect.center().y),
+                            nodes::gateway_score(gw, mixnet),
+                        );
+                        if pin_resp.clicked() {
+                            unpinned = Some(gw.identity_key.clone());
+                        } else if resp.clicked() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            staged = Some(gw.identity_key.clone());
+                        }
+                        if pin_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                    }
+                    ui.add_space(10.0);
+                });
+        },
+    );
+    if let Some(id) = unpinned {
+        toggle_favorite(ui_state, hop, &id);
+    } else if let Some(id) = staged {
+        try_stage_node(
+            ui_state,
+            hop,
+            current_node,
+            active_key,
+            active_region_key,
+            LocationNode::Gateway { id },
+        );
+    }
+    true
+}
+
 fn paint_rail_empty(painter: &egui::Painter, rect: Rect) {
     let cx = rect.center().x;
     let top = (rect.center().y - 86.0).max(rect.top() + 24.0);
@@ -2534,59 +2922,11 @@ fn paint_rail_empty(painter: &egui::Painter, rect: Rect) {
     let body = "Select a dot or a highlighted country on the map to stage it, review its gateways, then apply.";
     let galley = painter.layout(body.to_owned(), theme::font(12.5), theme::TEXT_DIM, 250.0);
     let body_w = galley.size().x;
-    let body_h = galley.size().y;
     painter.galley(
         pos2(cx - body_w * 0.5, top + 52.0 + 8.0 + 20.0 + 8.0),
         galley,
         theme::TEXT_DIM,
     );
-    // Tips row: Scroll to zoom / Drag to pan / Double-click to zoom in.
-    let tips = [
-        ("Scroll", "to zoom"),
-        ("Drag", "to pan"),
-        ("Double-click", "to zoom in"),
-    ];
-    let bold_font = theme::font(11.5);
-    let font = theme::font(11.5);
-    let widths: Vec<f32> = tips
-        .iter()
-        .map(|(bold, rest)| {
-            18.0 + widgets::text_width(painter, bold, bold_font.clone())
-                + 4.0
-                + widgets::text_width(painter, rest, font.clone())
-        })
-        .collect();
-    let total: f32 = widths.iter().sum::<f32>() + 6.0 * (tips.len() - 1) as f32;
-    let mut x = cx - total * 0.5;
-    let y = top + 52.0 + 8.0 + 20.0 + 8.0 + body_h + 10.0;
-    for ((bold, rest), w) in tips.iter().zip(widths.iter()) {
-        let pill = Rect::from_min_size(pos2(x, y), vec2(*w, 24.0));
-        painter.rect(
-            pill,
-            CornerRadius::same(theme::RADIUS_PILL),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-            Stroke::new(1.0_f32, theme::LINE),
-            StrokeKind::Inside,
-        );
-        let cy = pill.center().y;
-        let mut tx = pill.left() + 9.0;
-        painter.text(
-            pos2(tx, cy),
-            Align2::LEFT_CENTER,
-            *bold,
-            bold_font.clone(),
-            theme::TEXT_2,
-        );
-        tx += widgets::text_width(painter, bold, bold_font.clone()) + 4.0;
-        painter.text(
-            pos2(tx, cy),
-            Align2::LEFT_CENTER,
-            *rest,
-            font.clone(),
-            theme::TEXT_DIM,
-        );
-        x += w + 6.0;
-    }
 }
 
 fn show_apply_bar(
@@ -3010,6 +3350,7 @@ fn show_list_view(
                                         &group.code,
                                         &ui_state.collapsed_regions,
                                         true,
+                                        hop,
                                     ) + 18.0;
                                 let (detail_rect, _) = ui.allocate_exact_size(
                                     vec2(row_w, detail_h.max(40.0)),
@@ -3048,6 +3389,7 @@ fn show_list_view(
                                             active_region_key,
                                             shown_key,
                                             &mut ui_state.collapsed_regions,
+                                            &mut ui_state.favorite_gateways,
                                             flags,
                                             true,
                                             hop,
@@ -3080,10 +3422,14 @@ fn show_list_view(
                                             active_region_key,
                                             LocationNode::Gateway { id },
                                         ),
+                                        RegionEvent::ToggleFavorite(id) => {
+                                            toggle_favorite(ui_state, hop, &id)
+                                        }
                                     }
                                 }
                             }
                         }
+                        ui.add_space(10.0);
                     });
             },
         );
@@ -3128,6 +3474,7 @@ fn show_country_regions(
     active_region_key: Option<&str>,
     shown_key: Option<&str>,
     collapsed_regions: &mut HashSet<String>,
+    favorite_gateways: &mut HashSet<String>,
     flags: Option<&FlagAtlas>,
     boxed: bool,
     hop: Hop,
@@ -3147,7 +3494,7 @@ fn show_country_regions(
         if boxed && index > 0 {
             ui.add_space(10.0);
         }
-        let collapse_key = format!("{country_code}:{name}");
+        let collapse_key = collapsed_key(hop, country_code, name);
         let collapsed = collapsed_regions.contains(&collapse_key);
         let block_h = header_h
             + if collapsed {
@@ -3397,7 +3744,8 @@ fn show_country_regions(
                 let pick_left = right - pick_w;
                 let score_right = pick_left - if pick_w > 0.0 { 6.0 } else { 0.0 };
                 let score_left = score_right - score_w;
-                let main_right = score_left - 9.0;
+                // Reserve room for the favorite (pin) toggle left of the score.
+                let main_right = score_left - 9.0 - 34.0;
                 let main_w = (main_right - left).max(0.0);
 
                 let name_y = row_rect.top() + pad_top + 8.5;
@@ -3476,6 +3824,49 @@ fn show_country_regions(
                         staged,
                     );
                 }
+                // Favorite (pin) toggle for this gateway.
+                let fav_key = favorite_key(hop, &gw.identity_key);
+                let is_fav = favorite_gateways.contains(&fav_key);
+                let star_rect = Rect::from_center_size(
+                    pos2(score_left - 9.0 - 15.0, row_rect.center().y),
+                    vec2(30.0, 30.0),
+                );
+                let star_resp = ui.interact(
+                    star_rect,
+                    Id::new(("loc-gw-favorite", country_code, &gw.identity_key)),
+                    Sense::click(),
+                );
+                if star_resp.hovered() {
+                    clip.rect_filled(star_rect, CornerRadius::same(8), theme::SURFACE_2);
+                }
+                paint_icon(
+                    &clip,
+                    star_rect.center(),
+                    15.0,
+                    Icon::Pin,
+                    if is_fav {
+                        theme::ACCENT_STRONG
+                    } else if star_resp.hovered() {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_DIM
+                    },
+                    1.8 * 15.0 / 24.0,
+                );
+                let star_resp = tooltips::attach_tooltip(
+                    star_resp,
+                    if is_fav {
+                        "Unpin favorite gateway"
+                    } else {
+                        "Pin as favorite gateway"
+                    },
+                );
+                if star_resp.clicked() && event.is_none() {
+                    event = Some(RegionEvent::ToggleFavorite(gw.identity_key.clone()));
+                }
+                if star_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
                 let row_tip = if is_exit {
                     format!("Select {} as the exit gateway", gw.name)
                 } else {
@@ -3500,13 +3891,14 @@ fn regions_height(
     country_code: &str,
     collapsed: &HashSet<String>,
     boxed: bool,
+    hop: Hop,
 ) -> f32 {
     let groups = nodes::region_groups_refs(filtered);
     let header_h = 36.0;
     let row_h = if boxed { 56.0 } else { 58.0 };
     let mut total = 0.0;
     for (index, (name, gws)) in groups.iter().enumerate() {
-        let key = format!("{country_code}:{name}");
+        let key = collapsed_key(hop, country_code, name);
         let is_collapsed = collapsed.contains(&key);
         total += header_h
             + if is_collapsed {
@@ -3810,6 +4202,26 @@ mod tests {
     use crate::bridge::BridgeEvent;
     use crate::nodes::RegionDraft;
     use nym_vpn_lib_types::VpnServiceConfig;
+
+    #[test]
+    fn collapsed_and_favorite_keys_are_per_hop_and_toggle() {
+        assert_ne!(
+            collapsed_key(Hop::Entry, "US", "California"),
+            collapsed_key(Hop::Exit, "US", "California")
+        );
+        let mut ui = LocationsUi::default();
+        toggle_favorite(&mut ui, Hop::Exit, "gw1");
+        assert!(
+            ui.favorite_gateways
+                .contains(&favorite_key(Hop::Exit, "gw1"))
+        );
+        assert!(
+            !ui.favorite_gateways
+                .contains(&favorite_key(Hop::Entry, "gw1"))
+        );
+        toggle_favorite(&mut ui, Hop::Exit, "gw1");
+        assert!(ui.favorite_gateways.is_empty());
+    }
 
     fn gateway_with(id: &str, code: &str, region: &str, city: &str) -> Gateway {
         Gateway {

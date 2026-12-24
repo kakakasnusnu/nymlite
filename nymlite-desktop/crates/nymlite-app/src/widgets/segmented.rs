@@ -15,7 +15,7 @@ const BUTTON_H: f32 = 30.0;
 const TOTAL_H: f32 = BUTTON_H + PAD * 2.0 + 2.0;
 
 pub fn segmented_size(painter: &Painter, options: &[&str]) -> Vec2 {
-    let font = theme::font(13.0);
+    let font = theme::font_semibold(13.0);
     let mut width = PAD * 2.0 + 2.0;
     for (i, label) in options.iter().enumerate() {
         width += text_width(painter, label, font.clone()) + 26.0;
@@ -45,7 +45,7 @@ pub fn segmented_at(
         StrokeKind::Inside,
     );
 
-    let font = theme::font(13.0);
+    let font = theme::font_semibold(13.0);
     let mut x = rect.left() + 1.0 + PAD;
     let button_y = rect.top() + 1.0 + PAD;
     let mut clicked = None;
@@ -127,7 +127,7 @@ pub fn paint_segment_label(painter: &Painter, center: Pos2, label: &str, active:
         center,
         Align2::CENTER_CENTER,
         label,
-        theme::font(13.0),
+        theme::font_semibold(13.0),
         color,
     );
 }

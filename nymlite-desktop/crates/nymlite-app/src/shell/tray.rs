@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use nym_vpn_lib_types::TunnelState;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -22,11 +22,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GetCursorPos, HICON, HMENU, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    UnregisterClassW, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    DestroyMenu, DestroyWindow, GetCursorPos, HICON, HMENU, IsWindowVisible, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SW_SHOW,
+    SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, UnregisterClassW, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 use crate::bridge::DaemonState;
@@ -108,6 +108,10 @@ pub fn tray_icon_kind(tunnel: Option<&TunnelState>, daemon: Option<&DaemonState>
 pub enum TrayAction {
     ToggleWindow,
     ShowWindow,
+    /// Internal wake-up companion: queued behind Connect/Disconnect when
+    /// issued from the tray while hidden (the native show that wakes the
+    /// event loop is immediately undone once the action has drained).
+    HideWindow,
     Connect,
     Disconnect,
     ShowConnect,
@@ -274,12 +278,91 @@ pub fn drain_actions() -> Vec<TrayAction> {
     }
 }
 
-fn push_action(action: TrayAction) {
+/// Main window handle, recorded at shell initialization so the tray window
+/// proc can show the window natively (see [`push_action`]).
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Records the main window handle for tray-initiated native shows.
+pub fn set_main_hwnd(hwnd: isize) {
+    MAIN_HWND.store(hwnd, Ordering::SeqCst);
+}
+
+fn main_visible() -> bool {
+    let hwnd = MAIN_HWND.load(Ordering::SeqCst);
+    hwnd != 0 && unsafe { IsWindowVisible(hwnd as HWND) != 0 }
+}
+
+fn native_show_main() {
+    let hwnd = MAIN_HWND.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd as HWND, SW_SHOW);
+            SetForegroundWindow(hwnd as HWND);
+        }
+    }
+}
+
+fn enqueue(action: TrayAction) {
     match ACTION_QUEUE.lock() {
         Ok(mut queue) => queue.push_back(action),
         Err(poisoned) => poisoned.into_inner().push_back(action),
     }
+}
+
+/// Queues a tray action for the UI thread.
+///
+/// While the main window is hidden to tray, egui's repaint wake-up alone
+/// does not resume the event loop, so queued actions would never drain
+/// (show-from-tray, tray Connect/Disconnect and tray Quit all stalled).
+/// The window proc therefore decides show-vs-hide natively at click time:
+/// a toggle while hidden becomes a native show plus a queued
+/// [`TrayAction::ShowWindow`] (so the drain does not immediately re-hide
+/// it). Power/quit actions issued while hidden also native-show to wake
+/// the loop; power actions queue a trailing [`TrayAction::HideWindow`]
+/// so the window disappears again once they have been handled.
+fn push_action(action: TrayAction) {
+    let visible = main_visible();
+    match action {
+        TrayAction::ToggleWindow if !visible => {
+            native_show_main();
+            enqueue(TrayAction::ShowWindow);
+        }
+        TrayAction::ShowWindow
+        | TrayAction::ShowConnect
+        | TrayAction::ShowLocations
+        | TrayAction::ShowSettings => {
+            if !visible {
+                native_show_main();
+            }
+            enqueue(action);
+        }
+        TrayAction::Connect | TrayAction::Disconnect => {
+            enqueue(action);
+            if !visible {
+                native_show_main();
+                enqueue(TrayAction::HideWindow);
+            }
+        }
+        TrayAction::Quit => {
+            if !visible {
+                native_show_main();
+            }
+            enqueue(action);
+        }
+        other => enqueue(other),
+    }
     wake_ui();
+}
+
+/// Drops a queued toggle (double-click arrives after the first click's
+/// `WM_LBUTTONUP` queued one, but before the UI thread could drain it).
+fn cancel_pending_toggle() {
+    match ACTION_QUEUE.lock() {
+        Ok(mut queue) => queue.retain(|action| *action != TrayAction::ToggleWindow),
+        Err(poisoned) => poisoned
+            .into_inner()
+            .retain(|action| *action != TrayAction::ToggleWindow),
+    }
 }
 
 fn wake_ui() {
@@ -328,7 +411,10 @@ unsafe extern "system" fn shell_wndproc(
         let event = lparam as u32;
         match event {
             WM_LBUTTONUP => push_action(TrayAction::ToggleWindow),
-            WM_LBUTTONDBLCLK => push_action(TrayAction::ShowWindow),
+            WM_LBUTTONDBLCLK => {
+                cancel_pending_toggle();
+                push_action(TrayAction::ShowWindow);
+            }
             WM_RBUTTONUP | WM_CONTEXTMENU => unsafe { show_tray_menu(hwnd) },
             _ => {}
         }
