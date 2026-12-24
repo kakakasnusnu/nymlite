@@ -576,7 +576,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             // an oversized `.connect-map` frame: width min(100% - 32px, 1060),
             // aspect ratio from the map, centered vertically in the stage.
             // It is NOT shrunk to fit the stage height.
-            let (stage_rect, map_rect) =
+            let (stage_rect, mut map_rect) =
                 connect_stage_and_map(rect, card_top, ctx.screen_rect().height());
             let map_ok =
                 map_rect.width() > 1.0 && map_rect.height() > 1.0 && stage_rect.height() > 0.0;
@@ -588,6 +588,26 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 snap.entry_marker.as_ref(),
                 snap.exit_marker.as_ref(),
             );
+            // Marker-aware vertical anchor: shift the cover-fit map so the
+            // marker pair sits centered in the visible stage (and the lower
+            // marker clears the dock/fade), then re-project.
+            let marker_ys: Vec<f32> = [entry_pos, exit_pos]
+                .iter()
+                .flatten()
+                .map(|p| p.y)
+                .collect();
+            let dy = marker_anchor_offset(map_rect, stage_rect, &marker_ys);
+            let (entry_pos, exit_pos) = if dy.abs() > 0.01 {
+                map_rect = map_rect.translate(vec2(0.0, dy));
+                markers_screen_points(
+                    map_rect,
+                    view,
+                    snap.entry_marker.as_ref(),
+                    snap.exit_marker.as_ref(),
+                )
+            } else {
+                (entry_pos, exit_pos)
+            };
             let stage_painter = painter.with_clip_rect(stage_rect);
 
             // Draw the world, route arc and markers. The Connect map is the
@@ -1329,12 +1349,14 @@ fn paint_circle_glow(painter: &Painter, center: Pos2, diameter: f32, blur: u8, c
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Height of the Connect stage bottom fade (points).
-const STAGE_FADE_H: f32 = 150.0;
+/// Height of the Connect stage bottom fade (points). Kept short and low:
+/// it softens the crop edge above the dock, it must not dim a band of map.
+const STAGE_FADE_H: f32 = 80.0;
 
 /// Fades the bottom of the Connect map stage into the window background so
 /// the cropped map edge (and the ocean areas flanking the dock card) blend
-/// out instead of ending in a hard line. Painted after world+arc but before
+/// out instead of ending in a hard line. Eased three-stop gradient (barely
+/// there at the top, full at the dock). Painted after world+arc but before
 /// markers, so pins stay crisp.
 fn paint_stage_bottom_fade(painter: &Painter, stage_rect: Rect) {
     let fade_top = stage_rect.bottom() - STAGE_FADE_H;
@@ -1347,18 +1369,67 @@ fn paint_stage_bottom_fade(painter: &Painter, stage_rect: Rect) {
         uv: egui::epaint::WHITE_UV,
         color: Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a),
     };
+    // (y offset from fade_top, alpha) stops: eased in, full at the bottom.
+    let stops = [
+        (0.0_f32, 0_u8),
+        (STAGE_FADE_H * 0.55, 70),
+        (STAGE_FADE_H, 255),
+    ];
     let mut mesh = egui::Mesh::default();
-    mesh.vertices
-        .push(vertex(pos2(stage_rect.left(), fade_top), 0));
-    mesh.vertices
-        .push(vertex(pos2(stage_rect.right(), fade_top), 0));
-    mesh.vertices
-        .push(vertex(pos2(stage_rect.left(), stage_rect.bottom()), 255));
-    mesh.vertices
-        .push(vertex(pos2(stage_rect.right(), stage_rect.bottom()), 255));
+    for &(dy, a) in &stops {
+        mesh.vertices
+            .push(vertex(pos2(stage_rect.left(), fade_top + dy), a));
+        mesh.vertices
+            .push(vertex(pos2(stage_rect.right(), fade_top + dy), a));
+    }
     mesh.add_triangle(0, 2, 3);
     mesh.add_triangle(0, 3, 1);
+    mesh.add_triangle(2, 4, 5);
+    mesh.add_triangle(2, 5, 3);
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Vertical shift for the cover-fit map rect so the route markers land
+/// centered in the *visible* stage area (above the dock), instead of the
+/// fixed 40% top-crop anchor fighting the route framing. Clamped so the
+/// map still covers the stage bottom, pulled up so the lowest marker stays
+/// above the bottom fade, and pushed down (past top coverage) when needed
+/// to keep the highest marker on-screen.
+fn marker_anchor_offset(map_rect: Rect, stage_rect: Rect, marker_ys: &[f32]) -> f32 {
+    let Some((&top_y, &bottom_y)) = marker_ys
+        .iter()
+        .min_by(|a, b| a.total_cmp(b))
+        .zip(marker_ys.iter().max_by(|a, b| a.total_cmp(b)))
+    else {
+        return 0.0;
+    };
+    let content_top = stage_rect.top() + 4.0;
+    let stage_bottom = stage_rect.bottom();
+    let content_h = (stage_bottom - content_top).max(0.0);
+    let desired_mid = content_top + content_h * 0.45;
+    let dy_desired = desired_mid - (top_y + bottom_y) * 0.5;
+    // Coverage: map must keep covering [content_top, stage_bottom].
+    let dy_min = stage_bottom - map_rect.bottom();
+    let dy_max = content_top - map_rect.top();
+    let (lo, hi) = if dy_min <= dy_max {
+        (dy_min, dy_max)
+    } else {
+        (dy_max, dy_min)
+    };
+    let mut dy = dy_desired.clamp(lo, hi);
+    // Highest marker inside the top edge. This may exceed the coverage
+    // clamp `hi`: the gap it opens is above the map's top edge (arctic
+    // ocean, painted in the window background color), while a marker
+    // pushed off-screen is a functional loss. Bottom coverage (`lo`)
+    // stays hard — a gap there would sit right above the dock.
+    let top_dy = content_top + MARKER_PIN_RADIUS + 9.0 - top_y;
+    dy = dy.max(top_dy);
+    // Lowest marker (plus pin radius + margin) above the fade start.
+    // Applied last so the dock-side marker wins when a very tall span
+    // cannot fit both.
+    let marker_ceiling = stage_bottom - STAGE_FADE_H - MARKER_PIN_RADIUS - 9.0;
+    dy = dy.min(marker_ceiling - bottom_y).max(lo);
+    dy
 }
 
 /// Paints a clickable entry/exit pin matching legacy `.map-marker` /
@@ -1795,6 +1866,37 @@ mod tests {
         let (_, short_map) = connect_stage_and_map(rect, 420.0, 720.0);
         assert!((short_map.width() - 1248.0).abs() < 0.01);
         assert!((short_map.height() - 1248.0 / map::map_aspect()).abs() < 0.05);
+    }
+
+    #[test]
+    fn marker_anchor_offset_centers_pair_and_keeps_lowest_marker_visible() {
+        // Stage content box: top 64 (4px pad below stage top 60), bottom 430.
+        let stage = Rect::from_min_max(pos2(0.0, 60.0), pos2(1280.0, 430.0));
+        // Cover-fit map overflows: top cropped 40% of the overflow.
+        let map_rect = Rect::from_min_max(pos2(-100.0, -50.0), pos2(1380.0, 800.0));
+        // No markers: no shift.
+        assert_eq!(marker_anchor_offset(map_rect, stage, &[]), 0.0);
+        // Pair midpoint above the 45% line (content center 64+366*0.45=228.7):
+        // markers at 140/220 (mid 180) shift down by ~48.7, within coverage.
+        let dy = marker_anchor_offset(map_rect, stage, &[140.0, 220.0]);
+        assert!((dy - 48.7).abs() < 0.1, "dy={dy}");
+        // Wide pair (100/420): centering alone (dy=-31.3) would leave the
+        // lowest marker at 389, inside the fade (top = 430-80=350). The
+        // marker clamp pulls it up: dy = 350 - 7 - 9 - 420 = -86.
+        let dy = marker_anchor_offset(map_rect, stage, &[100.0, 420.0]);
+        assert!((dy - (-86.0)).abs() < 0.01, "dy={dy}");
+        // Coverage clamp: a huge desired shift stops at the coverage edge
+        // (map top may rise only to content top 64: dy_max = 64-(-50)=114).
+        let dy = marker_anchor_offset(map_rect, stage, &[0.0, 10.0]);
+        assert!((dy - 114.0).abs() < 0.01, "dy={dy}");
+        // Top-marker clamp may exceed coverage: pair at -100/150 needs
+        // dy = 64+7+9-(-100) = 180 to bring the top marker on-screen,
+        // past the coverage edge of 114 (bottom coverage still holds).
+        let dy = marker_anchor_offset(map_rect, stage, &[-100.0, 150.0]);
+        assert!((dy - 180.0).abs() < 0.01, "dy={dy}");
+        // Exact-fit map (no overflow): no shift possible.
+        let tight = Rect::from_min_max(pos2(0.0, 64.0), pos2(1280.0, 430.0));
+        assert_eq!(marker_anchor_offset(tight, stage, &[100.0, 200.0]), 0.0);
     }
 
     #[test]
@@ -2257,8 +2359,16 @@ mod tests {
         content_h += MODE_MARGIN + MODE_RULE_AND_PAD + seg_h;
         let card_h = CARD_BORDER * 2.0 + CARD_PAD_TOP + content_h + CARD_PAD_BOTTOM;
         let card_top = screen_rect.bottom() - 20.0 - card_h;
-        let (_stage, map_rect) = connect_stage_and_map(screen_rect, card_top, 800.0);
+        let (stage_rect, mut map_rect) = connect_stage_and_map(screen_rect, card_top, 800.0);
         let view = view_for_points(&[map::project(50.0, 10.0), map::project(48.0, 2.0)]);
+        let entry_marker = RouteMarker {
+            hop: Hop::Entry,
+            lat: 50.0,
+            lon: 10.0,
+            code: Some("DE".to_owned()),
+            name: "Germany".to_owned(),
+            ghost: false,
+        };
         let exit_marker = RouteMarker {
             hop: Hop::Exit,
             lat: 48.0,
@@ -2267,8 +2377,20 @@ mod tests {
             name: "France".to_owned(),
             ghost: false,
         };
+        // Mirror show(): baseline projection, then the marker-anchor shift.
+        let (entry_pos, exit_pos) =
+            markers_screen_points(map_rect, view, Some(&entry_marker), Some(&exit_marker));
+        let marker_ys: Vec<f32> = [entry_pos, exit_pos]
+            .iter()
+            .flatten()
+            .map(|p| p.y)
+            .collect();
+        let dy = marker_anchor_offset(map_rect, stage_rect, &marker_ys);
+        if dy.abs() > 0.01 {
+            map_rect = map_rect.translate(vec2(0.0, dy));
+        }
         let (_entry_pos, exit_pos) =
-            markers_screen_points(map_rect, view, None, Some(&exit_marker));
+            markers_screen_points(map_rect, view, Some(&entry_marker), Some(&exit_marker));
         let exit_pos = exit_pos.expect("exit marker must project inside the map");
 
         // Initial frame registers the marker interaction; then click it.
