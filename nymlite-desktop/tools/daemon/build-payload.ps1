@@ -60,7 +60,7 @@ if (-not ((Test-Path $libwgLib) -and (Test-Path $winfwLib))) {
 }
 Push-Location $coreDir
 try {
-    cargo build --locked --release -p nym-vpnd
+    cargo build --locked --release -p nym-vpnd -p nym-vpnc
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 }
 finally { Pop-Location }
@@ -70,6 +70,8 @@ $targetDir = if ($CargoTargetDir) { $CargoTargetDir }
     else { Join-Path $coreDir 'target' }
 $builtVpnd = Join-Path $targetDir 'release\nym-vpnd.exe'
 if (-not (Test-Path $builtVpnd)) { throw "built daemon not found: $builtVpnd" }
+$builtVpnc = Join-Path $targetDir 'release\nym-vpnc.exe'
+if (-not (Test-Path $builtVpnc)) { throw "built CLI not found: $builtVpnc" }
 # The payload daemon must be a release build: debug builds compile in
 # the NYMLITE_ALLOW_ANY_CLIENT IPC override (see nym-ipc windows.rs).
 if ($builtVpnd -notlike '*\release\*') { throw "daemon must come from a release build dir: $builtVpnd" }
@@ -85,12 +87,16 @@ try {
     if (-not (Test-Path (Join-Path $work 'nym-vpnd.exe'))) { throw "current payload has no nym-vpnd.exe" }
 
     Copy-Item $builtVpnd (Join-Path $work 'nym-vpnd.exe') -Force
+    # Ship our CLI alongside: the daemon accepts it only from this
+    # install dir, which is what makes `nym-vpnc lockdown set off`
+    # usable as the documented recovery path.
+    Copy-Item $builtVpnc (Join-Path $work 'nym-vpnc.exe') -Force
 
     # Regenerate the manifest in DAEMON_FILES order (find_checksum
     # parses `<hash>  <filename>` lines; order is cosmetic but keeps
     # diffs stable).
     $daemonFiles = @(
-        'nym-vpnd.exe', 'nym-socks5-proxy.exe', 'libwg.dll', 'winfw.dll', 'wintun.dll',
+        'nym-vpnd.exe', 'nym-vpnc.exe', 'nym-socks5-proxy.exe', 'libwg.dll', 'winfw.dll', 'wintun.dll',
         'nymvpn-split-tunnel.cat', 'nymvpn-split-tunnel.inf', 'nymvpn-split-tunnel.sys',
         'concrt140.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
         'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll', 'vccorlib140.dll',

@@ -29,7 +29,7 @@ Grab `NymLite_<version>_x64-setup.exe` from the [Releases](https://github.com/ka
 
 ## Build from source
 
-This repository is the full Nym monorepo checkout; `nymlite-desktop/` depends on sibling crates (`nym-vpn-core/...`) by relative path, so clone the whole repo:
+This repository is a trimmed fork checkout (upstream monorepo trees not needed for the daemon/app were removed; see `NYMLITE.md`); `nymlite-desktop/` depends on sibling crates (`nym-vpn-core/...`) by relative path, so clone the whole repo:
 
 ```sh
 git clone https://github.com/kakakasnusnu/nymlite.git

@@ -37,12 +37,12 @@ Windows SmartScreen will warn on first run. Integrity rests on:
   (detects corruption/tampering of the download, but is published
   from the same unsigned build — verify the download source).
 
-The daemon authenticates its client by install location: only a
-`NymLite.exe` residing next to `nym-vpnd.exe` in the admin-writable
-install directory is accepted (fail-closed replacement for upstream's
-certificate check; see `docs/patch-queue.md`). If you ever install the
-payload into a user-writable directory, that boundary no longer
-holds — don't.
+The daemon authenticates its client by install location: only
+`NymLite.exe` or the shipped `nym-vpnc.exe` CLI, residing next to
+`nym-vpnd.exe` in the admin-writable install directory, are accepted
+(fail-closed replacement for upstream's certificate check; see
+`docs/patch-queue.md`). If you ever install the payload into a
+user-writable directory, that boundary no longer holds — don't.
 
 ## Scope notes
 

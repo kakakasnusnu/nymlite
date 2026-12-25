@@ -1,8 +1,8 @@
 # NymLite native desktop — handoff for Hermes orchestration
 
-Updated: 2026-12-22 (late night)
-Repo: `<repo-root>`
-Branch / HEAD: `nymlite/native-shell` (post-Wave-5 rounds committed on top of `29ae5e0`)
+Updated: 2026-12-25 (hardening pass; earlier entries below are historical)
+Repo: `https://github.com/kakakasnusnu/nymlite` (local canonical checkout: `C:\ta\NymLite-source`)
+Branch / HEAD: `main` (the `nymlite/native-shell` branch and pre-Wave-5 history referenced below are historical)
 Worker model: `opencode-go/deepseek-v4.1-flash#high` for ALL OpenCode build and
 reviewer runs (owner directive). The orchestrator (Hermes) never edits project
 code; it plans, launches OpenCode runs in worktrees, verifies gates, merges, and
@@ -36,7 +36,7 @@ specific fix before treating it as done. No screenshots — the owner verifies.
 
 ### Current gate (post-Wave-5 rounds)
 
-- 215/215 tests green, `cargo fmt --check` clean, release build produces
+- all tests green at time of writing (215 then; 256 after the hardening pass — CI is the source of truth), `cargo fmt --check` clean, release build produces
   `%CARGO_TARGET_DIR%\release\NymLite.exe`.
 - Core uniffi checks green (run from `nym-vpn-core/`:
   `cargo check -p nym-vpn-lib-types --features uniffi-bindings`,

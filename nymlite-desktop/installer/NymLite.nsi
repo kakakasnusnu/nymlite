@@ -249,6 +249,7 @@ Section "Uninstall"
     Sleep 1000
     ; Daemon payload files installed by --install-daemon.
     Delete "$INSTDIR\nym-vpnd.exe"
+    Delete "$INSTDIR\nym-vpnc.exe"
     Delete "$INSTDIR\nym-socks5-proxy.exe"
     Delete "$INSTDIR\libwg.dll"
     Delete "$INSTDIR\winfw.dll"

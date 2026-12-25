@@ -31,14 +31,22 @@ pub(crate) type Transport = Connector<tokio::net::windows::named_pipe::NamedPipe
 // client runs elsewhere; the override is compiled out of release
 // builds (checked via cfg!(debug_assertions) at compile time below).
 
-/// The one client executable name the daemon accepts, expected to sit
-/// next to `nym-vpnd.exe` in the install directory.
-const EXPECTED_CLIENT_EXE: &str = "NymLite.exe";
+/// Client executable names the daemon accepts, expected to sit next
+/// to `nym-vpnd.exe` in the (admin-writable) install directory: the
+/// GUI, plus our own CLI (`nym-vpnc`) — the CLI is shipped in the
+/// payload specifically so documented recovery commands (e.g.
+/// `nym-vpnc lockdown set off` when lockdown has stranded the
+/// machine and the GUI is unusable) can authenticate. A CLI binary
+/// copied anywhere else is still rejected.
+const EXPECTED_CLIENT_EXES: &[&str] = &["NymLite.exe", "nym-vpnc.exe"];
 
-/// Expected client path for a daemon at `daemon_exe`:
-/// `NymLite.exe` next to it. Pure; unit-tested.
-fn expected_client_path_for(daemon_exe: &Path) -> Option<PathBuf> {
-    daemon_exe.parent().map(|dir| dir.join(EXPECTED_CLIENT_EXE))
+/// Expected client paths for a daemon at `daemon_exe`: each accepted
+/// client executable next to it. Pure; unit-tested.
+fn expected_client_paths_for(daemon_exe: &Path) -> Vec<PathBuf> {
+    match daemon_exe.parent() {
+        Some(dir) => EXPECTED_CLIENT_EXES.iter().map(|ex| dir.join(ex)).collect(),
+        None => Vec::new(),
+    }
 }
 
 /// Case-insensitive exact-path equality for Windows paths (separator
@@ -74,7 +82,9 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 /// Whether `client_exe` is the expected sibling client of the daemon
 /// at `daemon_exe`. Pure; unit-tested.
 fn client_is_expected_for(daemon_exe: &Path, client_exe: &Path) -> bool {
-    expected_client_path_for(daemon_exe).is_some_and(|expected| paths_equal(client_exe, &expected))
+    expected_client_paths_for(daemon_exe)
+        .iter()
+        .any(|expected| paths_equal(client_exe, expected))
 }
 
 /// Whether `client_exe` is the expected sibling client of this daemon.
@@ -158,9 +168,16 @@ mod tests {
             daemon,
             Path::new(r"C:\Users\mallory\Downloads\NymLite.exe"),
         ));
-        assert!(!client_is_expected_for(
+        // Our own CLI is accepted only as a sibling in the install
+        // dir (shipped in the payload for lockdown recovery)...
+        assert!(client_is_expected_for(
             daemon,
             Path::new(r"C:\Program Files\NymLite\nym-vpnc.exe"),
+        ));
+        // ...but the same CLI from anywhere else is rejected.
+        assert!(!client_is_expected_for(
+            daemon,
+            Path::new(r"C:\Users\mallory\Downloads\nym-vpnc.exe"),
         ));
         assert!(!client_is_expected_for(daemon, Path::new("nym-vpnd.exe")));
     }

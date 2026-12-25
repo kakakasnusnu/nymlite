@@ -457,6 +457,9 @@ pub fn install_bundled_direct(send: std::sync::mpsc::Sender<DaemonInstallEvent>)
 /// (`NymVPN.exe`) or its uninstaller.
 pub const DAEMON_FILES: &[&str] = &[
     "nym-vpnd.exe",
+    // Our CLI, shipped so documented recovery commands (lockdown off)
+    // can authenticate from the install dir (see nym-ipc auth).
+    "nym-vpnc.exe",
     "nym-socks5-proxy.exe",
     "libwg.dll",
     "winfw.dll",

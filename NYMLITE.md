@@ -59,7 +59,11 @@ official Nym Technologies release.
   `lockdown_mode` in the daemon config, exposed as
   `VpnServiceConfig.lockdown_mode` / `SetLockdownMode`, driven from the CLI
   with `nym-vpnc lockdown get/set on|off` (`off` is the offline recovery
-  escape hatch). With it on, the firewall blocks clearnet whenever the tunnel
+  escape hatch). The CLI ships in the daemon payload and is accepted by
+  the daemon only when run from the install directory next to
+  `nym-vpnd.exe` (e.g. `%ProgramFiles%\NymLite\nym-vpnc.exe lockdown set
+  off`, from an elevated shell) — a CLI copied elsewhere is rejected
+  like any other client. With it on, the firewall blocks clearnet whenever the tunnel
   is down (disconnected, offline and error states), including after an
   explicit disconnect and from daemon cold start; it still allows only cached
   Nym API endpoints, and graceful service stop resets the firewall so no
