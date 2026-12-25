@@ -61,17 +61,15 @@ jobs:
       - name: Format check
         run: cargo fmt --check
 
-      # Tests first (includes bundled_zip_contents_match_manifest,
-      # which verifies the checked-in payload zip against its
-      # manifest) â€” only then spend minutes rebuilding the daemon.
-      - name: Unit tests
-        run: cargo test --locked -p nymlite-app
-
-      # Build the patched daemon from nym-vpn-core; outputs go to
-      # $env:NYMLITE_DAEMON_PAYLOAD_DIR (build.rs embeds from there).
+      # Build the patched daemon first: build.rs embeds the payload
+      # from $env:NYMLITE_DAEMON_PAYLOAD_DIR at compile time, so the
+      # test step needs it built already.
       - name: Build bundled daemon payload
         shell: pwsh
         run: ./tools/daemon/build-payload.ps1 -OutDir $env:NYMLITE_DAEMON_PAYLOAD_DIR
+
+      - name: Unit tests
+        run: cargo test --locked -p nymlite-app
 
       - name: Release build
         shell: pwsh
@@ -105,7 +103,7 @@ jobs:
           name: NymLite ${{ inputs.tag || github.ref_name }}
           draft: ${{ inputs.publish != true }}
           body: |
-            See CHANGELOG.md. NymLite setup and the bundled daemon are unsigned (built from this repo's nym-vpn-core); Windows SmartScreen may warn on first launch. The installer includes the daemon service (nym-vpnd) only â€” the official Nym GUI app is never downloaded or installed.
+            See CHANGELOG.md. NymLite setup and the bundled daemon are unsigned (built from this repo's nym-vpn-core); Windows SmartScreen may warn on first launch. The installer includes the daemon service (nym-vpnd) only Ã¢â‚¬â€ the official Nym GUI app is never downloaded or installed.
           files: |
             D:/release-assets/NymLite_*_x64-setup.exe
             D:/release-assets/SHA256SUMS.txt

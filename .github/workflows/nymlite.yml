@@ -113,6 +113,13 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
 
+      # nym-vpn-lib's test binary links libwg.lib/winfw.lib, which are
+      # generated from the payload DLLs (not vendored — see the script).
+      - name: Generate libwg/winfw import libraries
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: ./nymlite-desktop/tools/daemon/make-import-libs.ps1
+
       - name: Format check (core, patched crates)
         run: cargo fmt --check -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory -p nym-vpn-lib-types -p nym-vpn-proto
 
