@@ -89,6 +89,10 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ github.workspace }}/nymlite-desktop -> D:/cargo-target
+
       - name: Format check
         run: cargo fmt --check
 
@@ -131,6 +135,10 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ github.workspace }}/nym-vpn-core -> D:/cargo-target
 
       # nym-vpn-lib's test binary links libwg.lib/winfw.lib, which are
       # generated from the payload DLLs (not vendored — see the script).
