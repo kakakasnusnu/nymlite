@@ -65,6 +65,8 @@ there is no upstream excuse for the app's own lockfile.
 
 Every ID below is in an inherited upstream dependency (core lockfile) or a transitive app dependency. Disposition for all: **waived-inherited** — not introduced by this fork, not individually reachability-verified in the shipped binaries; revisit at upstream rebase (see triggers above). The desktop `ttf-parser` item is waived separately above.
 
+Reachability grouping (by dependency role, not per-ID deep audit): the TLS/HTTP-stack IDs (`rustls`, `rustls-webpki`, `rustls-pemfile`, `h2`, `url`) are in crates the daemon genuinely links for its gateway/mixnet transports — treat those as *reachable-by-construction* and the highest priority at rebase. Crypto IDs (`curve25519-dalek`, `p521`, `crypto-bigint`, `rsa`, `snow`) are likewise linked via wallet/TLS/noise paths. Parser/serialization IDs (`serde_json`, `basic-toml`, `unsafe-libyaml`, `bincode`) are reachable mainly through local config/IPC parsing, where inputs are local files or the daemon's own payload — lower exposure, still waived-inherited. `libsqlite3-sys`/`libz-sys` are native-code advisories in inherited transitive deps; the rest (`derivative`, `paste`, `pin-utils`, `proc-macro-error{,2}`, `chrono`, `heapless`, `humantime`) are unmaintained/build-time items. The gate flips to required only when a rebase reaches zero on the core lockfile (see triggers above); until then this table is the waiver record.
+
 | ID | Crate | Title |
 |---|---|---|
 | RUSTSEC-2023-0071 | rsa | Marvin Attack: potential key recovery through timing sidechannels |

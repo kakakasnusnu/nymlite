@@ -1,5 +1,13 @@
 # NymLite native desktop shell
 
+> **Current status (2026-12-25):** much of this document below is a
+> historical development log (placeholder paths like
+> `%CARGO_TARGET_DIR%`, older binary names, and test counts from
+> earlier waves). Current facts: 258 app tests, binary is
+> `NymLite.exe`, canonical checkout is the repo root on branch
+> `main`, and repo-root `NYMLITE.md` + CI are authoritative. Treat
+> the sections below as history unless they say otherwise.
+
 Rust + egui rewrite of the NymLite desktop client. The legacy Tauri app
 (`../nym-vpn-app`) was retired after owner sign-off and deleted from this
 repo; see "Legacy retirement" below.

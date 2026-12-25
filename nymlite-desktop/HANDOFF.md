@@ -36,7 +36,8 @@ specific fix before treating it as done. No screenshots — the owner verifies.
 
 ### Current gate (post-Wave-5 rounds)
 
-- all tests green at time of writing (215 then; 258 after the round-2 fixes — CI is the source of truth), `cargo fmt --check` clean, release build produces
+- all tests green at time of writing (258 app tests as of review
+  round 6; CI is the source of truth), `cargo fmt --check` clean, release build produces
   `%CARGO_TARGET_DIR%\release\NymLite.exe`.
 - Core uniffi checks green (run from `nym-vpn-core/`:
   `cargo check -p nym-vpn-lib-types --features uniffi-bindings`,

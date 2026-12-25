@@ -5,7 +5,9 @@
 
 .DESCRIPTION
   The payload is the stock daemon-service files (extracted once from
-  the official 2026.18.0 installer; see README.md in this directory)
+  an official 2026.18.x installer; see README.md in this directory.
+  The ancillary originals are unchanged across the 2026.18.0/18.1
+  line and are re-verified by hash + Authenticode below)
   with nym-vpnd.exe and nym-vpnc.exe replaced by this repo's builds
   (the CLI ships so the documented `nym-vpnc lockdown set off`
   recovery can authenticate from the install dir), adding:

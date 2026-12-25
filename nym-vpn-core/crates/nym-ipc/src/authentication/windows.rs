@@ -141,31 +141,43 @@ fn client_is_expected_for_in(
 }
 
 /// Well-known SID encodings (revision 1, little-endian
-/// subauthorities) for Everyone, Authenticated Users and Builtin
-/// Users — the broad principals that must never hold write access
-/// to the daemon directory.
-const SID_EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-const SID_AUTHENTICATED_USERS: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
-const SID_BUILTIN_USERS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0];
+/// subauthorities) for the only principals trusted with write
+/// access to the daemon directory: SYSTEM, Builtin Administrators,
+/// TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-
+/// 2229365463-2497933722) and CREATOR OWNER (present on inherited
+/// %ProgramFiles% ACLs; resolves to the creating admin account).
+/// Any other SID holding write — Everyone, Users, or a specific
+/// unprivileged user — rejects.
+const SID_SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+const SID_CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 3, 0, 0, 0];
+const SID_ADMINS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
+const SID_TRUSTED_INSTALLER: [u8; 32] = [
+    1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 0xb5, 0x89, 0xfb, 0x38, 0x19, 0x84, 0xc2, 0xcb, 0x5c,
+    0x6c, 0x23, 0x6d, 0xd7, 0x6a, 0xe1, 0x84, 0x9a, 0x71, 0xe3, 0x94,
+];
 
 /// Write bits in an access mask: FILE_WRITE_DATA | FILE_ADD_FILE |
 /// GENERIC_WRITE | GENERIC_ALL | WRITE_DAC.
 const BROAD_WRITE_MASK: u32 = 0x0002 | 0x0004 | 0x4000_0000 | 0x1000_0000 | 0x0004_0000;
 
-/// Pure classifier: an ACCESS_ALLOWED ACE (type 0) granting write to
-/// Everyone / Authenticated Users / Builtin Users counts as a broad
-/// write grant on the daemon directory. Unit-tested.
-fn ace_is_broad_write(sid: &[u8], mask: u32, ace_type: u8) -> bool {
+/// Pure classifier: an ACCESS_ALLOWED ACE (type 0) granting write
+/// to any principal outside the trusted allowlist counts as an
+/// unprivileged write grant on the daemon directory. Unit-tested.
+fn ace_is_unprivileged_write(sid: &[u8], mask: u32, ace_type: u8) -> bool {
     ace_type == 0
         && mask & BROAD_WRITE_MASK != 0
-        && (sid == SID_EVERYONE || sid == SID_AUTHENTICATED_USERS || sid == SID_BUILTIN_USERS)
+        && sid != SID_SYSTEM
+        && sid != SID_ADMINS
+        && sid != SID_TRUSTED_INSTALLER
+        && sid != SID_CREATOR_OWNER
 }
 
-/// Whether the daemon directory's DACL grants write to any broad
-/// principal (Everyone/Users). Defense in depth on top of the
-/// %ProgramFiles% prefix check: a lax-ACL subdirectory someone else
-/// created under Program Files must not qualify. Fail-closed: any
-/// API error or unreadable ACL rejects.
+/// Whether the daemon directory's DACL grants write only to
+/// SYSTEM / Administrators / TrustedInstaller / Creator Owner.
+/// Defense in depth on top of the %ProgramFiles% prefix check: a
+/// lax-ACL subdirectory someone else created under Program Files
+/// must not qualify. Fail-closed: any API error or unreadable ACL
+/// rejects.
 fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
     use windows::Win32::{
         Foundation::{CloseHandle, HANDLE, HLOCAL},
@@ -242,7 +254,7 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
                     };
                     if ace_size >= 8 + sid_len {
                         let sid = std::slice::from_raw_parts(base.add(8), sid_len);
-                        if ace_is_broad_write(sid, mask, ace_type) {
+                        if ace_is_unprivileged_write(sid, mask, ace_type) {
                             broad_write = true;
                             break;
                         }
@@ -266,7 +278,11 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
 /// The daemon path is canonicalized first (junctions/symlinks
 /// resolved) and its directory DACL must not grant broad write.
 fn client_is_expected_for(daemon_exe: &Path, client_exe: &Path) -> bool {
-    let resolved = std::fs::canonicalize(daemon_exe).unwrap_or_else(|_| daemon_exe.to_path_buf());
+    // Fail closed if either path cannot be canonicalized: a lexical
+    // fallback would reopen the junction/symlink spelling gap.
+    let Ok(resolved) = std::fs::canonicalize(daemon_exe) else {
+        return false;
+    };
     let Some(dir) = resolved.parent() else {
         return false;
     };
@@ -275,10 +291,11 @@ fn client_is_expected_for(daemon_exe: &Path, client_exe: &Path) -> bool {
     }
     // Canonicalize the client path too (mirrors the daemon side):
     // junctions/symlinks in the client spelling must not bypass the
-    // sibling check. Falls back to the lexical path when the file
-    // cannot be canonicalized (e.g. it exited mid-check).
-    let client_resolved =
-        std::fs::canonicalize(client_exe).unwrap_or_else(|_| client_exe.to_path_buf());
+    // sibling check. Fail closed when it cannot be canonicalized
+    // (e.g. the client exited mid-check).
+    let Ok(client_resolved) = std::fs::canonicalize(client_exe) else {
+        return false;
+    };
     let candidates = program_files_candidates();
     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
     client_is_expected_for_in(&resolved, &client_resolved, &refs)
@@ -423,19 +440,34 @@ mod tests {
 
     #[test]
     fn broad_write_ace_classification() {
-        // Everyone + GENERIC_WRITE (allowed ACE) is broad write.
-        assert!(ace_is_broad_write(&SID_EVERYONE, 0x4000_0000, 0));
+        // Everyone + GENERIC_WRITE (allowed ACE) is unprivileged write.
+        let everyone: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert!(ace_is_unprivileged_write(&everyone, 0x4000_0000, 0));
         // Builtin Users + FILE_WRITE_DATA.
-        assert!(ace_is_broad_write(&SID_BUILTIN_USERS, 0x0002, 0));
-        // Authenticated Users + GENERIC_ALL.
-        assert!(ace_is_broad_write(&SID_AUTHENTICATED_USERS, 0x1000_0000, 0));
+        let users: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0];
+        assert!(ace_is_unprivileged_write(&users, 0x0002, 0));
+        // A specific unprivileged user SID (S-1-5-21-...) + GENERIC_ALL.
+        let user: [u8; 28] = [
+            1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 42, 0, 0, 0,
+        ];
+        assert!(ace_is_unprivileged_write(&user, 0x1000_0000, 0));
         // Read-only grant to Everyone is fine.
-        assert!(!ace_is_broad_write(&SID_EVERYONE, 0x8000_0000, 0));
+        assert!(!ace_is_unprivileged_write(&everyone, 0x8000_0000, 0));
         // Deny ACE (type 1) does not grant anything.
-        assert!(!ace_is_broad_write(&SID_EVERYONE, 0x4000_0000, 1));
-        // SYSTEM (S-1-5-18) write is not broad.
-        let system: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
-        assert!(!ace_is_broad_write(&system, 0x1000_0000, 0));
+        assert!(!ace_is_unprivileged_write(&everyone, 0x4000_0000, 1));
+        // Trusted principals with write are fine.
+        assert!(!ace_is_unprivileged_write(&SID_SYSTEM, 0x1000_0000, 0));
+        assert!(!ace_is_unprivileged_write(&SID_ADMINS, 0x1000_0000, 0));
+        assert!(!ace_is_unprivileged_write(
+            &SID_TRUSTED_INSTALLER,
+            0x1000_0000,
+            0
+        ));
+        assert!(!ace_is_unprivileged_write(
+            &SID_CREATOR_OWNER,
+            0x1000_0000,
+            0
+        ));
     }
 
     #[test]

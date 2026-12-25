@@ -20,6 +20,9 @@ files upstream touches most.
 | `cd401b6f1` | Ship `nym-vpnc.exe` in payload; daemon also accepts the sibling CLI (lockdown recovery path) | `nym-ipc/src/authentication/windows.rs`, `nymlite-desktop/tools/daemon/` |
 | `594e72318` | Lockdown fail-closed when applying the blocked firewall policy fails (strict empty-endpoint retry; networking stays disallowed on persistent failure) | `nym-vpn-lib/src/tunnel_state_machine/states/error_state.rs` |
 | `6ce39fa88` | Daemon refuses clients unless its own directory is under `%ProgramFiles%` (daemon-enforced admin location, not just installer) | `nym-ipc/src/authentication/windows.rs` |
+| `084f3b2b5` | IPC auth depth: daemon path canonicalized (junctions/symlinks resolved) and daemon-dir DACL must grant write only to SYSTEM/Administrators/TrustedInstaller/Creator Owner; desktop `expect()` sweep begins | `nym-ipc/src/authentication/windows.rs`, `nymlite-app/src/screens/locations.rs` |
+| `d5184429f` | Client path also canonicalized; ErrorState strict-retry keeps stored firewall params in sync; `nymtech/nym` git deps rev-pinned (`96c3bde6…`) in manifest + both lockfiles; remaining production `expect()` sweep | `nym-ipc`, `nym-vpn-lib/src/tunnel_state_machine/states/error_state.rs`, `nym-vpn-core/Cargo.toml`, both `Cargo.lock`s, `nymlite-app` |
+| `next` | IPC: canonicalization failure fails closed (no lexical fallback); DACL check generalized from broad-SID denylist to trusted-principal allowlist | `nym-ipc/src/authentication/windows.rs` |
 
 Notes for rebases:
 
