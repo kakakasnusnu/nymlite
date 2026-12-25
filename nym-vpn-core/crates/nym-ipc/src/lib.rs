@@ -18,6 +18,8 @@ mod authentication;
 pub use authentication::AuthenticationMaterial;
 #[cfg(all(target_os = "macos", feature = "daemon"))]
 pub use authentication::SigningRequirements;
+#[cfg(all(target_os = "windows", feature = "daemon"))]
+pub use authentication::daemon_exe_in_trusted_location;
 
 #[cfg(any(
     target_os = "linux",

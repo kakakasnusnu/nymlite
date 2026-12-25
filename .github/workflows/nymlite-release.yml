@@ -29,8 +29,12 @@ jobs:
       CARGO_HOME: "D:\\cargo-home"
       CARGO_TARGET_DIR: "D:\\cargo-target"
       # Fixed epoch: normalizes payload zip timestamps in
-      # build-payload.ps1 so rebuilds are byte-reproducible.
+      # build-payload.ps1 (deterministic timestamps; zip bytes can
+      # still differ via file ordering/compression).
       SOURCE_DATE_EPOCH: "1767225600"
+      # Passed via env, never interpolated into pwsh bodies (script
+      # injection hygiene for workflow_dispatch inputs).
+      TAG_INPUT: ${{ inputs.tag }}
       # Payload built by build-payload.ps1 -OutDir below; build.rs
       # embeds daemon-payload.zip + SHA256SUMS.txt from this dir.
       NYMLITE_DAEMON_PAYLOAD_DIR: "D:\\payload"
@@ -45,7 +49,7 @@ jobs:
       - name: Validate release tag against workspace version
         shell: pwsh
         run: |
-          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          $tag = if ($env:TAG_INPUT -ne "") { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
           if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "tag '$tag' is not a vX.Y.Z release tag" }
           $version = $tag.Substring(1)
           $cargo = Get-Content Cargo.toml -Raw
@@ -112,7 +116,7 @@ jobs:
       - name: Package installer (NSIS)
         shell: pwsh
         run: |
-          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          $tag = if ($env:TAG_INPUT -ne "") { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
           $version = $tag.Substring(1)
           New-Item -ItemType Directory -Force -Path D:/release-assets/src | Out-Null
           Copy-Item D:/cargo-target/release/NymLite.exe D:/release-assets/src/NymLite.exe

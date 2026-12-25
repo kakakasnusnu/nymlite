@@ -8,8 +8,8 @@ an oversight. This file is the triage record for that decision.
 
 Both lockfiles are dominated by dependencies inherited from the
 upstream Nym base import (`2aabda2`). As of 2026-12-25 the core
-lockfile carries 20 reported vulnerabilities (plus unmaintained /
-yanked notices; 39 unique RUSTSEC IDs across both lockfiles,
+lockfiles carry 27 vulnerability-titled advisories between them
+(plus 12 unmaintained notices; 39 unique RUSTSEC IDs in total,
 including `RUSTSEC-2026-0192` in the desktop lockfile). These are
 upstream's dependencies at upstream's versions: this fork cannot
 fix them without either diverging from upstream (large lockfile

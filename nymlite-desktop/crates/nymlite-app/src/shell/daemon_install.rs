@@ -176,11 +176,87 @@ pub fn daemon_dst_for(exe_dir: Option<&Path>, program_files: &str) -> PathBuf {
     Path::new(program_files).join("NymLite")
 }
 
+/// Reads a string value from
+/// `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`. These values
+/// (ProgramFilesDir, WinDir) are set at Windows install time and
+/// are not writable by unprivileged users — unlike the
+/// `ProgramFiles`/`SystemRoot` environment variables, which any
+/// same-user process can poison before launch to redirect where
+/// the elevated installer copies the daemon (or where `tar.exe`
+/// is loaded from).
+#[cfg(windows)]
+fn registry_current_version_value(name: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_64KEY, REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let subkey = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
+    let value_w = wide(name);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let mut kind: REG_VALUE_TYPE = 0;
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if status != ERROR_SUCCESS || kind != REG_SZ || size == 0 {
+        unsafe { RegCloseKey(hkey) };
+        return None;
+    }
+    let mut bytes = vec![0u8; size as usize];
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            bytes.as_mut_ptr(),
+            &mut size,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let units: Vec<u16> = bytes[..size as usize]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    let value = String::from_utf16_lossy(&units);
+    (!value.is_empty()).then_some(value)
+}
+
 /// The daemon install directory for this process (see
-/// `daemon_dst_for`).
+/// `daemon_dst_for`). Program Files comes from the registry first;
+/// the env var is only a fallback (see
+/// `registry_current_version_value`).
 pub fn daemon_dst_dir() -> PathBuf {
-    let program_files =
-        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
+    let program_files = registry_current_version_value("ProgramFilesDir")
+        .or_else(|| std::env::var("ProgramFiles").ok())
+        .unwrap_or_else(|| r"C:\Program Files".to_owned());
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -354,8 +430,10 @@ fn download_dir() -> PathBuf {
 /// 10+), used to unpack the bundled payload zip — no external
 /// extractor dependency.
 pub fn find_tar() -> Option<PathBuf> {
-    let root = std::env::var_os("SystemRoot")
+    // Registry WinDir first (not user-poisonable like %SystemRoot%).
+    let root = registry_current_version_value("WinDir")
         .map(PathBuf::from)
+        .or_else(|| std::env::var_os("SystemRoot").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let candidate = root.join("System32").join("tar.exe");
     candidate.is_file().then_some(candidate)
@@ -633,7 +711,7 @@ fn report_install_outcome(
             .trim()
             .to_owned();
         let _ = send.send(DaemonInstallEvent::Failed(format!(
-            "Daemon installation failed: {detail} (see daemon-install.log next to the install script in Downloads\\NymLite)."
+            "Daemon installation failed: {detail} (see the daemon-install-*.log transcript in Downloads\\NymLite)."
         )));
         return;
     }
@@ -908,7 +986,12 @@ pub fn install_daemon_only(
         create_lit = lit(&create_cmd),
         marker_lit = lit(&marker.to_string_lossy()),
         failmarker_lit = lit(&fail_marker.to_string_lossy()),
-        log_lit = lit(&download_dir().join("daemon-install.log").to_string_lossy()),
+        // Randomized like the markers: a fixed-name transcript in a
+        // user-writable dir could be pre-planted as a junction so
+        // the elevated PowerShell truncates an admin-writable target.
+        log_lit = lit(&download_dir()
+            .join(format!("daemon-install-{}.log", run_nonce()))
+            .to_string_lossy(),),
         expected_lit = expected_lit,
     );
     // The elevated script is carried in-process as -EncodedCommand —

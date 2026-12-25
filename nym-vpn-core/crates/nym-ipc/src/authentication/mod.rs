@@ -20,6 +20,8 @@ pub(crate) use macos::{Transport, incoming, is_authenticated, skip_authenticatio
 mod windows;
 use tokio::io::AsyncWrite;
 #[cfg(target_os = "windows")]
+pub use windows::daemon_exe_in_trusted_location;
+#[cfg(target_os = "windows")]
 pub(crate) use windows::{Transport, incoming, is_authenticated};
 
 pub(crate) mod error;

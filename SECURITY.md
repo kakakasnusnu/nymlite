@@ -49,10 +49,12 @@ The daemon authenticates its client by install location: only
 install directory outside `%ProgramFiles%` (including `..` path
 tricks), both on the directory page and again at startup (which
 also covers silent/preset installs). The daemon also enforces this
-itself: it refuses IPC clients unless its own directory is under
-`%ProgramFiles%`, so a hand-placed daemon in a user-writable
-directory will not authenticate anyone (by design — install it in
-`%ProgramFiles%` instead).
+itself: release builds refuse to start at all unless their own
+directory is under `%ProgramFiles%` with an admin-only ACL, and
+the IPC layer refuses clients on the same terms — so a hand-placed
+daemon in a user-writable directory neither runs as a service nor
+authenticates anyone (by design — install it in `%ProgramFiles%`
+instead; debug builds are exempt for development).
 
 Release pages link the GitHub Actions build run, attach
 `payload-SHA256SUMS.txt` (per-file hashes of the bundled daemon

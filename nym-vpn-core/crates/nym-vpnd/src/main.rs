@@ -39,6 +39,22 @@ const DEFAULT_LOG_FILE: &str = "nym-vpnd.log";
 async fn main() -> anyhow::Result<()> {
     let cli_args = CliArgs::parse();
 
+    // NymLite fork: in release builds the daemon refuses to run at
+    // all unless it lives in an admin-only Program Files directory
+    // (same checks as IPC auth). A binary in a user-writable dir
+    // must never reach service registration/startup as SYSTEM.
+    // Debug builds are exempt for local development.
+    #[cfg(all(windows, not(debug_assertions)))]
+    if !nym_ipc::daemon_exe_in_trusted_location() {
+        anyhow::bail!(
+            "nym-vpnd must run from an admin-only location under Program Files; \
+             refusing to start from {}",
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "an unknown path".to_owned())
+        );
+    }
+
     match cli_args.command.unwrap_or_default() {
         #[cfg(windows)]
         Command::InstallService => {

@@ -107,10 +107,82 @@ fn daemon_dir_is_admin_location_for(daemon_exe: &Path, program_files_dirs: &[&st
         .is_some_and(|dir| is_under_any_dir(dir, program_files_dirs))
 }
 
-/// Program Files candidates for this process: the standard env vars
-/// plus the canonical x64 location as a fallback.
+/// Program Files directories from the registry
+/// (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`:
+/// `ProgramFilesDir` / `ProgramW6432Dir`). Registry values are not
+/// settable by unprivileged users, unlike process environment
+/// variables — prefer these over the env fallback below.
+fn registry_program_files_dirs() -> Vec<String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let subkey = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
+    let mut hkey = HKEY(std::ptr::null_mut());
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            windows::core::PCWSTR::from_raw(subkey.as_ptr()),
+            None,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in ["ProgramFilesDir", "ProgramW6432Dir"] {
+        let value_w = wide(name);
+        let mut size: u32 = 0;
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                windows::core::PCWSTR::from_raw(value_w.as_ptr()),
+                None,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        if status.is_err() || size == 0 {
+            continue;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                windows::core::PCWSTR::from_raw(value_w.as_ptr()),
+                None,
+                None,
+                Some(buf.as_mut_ptr()),
+                Some(&mut size),
+            )
+        };
+        if status.is_ok() {
+            let units: Vec<u16> = buf[..size as usize]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .take_while(|unit| *unit != 0)
+                .collect();
+            let value = String::from_utf16_lossy(&units);
+            if !value.is_empty() && !out.contains(&value) {
+                out.push(value);
+            }
+        }
+    }
+    let _ = unsafe { RegCloseKey(hkey) };
+    out
+}
+
+/// Program Files candidates for this process: registry values
+/// first (not user-poisonable), then the standard env vars, plus
+/// the canonical x64 location as a fallback.
 fn program_files_candidates() -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<String> = registry_program_files_dirs();
     for var in ["ProgramFiles", "ProgramW6432"] {
         if let Ok(v) = std::env::var(var)
             && !v.is_empty()
@@ -157,10 +229,18 @@ const SID_TRUSTED_INSTALLER: [u8; 32] = [
 ];
 
 /// Write bits in an access mask: FILE_WRITE_DATA | FILE_ADD_FILE |
-/// FILE_DELETE_CHILD | DELETE | GENERIC_WRITE | GENERIC_ALL |
-/// WRITE_DAC | WRITE_OWNER.
-const BROAD_WRITE_MASK: u32 =
-    0x0002 | 0x0004 | 0x0040 | 0x0001_0000 | 0x4000_0000 | 0x1000_0000 | 0x0004_0000 | 0x0008_0000;
+/// FILE_WRITE_EA | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES |
+/// DELETE | GENERIC_WRITE | GENERIC_ALL | WRITE_DAC | WRITE_OWNER.
+const BROAD_WRITE_MASK: u32 = 0x0002
+    | 0x0004
+    | 0x0010
+    | 0x0040
+    | 0x0100
+    | 0x0001_0000
+    | 0x4000_0000
+    | 0x1000_0000
+    | 0x0004_0000
+    | 0x0008_0000;
 
 /// Whether a SID is one of the trusted principals above.
 fn sid_is_trusted(sid: &[u8]) -> bool {
@@ -189,7 +269,7 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
         Security::{
             ACL,
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-            DACL_SECURITY_INFORMATION, GetAce,
+            DACL_SECURITY_INFORMATION, GetAce, OWNER_SECURITY_INFORMATION,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -221,10 +301,13 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
         let mut owner = windows::Win32::Security::PSID(std::ptr::null_mut());
         let mut group = windows::Win32::Security::PSID(std::ptr::null_mut());
         let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        // OWNER must be requested explicitly: with DACL-only, the
+        // owner out-param comes back NULL and the owner check below
+        // would reject every directory.
         let status = GetSecurityInfo(
             HANDLE(handle.0),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             Some(&raw mut owner),
             Some(&raw mut group),
             Some(&mut dacl),
@@ -329,6 +412,30 @@ fn client_is_expected_for(daemon_exe: &Path, client_exe: &Path) -> bool {
     let candidates = program_files_candidates();
     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
     client_is_expected_for_in(&resolved, &client_resolved, &refs)
+}
+
+/// Whether this daemon executable itself lives in a trusted
+/// admin-only location: canonicalized path under Program Files AND
+/// a directory DACL granting write only to trusted principals.
+/// Used by `nym-vpnd` startup so a daemon binary in a user-writable
+/// directory refuses to run at all (not merely refuse IPC clients).
+/// Fails closed on any canonicalization error.
+pub fn daemon_exe_in_trusted_location() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(resolved) = std::fs::canonicalize(&exe) else {
+        return false;
+    };
+    let Some(dir) = resolved.parent() else {
+        return false;
+    };
+    if !daemon_dir_acl_is_admin_only(dir) {
+        return false;
+    }
+    let candidates = program_files_candidates();
+    let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    daemon_dir_is_admin_location_for(&resolved, &refs)
 }
 
 /// Whether `client_exe` is the expected sibling client of this daemon.
@@ -480,6 +587,13 @@ mod tests {
         assert!(ace_is_unprivileged_write(&users, 0x0040, 0));
         // DELETE likewise.
         assert!(ace_is_unprivileged_write(&users, 0x0001_0000, 0));
+        // Regression pins (live stock %ProgramFiles% ACL, masks via
+        // Get-Acl): Users/Packages ReadAndExecute+Synchronize mask
+        // 0x0012_00A9 must NOT trip the write mask (0x0080 in that
+        // mask is FILE_READ_ATTRIBUTES, not a write bit), while
+        // FILE_WRITE_ATTRIBUTES (0x0100) must.
+        assert!(!ace_is_unprivileged_write(&users, 0x0012_00a9, 0));
+        assert!(ace_is_unprivileged_write(&users, 0x0100, 0));
         // A specific unprivileged user SID (S-1-5-21-...) + GENERIC_ALL.
         let user: [u8; 28] = [
             1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 42, 0, 0, 0,

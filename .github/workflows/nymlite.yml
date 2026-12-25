@@ -13,14 +13,10 @@ on:
       - ".github/workflows/nymlite.yml"
       - ".github/workflows/nymlite-release.yml"
       - ".github/dependabot.yml"
+  # No path filter on PRs: branch protection requires the
+  # test/core-test/secrets checks, and a paths-filtered-out PR
+  # would never produce them and would stall unmergeable.
   pull_request:
-    paths:
-      - "nymlite-desktop/**"
-      - "nym-vpn-core/**"
-      - "rust-toolchain.toml"
-      - ".github/workflows/nymlite.yml"
-      - ".github/workflows/nymlite-release.yml"
-      - ".github/dependabot.yml"
 
 permissions:
   contents: read
@@ -34,6 +30,7 @@ jobs:
   # advisory count is zero. The job output is the triage record.
   audit:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
@@ -50,6 +47,7 @@ jobs:
 
   secrets:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -70,6 +68,7 @@ jobs:
 
   test:
     runs-on: windows-2025
+    timeout-minutes: 45
     # Short paths: the nymtech/nym git checkout contains >260-char paths
     # that break under the runner's default deep CARGO_HOME.
     env:
@@ -119,6 +118,7 @@ jobs:
   # the app + proto/types).
   core-test:
     runs-on: windows-2025
+    timeout-minutes: 45
     env:
       CARGO_HOME: "D:\\cargo-home"
       CARGO_TARGET_DIR: "D:\\cargo-target"
