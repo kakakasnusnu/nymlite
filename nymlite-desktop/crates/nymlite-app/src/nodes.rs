@@ -1617,7 +1617,7 @@ pub fn summarize_selection(
     match node {
         LocationNode::Auto { .. } => ("Automatic".to_owned(), view.detail.clone()),
         LocationNode::Random => ("Random".to_owned(), "Any matching gateway".to_owned()),
-        LocationNode::Country { .. } => (view.title.clone(), "Whole country".to_owned()),
+        LocationNode::Country { .. } => (view.title.clone(), String::new()),
         LocationNode::Region { .. } => {
             let code = view.country_code.as_deref().unwrap_or("US");
             (
@@ -1653,9 +1653,11 @@ pub enum ApplyCommand {
     SetExitClass(ExitClass),
 }
 
-/// Legacy `selectNode` command ordering:
+/// Command ordering:
 /// - explicit exit (gateway/random): detach node first, then clear class flags;
-/// - automatic/country/region exit: restore the saved class first, then node;
+/// - automatic/country/region exit: set node first, then restore the saved
+///   class (the class RPC can be unimplemented on some daemon builds; the
+///   node must land even when the class step then fails);
 /// - entry: just set the entry point.
 pub fn apply_commands(
     hop: Hop,
@@ -1673,8 +1675,8 @@ pub fn apply_commands(
                 ])
             } else if node.exit_uses_class_filter() {
                 Ok(vec![
-                    ApplyCommand::SetExitClass(exit_class_pref),
                     ApplyCommand::SetExitPoint(node.to_exit()?),
+                    ApplyCommand::SetExitClass(exit_class_pref),
                 ])
             } else {
                 Ok(vec![ApplyCommand::SetExitPoint(node.to_exit()?)])
@@ -2698,20 +2700,20 @@ mod tests {
         assert_eq!(
             apply_commands(Hop::Exit, &country, ExitClass::Residential).unwrap(),
             vec![
-                ApplyCommand::SetExitClass(ExitClass::Residential),
                 ApplyCommand::SetExitPoint(ExitPoint::Country {
                     two_letter_iso_country_code: "DE".into()
                 }),
+                ApplyCommand::SetExitClass(ExitClass::Residential),
             ]
         );
-        // Filtered exit always restores the saved class first, even Any.
+        // Filtered exit always restores the saved class after the node, even Any.
         assert_eq!(
             apply_commands(Hop::Exit, &country, ExitClass::Any).unwrap(),
             vec![
-                ApplyCommand::SetExitClass(ExitClass::Any),
                 ApplyCommand::SetExitPoint(ExitPoint::Country {
                     two_letter_iso_country_code: "DE".into()
                 }),
+                ApplyCommand::SetExitClass(ExitClass::Any),
             ]
         );
 
@@ -2750,7 +2752,7 @@ mod tests {
         let country_view = resolve_location(&country, &gws);
         assert_eq!(
             summarize_selection(&country, &country_view, None),
-            ("Germany".to_owned(), "Whole country".to_owned())
+            ("Germany".to_owned(), String::new())
         );
         let gateway_view = resolve_location(&LocationNode::Gateway { id: "gw1".into() }, &gws);
         assert_eq!(

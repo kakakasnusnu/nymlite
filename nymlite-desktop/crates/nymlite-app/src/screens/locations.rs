@@ -3301,14 +3301,16 @@ fn show_apply_bar(
             theme::font(13.0),
             theme::TEXT,
         );
-        let detail = widgets::truncate_text(&painter, &data.detail, theme::font(11.5), max_w);
-        painter.text(
-            pos2(left, rect.top() + 12.0 + 18.0 + 17.0 + 7.0),
-            Align2::LEFT_CENTER,
-            detail,
-            theme::font(11.5),
-            theme::TEXT_DIM,
-        );
+        if !data.detail.is_empty() {
+            let detail = widgets::truncate_text(&painter, &data.detail, theme::font(11.5), max_w);
+            painter.text(
+                pos2(left, rect.top() + 12.0 + 18.0 + 17.0 + 7.0),
+                Align2::LEFT_CENTER,
+                detail,
+                theme::font(11.5),
+                theme::TEXT_DIM,
+            );
+        }
         let actions_rect = Rect::from_min_max(
             pos2(left, rect.bottom() - 12.0 - 30.0),
             pos2(right, rect.bottom() - 12.0),
@@ -3352,14 +3354,16 @@ fn show_apply_bar(
             theme::font(13.0),
             theme::TEXT,
         );
-        let detail = widgets::truncate_text(&painter, &data.detail, theme::font(11.5), info_w);
-        painter.text(
-            pos2(inner.left(), inner.top() + 35.0),
-            Align2::LEFT_CENTER,
-            detail,
-            theme::font(11.5),
-            theme::TEXT_DIM,
-        );
+        if !data.detail.is_empty() {
+            let detail = widgets::truncate_text(&painter, &data.detail, theme::font(11.5), info_w);
+            painter.text(
+                pos2(inner.left(), inner.top() + 35.0),
+                Align2::LEFT_CENTER,
+                detail,
+                theme::font(11.5),
+                theme::TEXT_DIM,
+            );
+        }
         let actions_rect = Rect::from_min_max(
             pos2(inner.right() - actions_w, inner.center().y - 15.0),
             pos2(inner.right(), inner.center().y + 15.0),
@@ -4586,7 +4590,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_exit_country_orders_class_first_and_failure_preserves_draft() {
+    fn apply_exit_country_orders_point_first_and_class_failure_keeps_node() {
         let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
         app.exit_class_pref = ExitClass::Residential;
         app.locations_ui.draft = Some(DraftState {
@@ -4606,36 +4610,37 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert!(matches!(
             queued[0],
-            Command::SetExitClass(ExitClass::Residential)
+            Command::SetExitPoint(ExitPoint::Country { .. })
         ));
         let first_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
         assert!(handle_command_result(
             &mut app,
             first_id,
-            "Set exit class",
+            "Set exit",
             &Ok(CommandOutput::Unit)
         ));
-        // The node command is only sent after the class command succeeds.
+        // The class command is only sent after the node command succeeds.
         let queued = drain_commands(&mut commands);
         assert_eq!(queued.len(), 1);
         assert!(matches!(
             queued[0],
-            Command::SetExitPoint(ExitPoint::Country { .. })
+            Command::SetExitClass(ExitClass::Residential)
         ));
         let second_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
         assert!(handle_command_result(
             &mut app,
             second_id,
-            "Set exit",
+            "Set exit class",
             &Err("boom".to_owned())
         ));
         assert!(!app.locations_ui.applying);
         assert!(app.locations_ui.pending_apply.is_none());
-        // Failure keeps the draft and restores the previous exit config.
+        // The node already committed, so it stays applied; the draft is
+        // preserved and the class failure is reported.
         assert!(app.locations_ui.draft.is_some());
         assert!(matches!(
             app.config.as_ref().unwrap().exit_point,
-            ExitPoint::Auto { .. }
+            ExitPoint::Country { .. }
         ));
         assert!(app.notice.is_some());
     }
@@ -4803,7 +4808,7 @@ mod tests {
     }
 
     #[test]
-    fn set_exit_class_failure_aborts_before_set_exit_point() {
+    fn set_exit_class_failure_after_point_keeps_committed_node() {
         let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
         app.exit_class_pref = ExitClass::Residential;
         app.locations_ui.draft = Some(DraftState {
@@ -4822,6 +4827,19 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert!(matches!(
             queued[0],
+            Command::SetExitPoint(ExitPoint::Country { .. })
+        ));
+        let id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
+        assert!(handle_command_result(
+            &mut app,
+            id,
+            "Set exit",
+            &Ok(CommandOutput::Unit)
+        ));
+        let queued = drain_commands(&mut commands);
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            queued[0],
             Command::SetExitClass(ExitClass::Residential)
         ));
         let id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
@@ -4831,16 +4849,14 @@ mod tests {
             "Set exit class",
             &Err("class failed".to_owned())
         ));
-        assert!(
-            drain_commands(&mut commands).is_empty(),
-            "SetExitPoint must not be sent after SetExitClass fails"
-        );
+        assert!(drain_commands(&mut commands).is_empty());
         assert!(!app.locations_ui.applying);
         assert!(app.locations_ui.pending_apply.is_none());
         assert!(app.locations_ui.draft.is_some());
+        // The point already committed: it stays applied despite the class failure.
         assert!(matches!(
             app.config.as_ref().unwrap().exit_point,
-            ExitPoint::Auto { .. }
+            ExitPoint::Country { .. }
         ));
         assert!(!app.config.as_ref().unwrap().residential_exit);
         assert!(app.notice.is_some());
@@ -4985,7 +5001,10 @@ mod tests {
             None,
         );
         let queued = drain_commands(&mut commands);
-        assert!(matches!(queued[0], Command::SetExitClass(ExitClass::Any)));
+        assert!(matches!(
+            queued[0],
+            Command::SetExitPoint(ExitPoint::Country { .. })
+        ));
         let apply_id = app.locations_ui.pending_apply.as_ref().unwrap().current_id;
         assert!(matches!(
             app.config.as_ref().unwrap().exit_point,
@@ -5010,7 +5029,7 @@ mod tests {
         assert!(handle_command_result(
             &mut app,
             apply_id,
-            "Set exit class",
+            "Set exit",
             &Err("apply failed".to_owned())
         ));
         assert_eq!(app.config_revision(), revision);

@@ -39,6 +39,12 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0"
 !include "FileFunc.nsh"
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "${__FILEDIR__}\assets\installer.ico"
+!define MUI_UNICON "${__FILEDIR__}\assets\installer.ico"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_BITMAP "${__FILEDIR__}\assets\header.bmp"
+!define MUI_WELCOMEPAGE_BITMAP "${__FILEDIR__}\assets\welcome.bmp"
+!define MUI_UNWELCOMEPAGE_BITMAP "${__FILEDIR__}\assets\welcome.bmp"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to NymLite Setup"
 !define MUI_WELCOMEPAGE_TEXT "NymLite is a native Windows client for the Nym network.$\r$\n$\r$\nSetup installs NymLite and, optionally, the bundled Nym daemon service (nym-vpnd) that provides the tunnel. The official Nym GUI app is not installed.$\r$\n$\r$\nClick Next to continue."
 ; Finish page: "Launch NymLite" checkbox, checked by default
@@ -95,7 +101,7 @@ Function ComponentsPageCreate
   ${NSD_SetState} $0 ${BST_CHECKED}
   EnableWindow $0 0
   ${If} $DaemonDetected == 1
-    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled) — existing daemon detected, will be used as-is"
+    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled) - existing daemon detected, will be used as-is"
     Pop $1
     StrCpy $OptDaemon 0
     ${NSD_SetState} $1 ${BST_UNCHECKED}
@@ -171,6 +177,7 @@ Section "NymLite" SecApp
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "Publisher" "NymLite"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "DisplayIcon" '"$INSTDIR\NymLite.exe"'
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite" "NoModify" 1

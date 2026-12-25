@@ -1618,6 +1618,34 @@ async fn execute_command<C: SessionClient>(
     }
 }
 
+/// Some daemon builds (e.g. the bundled 2026.18.0) do not implement the
+/// `set_*_exit` RPCs and answer Unimplemented. The exit-class preference is
+/// kept client-side on those builds, so that specific failure is tolerated
+/// instead of surfacing as a "Set exit class failed" error.
+fn exit_class_unimplemented(err: &str) -> bool {
+    err.contains("not implemented")
+        || err.contains("Unimplemented")
+        || err.contains("unimplemented")
+}
+
+async fn set_exit_flag<C: SessionClient>(
+    client: &mut C,
+    timeout: Duration,
+    what: &'static str,
+    residential: bool,
+    value: bool,
+) -> Result<(), CommandFailure> {
+    let result = if residential {
+        rpc_timeout(timeout, what, client.set_residential_exit(value)).await
+    } else {
+        rpc_timeout(timeout, what, client.set_datacenter_exit(value)).await
+    };
+    match result {
+        Err(CommandFailure::Rpc(err)) if exit_class_unimplemented(&err) => Ok(()),
+        other => other,
+    }
+}
+
 async fn execute_command_inner<C: SessionClient>(
     client: &mut C,
     command: Command,
@@ -1651,49 +1679,28 @@ async fn execute_command_inner<C: SessionClient>(
                 .map(|()| CommandOutput::Unit)
         }
         Command::SetExitClass(class) => {
-            match class {
-                ExitClass::Any => {
-                    rpc_timeout(
-                        timeout,
-                        "set residential exit",
-                        client.set_residential_exit(false),
-                    )
-                    .await?;
-                    rpc_timeout(
-                        timeout,
-                        "set datacenter exit",
-                        client.set_datacenter_exit(false),
-                    )
-                    .await?;
-                }
-                ExitClass::Residential => {
-                    rpc_timeout(
-                        timeout,
-                        "set datacenter exit",
-                        client.set_datacenter_exit(false),
-                    )
-                    .await?;
-                    rpc_timeout(
-                        timeout,
-                        "set residential exit",
-                        client.set_residential_exit(true),
-                    )
-                    .await?;
-                }
-                ExitClass::Datacenter => {
-                    rpc_timeout(
-                        timeout,
-                        "set residential exit",
-                        client.set_residential_exit(false),
-                    )
-                    .await?;
-                    rpc_timeout(
-                        timeout,
-                        "set datacenter exit",
-                        client.set_datacenter_exit(true),
-                    )
-                    .await?;
-                }
+            let (want_residential, want_datacenter) = match class {
+                ExitClass::Any => (false, false),
+                ExitClass::Residential => (true, false),
+                ExitClass::Datacenter => (false, true),
+            };
+            // Skip flag RPCs that already hold the desired value: some
+            // daemon builds return Unimplemented for set_*_exit, and a
+            // no-op class change must not fail (or abort a location
+            // apply) over calls that would not change anything.
+            // Disables go first so both flags are never on together.
+            let current = rpc_timeout(timeout, "get config", client.get_config()).await?;
+            if !want_residential && current.residential_exit {
+                set_exit_flag(client, timeout, "set residential exit", true, false).await?;
+            }
+            if !want_datacenter && current.datacenter_exit {
+                set_exit_flag(client, timeout, "set datacenter exit", false, false).await?;
+            }
+            if want_residential && !current.residential_exit {
+                set_exit_flag(client, timeout, "set residential exit", true, true).await?;
+            }
+            if want_datacenter && !current.datacenter_exit {
+                set_exit_flag(client, timeout, "set datacenter exit", false, true).await?;
             }
             Ok(CommandOutput::Unit)
         }
@@ -2270,6 +2277,8 @@ mod tests {
         custom_dns_error: Option<String>,
         /// Raw error returned by the next `set_mixnet_traffic_config` call.
         mixnet_traffic_error: Option<String>,
+        /// Raw error returned by `set_residential_exit`/`set_datacenter_exit`.
+        exit_class_error: Option<String>,
         calls: Arc<Mutex<Vec<String>>>,
         block_next: Arc<AtomicBool>,
         started: Arc<Notify>,
@@ -2303,6 +2312,7 @@ mod tests {
                     transport_preference_error: None,
                     custom_dns_error: None,
                     mixnet_traffic_error: None,
+                    exit_class_error: None,
                     calls: Arc::clone(&calls),
                     block_next: Arc::clone(&block),
                     started: Arc::clone(&started),
@@ -2400,12 +2410,18 @@ mod tests {
 
         async fn set_residential_exit(&mut self, _enable: bool) -> Result<(), String> {
             self.record("set_residential_exit").await;
-            Ok(())
+            match self.exit_class_error.clone() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
 
         async fn set_datacenter_exit(&mut self, _enable: bool) -> Result<(), String> {
             self.record("set_datacenter_exit").await;
-            Ok(())
+            match self.exit_class_error.clone() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
 
         async fn set_allow_lan(&mut self, _enable: bool) -> Result<(), String> {
@@ -2871,13 +2887,11 @@ mod tests {
                 })
                 .collect();
             assert_eq!(result_ids, vec![1, 2]);
+            // SetExitClass(Datacenter) against default flags (both off)
+            // only needs the datacenter RPC; residential is already off.
             assert_eq!(
                 &*calls.lock().unwrap(),
-                &[
-                    "set_residential_exit",
-                    "set_datacenter_exit",
-                    "set_exit_point"
-                ]
+                &["set_datacenter_exit", "set_exit_point"]
             );
 
             drop(ev_tx);
@@ -3031,10 +3045,58 @@ mod tests {
                     "set_enable_ad_blocking",
                     "set_enable_conflict_detection",
                     "set_bridge_mode",
-                    "set_residential_exit",
+                    // SetExitClass(Datacenter) vs default flags: only the
+                    // datacenter RPC is needed (residential already off).
                     "set_datacenter_exit",
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn set_exit_class_noop_sends_no_flag_rpcs() {
+        // Daemon flags already match the desired class (default config:
+        // both off, i.e. Any): no set_*_exit RPC may be issued — some
+        // daemon builds return Unimplemented for them, and a no-op must
+        // not fail.
+        test_runtime().block_on(async {
+            let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, calls, _, _, _) = FakeClient::new(ev_rx, false);
+            let output = execute_command(
+                &mut fake,
+                Command::SetExitClass(ExitClass::Any),
+                Duration::from_millis(100),
+            )
+            .await
+            .expect("no-op exit class");
+            assert!(matches!(output, CommandOutput::Unit));
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "no flag RPCs expected, got {:?}",
+                *calls.lock().unwrap()
+            );
+        });
+    }
+
+    #[test]
+    fn set_exit_class_unimplemented_is_tolerated() {
+        // Older daemon builds answer Unimplemented for set_*_exit; a real
+        // class change (Residential vs default flags) must degrade to a
+        // client-side preference instead of surfacing an error.
+        test_runtime().block_on(async {
+            let (_ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (mut fake, calls, _, _, _) = FakeClient::new(ev_rx, false);
+            fake.exit_class_error =
+                Some("code: 'Operation is not implemented or not supported'".to_owned());
+            let output = execute_command(
+                &mut fake,
+                Command::SetExitClass(ExitClass::Residential),
+                Duration::from_millis(100),
+            )
+            .await
+            .expect("unimplemented exit class tolerated");
+            assert!(matches!(output, CommandOutput::Unit));
+            assert_eq!(&*calls.lock().unwrap(), &["set_residential_exit"]);
         });
     }
 
