@@ -47,10 +47,9 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0"
 !define MUI_UNWELCOMEPAGE_BITMAP "${__FILEDIR__}\assets\welcome.bmp"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to NymLite Setup"
 !define MUI_WELCOMEPAGE_TEXT "NymLite is a native Windows client for the Nym network.$\r$\n$\r$\nSetup installs NymLite and, optionally, the bundled Nym daemon service (nym-vpnd) that provides the tunnel. The official Nym GUI app is not installed.$\r$\n$\r$\nClick Next to continue."
-; Finish page: "Launch NymLite" checkbox, checked by default
-; (MUI2 checks it unless MUI_FINISHPAGE_RUN_NOTCHECKED is defined).
-!define MUI_FINISHPAGE_RUN "$INSTDIR\NymLite.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch NymLite"
+; No finish-page auto-launch: MUI_FINISHPAGE_RUN would start
+; NymLite.exe from this elevated installer process, i.e. elevated.
+; Users launch it from the Start Menu/shortcut at normal integrity.
 
 Var OptDaemon
 Var OptDesktop
@@ -138,6 +137,10 @@ Function DirGuardLeave
 FunctionEnd
 
 Function .onInit
+  ; Re-validate the install dir at startup too: silent/preset
+  ; installs (/S with /D=..., or a pre-seeded InstallDirRegKey) skip
+  ; the directory page where DirGuardLeave normally runs.
+  Call DirGuardLeave
   ; "Existing daemon" requires the registered binary to actually exist
   ; on disk — a delete-pending/stale registration left by an uninstall
   ; (registry queryable, files gone) must not suppress installation.

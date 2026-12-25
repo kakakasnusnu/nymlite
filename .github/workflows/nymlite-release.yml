@@ -73,7 +73,7 @@ jobs:
       # (Import libs exist by now: the payload build generates them.)
       - name: Clippy (patched core crates)
         shell: pwsh
-        run: cargo clippy --locked --manifest-path ../nym-vpn-core/Cargo.toml -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory -p nym-vpn-lib-types -p nym-vpn-proto --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path ../nym-vpn-core/Cargo.toml -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory -p nym-vpn-lib-types -p nym-vpn-proto --features nym-ipc/daemon --all-targets -- -D warnings
 
       - name: Unit tests
         run: cargo test --locked -p nymlite-app

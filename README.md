@@ -41,10 +41,16 @@ cargo build --release -p nymlite-app
 
 Prerequisites:
 
-- Rust ≥ 1.97 (MSVC toolchain; `nym-vpn-core`'s workspace declares `rust-version = "1.97"` and the app builds against its path crates)
+- Rust ≥ 1.97 MSRV (MSVC toolchain; `nym-vpn-core`'s workspace declares `rust-version = "1.97"` and the app builds against its path crates). The repo root `rust-toolchain.toml` pins the exact CI toolchain (1.100.1 + rustfmt/clippy), which rustup selects automatically.
 - `protoc` on PATH (protobuf codegen for the daemon RPC types)
 - MinGW (`windres`) available for resources — set `$env:WINDRES` if needed
 - Network access on first build (git dependencies of the Nym crates)
+
+Note on the bundled daemon payload: local builds embed the committed
+`nymlite-desktop/tools/daemon/daemon-payload.zip`. After changing
+`nym-vpn-core`, rebuild and recommit it (from `nymlite-desktop/`:
+`pwsh tools\daemon\build-payload.ps1`) so the embedded daemon matches
+the source; the release workflow always rebuilds it from source.
 
 Release builds in CI use short cargo paths (`CARGO_HOME`/`CARGO_TARGET_DIR`) because some upstream checkout paths exceed Windows' 260-char limit — if you hit `path too long` errors locally, do the same.
 

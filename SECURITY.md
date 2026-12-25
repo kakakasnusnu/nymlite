@@ -43,7 +43,9 @@ The daemon authenticates its client by install location: only
 (fail-closed replacement for upstream's certificate check; see
 `docs/patch-queue.md`). The installer enforces this: it rejects any
 install directory outside `%ProgramFiles%` (including `..` path
-tricks). If you bypass that (e.g. by installing the payload
+tricks), both on the directory page and again at startup (which
+also covers silent/preset installs). If you bypass that (e.g. by
+installing the payload
 manually into a user-writable directory), the boundary no longer
 holds — don't.
 

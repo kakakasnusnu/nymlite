@@ -191,7 +191,15 @@ impl TunnelStateHandler for ErrorState {
                             self.firewall_policy_params.enable_ipv6 = shared_state.tunnel_settings.enable_ipv6;
 
                             if let Err(e) = self.firewall_policy_params.apply(shared_state) {
-                                trace_err_chain!(e, "failed to set firewall policy");
+                                trace_err_chain!(e, "failed to set firewall policy; retrying with empty endpoints");
+                                let strict = BlockedPolicyParameters {
+                                    enable_ipv6: self.firewall_policy_params.enable_ipv6,
+                                    allow_lan: self.firewall_policy_params.allow_lan,
+                                    api_endpoints: vec![],
+                                };
+                                if let Err(e2) = strict.apply(shared_state) {
+                                    trace_err_chain!(e2, "failed to set blocked firewall policy");
+                                }
                             }
                         }
 
@@ -302,8 +310,27 @@ pub(crate) async fn apply_blocked_policy(
 ) -> BlockedPolicyParameters {
     let firewall_policy_params = BlockedPolicyParameters::from_shared_state(shared_state);
 
-    if let Err(err) = firewall_policy_params.apply(shared_state) {
-        trace_err_chain!(err, "failed to set firewall policy");
+    let mut applied = firewall_policy_params.apply(shared_state);
+    if let Err(err) = &applied {
+        // Fail closed under lockdown: retry once with a maximally
+        // blocked policy (no allowed endpoints) instead of proceeding
+        // to allow_networking() with an unapplied policy.
+        trace_err_chain!(
+            err,
+            "failed to set firewall policy; retrying with empty endpoints"
+        );
+        let strict = BlockedPolicyParameters {
+            enable_ipv6: firewall_policy_params.enable_ipv6,
+            allow_lan: firewall_policy_params.allow_lan,
+            api_endpoints: vec![],
+        };
+        applied = strict.apply(shared_state);
+    }
+
+    if applied.is_err() {
+        tracing::error!("failed to set blocked firewall policy; networking stays disallowed");
+        shared_state.disallow_networking().await;
+        return firewall_policy_params;
     }
 
     if firewall_policy_params.api_endpoints.is_empty() {

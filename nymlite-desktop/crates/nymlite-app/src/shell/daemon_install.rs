@@ -327,7 +327,7 @@ fn download_dir() -> PathBuf {
 }
 
 /// Locates Windows' built-in `tar.exe` (bsdtar, ships with Windows
-/// 10+), used to unpack the bundled payload zip â€” no external
+/// 10+), used to unpack the bundled payload zip — no external
 /// extractor dependency.
 pub fn find_tar() -> Option<PathBuf> {
     let root = std::env::var_os("SystemRoot")
@@ -420,7 +420,7 @@ pub fn prepare_bundled(send: std::sync::mpsc::Sender<DaemonInstallEvent>) {
         fail("Windows tar.exe was not found; cannot unpack the bundled daemon payload.".to_owned());
         return;
     };
-    progress("Preparing the bundled daemon payloadâ€¦");
+    progress("Preparing the bundled daemon payload...");
     // Per-run randomized staging dir: a fixed path would let another
     // same-user process pre-plant symlinks/junctions for
     // `remove_dir_all`/extract to follow.
@@ -443,7 +443,7 @@ pub fn prepare_bundled(send: std::sync::mpsc::Sender<DaemonInstallEvent>) {
         fail(e);
         return;
     }
-    progress("Verifying bundled daemon payloadâ€¦");
+    progress("Verifying bundled daemon payload...");
     if let Err(e) = verify_payload_manifest(&payload_dir, BUNDLED_PAYLOAD_SHA256SUMS) {
         fail(e);
         return;
@@ -666,7 +666,7 @@ fn expected_hashes_lit() -> Result<String, String> {
 }
 
 /// Validates a `tar -tf` listing of the bundled payload zip: every
-/// entry must be a bare filename in `DAEMON_FILES` â€” no directories,
+/// entry must be a bare filename in `DAEMON_FILES` — no directories,
 /// absolute paths, `..` traversal, drive-colon or alternate-stream
 /// syntax. Rejects the whole archive on the first bad entry. Pure
 /// and unit-tested.
@@ -691,7 +691,7 @@ fn validate_zip_entries(listing: &str) -> Result<(), String> {
 }
 
 /// Runs `program` elevated (`runas`, hidden) via ShellExecuteW, with
-/// the arguments carried in-process â€” no launcher file on disk for a
+/// the arguments carried in-process — no launcher file on disk for a
 /// same-user process to tamper with. `SW_HIDE` (0) keeps it invisible.
 #[cfg(windows)]
 pub fn shell_execute_runas(program: &str, args: &str) -> Result<(), String> {
@@ -852,7 +852,7 @@ pub fn install_daemon_only(
         log_lit = lit(&download_dir().join("daemon-install.log").to_string_lossy()),
         expected_lit = expected_lit,
     );
-    // The elevated script is carried in-process as -EncodedCommand â€”
+    // The elevated script is carried in-process as -EncodedCommand —
     // never written to a user-writable .ps1/.vbs file a same-user
     // process could swap between verification and the UAC run. The
     // script itself re-hashes the staged payload (hashes embedded
@@ -861,7 +861,7 @@ pub fn install_daemon_only(
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::remove_file(&fail_marker);
     // Already elevated (the NSIS `--install-daemon` case): run inline
-    // and capture the outcome â€” no second UAC, no blind marker poll.
+    // and capture the outcome — no second UAC, no blind marker poll.
     if process_is_elevated() {
         match quiet_command("powershell.exe")
             .args([
