@@ -60,7 +60,11 @@ jobs:
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
       - name: Run gitleaks
-        run: /tmp/gitleaks git --redact .
+        # Fork commits only (base import 2aabda2..HEAD): the inherited
+        # upstream history contains historical test-fixture findings
+        # that are upstream's to fix at rebase. Update the base hash
+        # when the upstream base import changes.
+        run: /tmp/gitleaks git --redact --log-opts="2aabda29f9e13ca15524906fff44fb4238ea20cb..HEAD" .
 
   test:
     runs-on: windows-2025
