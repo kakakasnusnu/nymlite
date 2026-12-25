@@ -33,9 +33,11 @@ Notes for rebases:
 - Config schema is at **v17** (`datacenter_exit`, `lockdown_mode` added
   along the way). If upstream bumps the schema, add a migration from v17
   rather than renumbering.
-- `nym-ipc` Windows auth is a *replacement*, not a patch: upstream
-  cert-serial verification and `skip_authentication_checks` are gone in
-  our build. Re-applying means re-checking that file wholesale.
+- `nym-ipc` Windows auth is a *replacement*, not a patch: in the
+  Windows build, upstream cert-serial verification and
+  `skip_authentication_checks` are gone (the macOS/Linux auth files
+  remain in-tree, unbuilt and unshipped — this product is
+  Windows-only). Re-applying means re-checking that file wholesale.
 - The daemon payload (`nymlite-desktop/tools/daemon/`) is assembled by
   `build-payload.ps1`; `libwg.lib`/`winfw.lib` are generated import
   libraries (see `make-import-libs.ps1`) because `Windows.mk` inputs

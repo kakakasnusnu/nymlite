@@ -284,7 +284,10 @@ Section "NymLite" SecApp
     DetailPrint "Verifying existing NymLite daemon service..."
     nsExec::ExecToLog '"$INSTDIR\NymLite.exe" --install-daemon'
     Pop $0
+    ; Same success bar as the fresh-install branch: exit 0 AND the
+    ; daemon binary on disk in this install dir.
     ${If} $0 == 0
+    ${AndIf} ${FileExists} "$INSTDIR\nym-vpnd.exe"
       WriteRegStr HKLM "Software\NymLite" "DaemonInstalledByUs" "1"
     ${Else}
       MessageBox MB_ICONEXCLAMATION|MB_OK "The existing Nym daemon service could not be verified/refreshed (exit $0). It was left as-is; open NymLite and use its setup screen if the daemon does not work."

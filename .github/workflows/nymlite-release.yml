@@ -22,11 +22,15 @@ permissions:
 jobs:
   release:
     runs-on: windows-2025
+    timeout-minutes: 120
     # Short paths: the nymtech/nym git checkout contains >260-char paths
     # that break under the runner's default deep CARGO_HOME.
     env:
       CARGO_HOME: "D:\\cargo-home"
       CARGO_TARGET_DIR: "D:\\cargo-target"
+      # Fixed epoch: normalizes payload zip timestamps in
+      # build-payload.ps1 so rebuilds are byte-reproducible.
+      SOURCE_DATE_EPOCH: "1767225600"
       # Payload built by build-payload.ps1 -OutDir below; build.rs
       # embeds daemon-payload.zip + SHA256SUMS.txt from this dir.
       NYMLITE_DAEMON_PAYLOAD_DIR: "D:\\payload"

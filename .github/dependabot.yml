@@ -20,8 +20,9 @@ updates:
         update-types:
           - "minor"
           - "patch"
-  # The daemon core. Monthly and capped: many deps are pinned to a
-  # moving upstream git branch, so updates need human review.
+  # The daemon core. Monthly and capped: the nym-* crates are this
+  # fork's own patch targets (git deps are rev-pinned), so updates
+  # need human review rather than auto-merging.
   - package-ecosystem: cargo
     directory: "/nym-vpn-core"
     schedule:

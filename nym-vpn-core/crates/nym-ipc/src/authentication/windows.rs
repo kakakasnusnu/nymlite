@@ -265,7 +265,7 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
                 // only plain allowed (0) / denied (1) ACEs are
                 // interpreted; object/callback/audit ACE types and
                 // truncated ACEs reject rather than being skipped.
-                if ace_size < 8 || (ace_type != 0 && ace_type != 1) {
+                if ace_size < 10 || (ace_type != 0 && ace_type != 1) {
                     broad_write = true;
                     break;
                 }

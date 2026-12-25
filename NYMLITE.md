@@ -32,8 +32,9 @@ official Nym Technologies release.
     `nym-vpnc gateway get` shows "Datacenter exit",
     `nym-vpnc gateway list --datacenter`).
   - `nym-vpn-lib`: config manager setters keep the flags mutually exclusive.
-    Changing a flag persists it without pushing new tunnel settings, so it
-    never reconnects an active tunnel. The latest settings are sent before
+    Changing a flag persists it and pushes the new tunnel settings, but
+    `ConnectedState` treats an exit-class-only diff as no-reconnect, so it
+    never bounces an active tunnel. The latest settings are sent before
     every connect and reconnect (and on node/other setting changes), so a new
     flag takes effect from the next connection or node change. Auto-selection
     and the SOCKS5 exit filter respect both flags.
