@@ -60,3 +60,49 @@ The desktop workspace (`nymlite-desktop`) is this fork's own code.
 Anything beyond unmaintained notices in the desktop lockfile
 should be fixed promptly or waived here with a reachability note —
 there is no upstream excuse for the app's own lockfile.
+
+## Per-ID disposition (2026-12-25)
+
+Every ID below is in an inherited upstream dependency (core lockfile) or a transitive app dependency. Disposition for all: **waived-inherited** — not introduced by this fork, not individually reachability-verified in the shipped binaries; revisit at upstream rebase (see triggers above). The desktop `ttf-parser` item is waived separately above.
+
+| ID | Crate | Title |
+|---|---|---|
+| RUSTSEC-2023-0071 | rsa | Marvin Attack: potential key recovery through timing sidechannels |
+| RUSTSEC-2024-0370 | proc-macro-error | proc-macro-error is unmaintained |
+| RUSTSEC-2024-0388 | derivative | `derivative` is unmaintained; consider using an alternative |
+| RUSTSEC-2024-0436 | paste | paste - no longer maintained |
+| RUSTSEC-2024-0449 | unsafe-libyaml | unsafe-libyaml is unmaintained |
+| RUSTSEC-2025-0134 | rustls-pemfile | rustls-pemfile is unmaintained |
+| RUSTSEC-2025-0141 | bincode | Bincode is unmaintained |
+| RUSTSEC-2026-0098 | rustls-webpki | Name constraints for URI names were incorrectly accepted |
+| RUSTSEC-2026-0099 | rustls-webpki | Name constraints were accepted for certificates asserting a wildcard name |
+| RUSTSEC-2026-0104 | rustls-webpki | Reachable panic in certificate revocation list parsing |
+| RUSTSEC-2026-0173 | proc-macro-error2 | proc-macro-error2 is unmaintained |
+| RUSTSEC-2026-0192 | ttf-parser | `ttf-parser` is unmaintained |
+| RUSTSEC-2026-0258 | h2 | h2 unbounded empty DATA frames |
+| RUSTSEC-2026-0346 | rustls | `Debug` impls for client session values expose TLS secrets |
+| RUSTSEC-2026-0349 | rustls | Unauthenticated ServerHello can downgrade later connections to classical key exchange |
+| RUSTSEC-2026-0374 | basic-toml | `basic-toml` is unmaintained |
+| RUSTSEC-2026-0382 | rustls-webpki | Certificate verification may accept distrusted intermediates |
+| RUSTSEC-2026-0387 | crypto-bigint | Multiple timing variability issues in operations intended to be constant-time |
+| RUSTSEC-2026-0441 | pin-utils | `pin-utils` is unmaintained |
+| RUSTSEC-2026-0459 | libsqlite3-sys | `libsqlite3-sys` via C SQLite CVE-2026-119375 |
+| RUSTSEC-2026-0542 | humantime | humantime is unmaintained |
+| RUSTSEC-2026-0543 | chrono | chrono is unmaintained |
+| RUSTSEC-2026-0544 | libz-sys | libz-sys: heap buffer overflow |
+| RUSTSEC-2026-0574 | heapless | `FindMutView::pop` after mutating the value would lead to a use after free |
+| RUSTSEC-2026-0575 | heapless | `Spsc::peek` used `Relaxed` ordering where it should have use `Acquire` |
+| RUSTSEC-2026-0576 | heapless | `IndexMap::truncate` could lead to an inconsistent state |
+| RUSTSEC-2026-0577 | heapless | Panicking `Drop` implementation could lead to UB |
+| RUSTSEC-2026-0578 | heapless | `SortedLinkedList::zeroize` lead to an inconsistent state |
+| RUSTSEC-2026-0579 | heapless | The `Deque` implementation from `TryFrom` was wrong when the `Deque` ended up full |
+| RUSTSEC-2026-0580 | heapless | The treiber stack implementation in heapless had a race condition |
+| RUSTSEC-2026-0581 | heapless | `Deque::make_contiguous` could lead to broken invariants |
+| RUSTSEC-2026-0582 | heapless | On maps of `u16::MAX` elements, `IndexMap::insert` could lead to a broken invariant |
+| RUSTSEC-2026-0592 | url | Stack overflow in `Url::origin()` on nested `blob:` URLs |
+| RUSTSEC-2026-0620 | curve25519-dalek | Scalar Multiplication Arithmetic Bug in AVX-512 Backend |
+| RUSTSEC-2026-0626 | snow | `HandshakeState` error rollback does not restore the `CipherState`, leading to unauthenticated DoS and potential encrypted public key leak |
+| RUSTSEC-2026-0649 | serde_json | Deserializing RawValue from Map skips JSON validation |
+| RUSTSEC-2026-0650 | serde_json | Parsing Value from untrusted input can overflow stack |
+| RUSTSEC-2026-0659 | serde_json | Deserialization of `bool` in a map key can produce non-UTF-8 error message |
+| RUSTSEC-2026-0662 | p521 | `p521` can potentially leak private keys used with digest/prehash signing APIs |

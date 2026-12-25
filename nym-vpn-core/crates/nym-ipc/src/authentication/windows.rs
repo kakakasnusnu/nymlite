@@ -273,9 +273,15 @@ fn client_is_expected_for(daemon_exe: &Path, client_exe: &Path) -> bool {
     if !daemon_dir_acl_is_admin_only(dir) {
         return false;
     }
+    // Canonicalize the client path too (mirrors the daemon side):
+    // junctions/symlinks in the client spelling must not bypass the
+    // sibling check. Falls back to the lexical path when the file
+    // cannot be canonicalized (e.g. it exited mid-check).
+    let client_resolved =
+        std::fs::canonicalize(client_exe).unwrap_or_else(|_| client_exe.to_path_buf());
     let candidates = program_files_candidates();
     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    client_is_expected_for_in(&resolved, client_exe, &refs)
+    client_is_expected_for_in(&resolved, &client_resolved, &refs)
 }
 
 /// Whether `client_exe` is the expected sibling client of this daemon.

@@ -1394,8 +1394,8 @@ impl NymLiteApp {
             .pending_mode
             .as_ref()
             .is_some_and(|pending| pending.id == id)
+            && let Some(pending) = self.pending_mode.take()
         {
-            let pending = self.pending_mode.take().expect("pending mode exists");
             match result {
                 Ok(_) => {
                     if let Some(config) = self.config.as_mut() {
@@ -1451,11 +1451,7 @@ impl NymLiteApp {
                     pending.error = Some(friendly_error(command, err));
                 }
                 let finished = pending.class_done && pending.exit_done;
-                if finished {
-                    let pending = self
-                        .pending_refresh
-                        .take()
-                        .expect("pending refresh exists while finishing");
+                if finished && let Some(pending) = self.pending_refresh.take() {
                     self.refresh_busy = false;
                     self.refresh_watchdog = None;
                     if let Some(error) = pending.error {
@@ -2615,11 +2611,11 @@ impl NymLiteApp {
     /// Advances (or aborts) an ordered settings chain after one step's
     /// `CommandResult`.
     fn handle_chain_result(&mut self, id: RequestId, result: Result<CommandOutput, String>) {
-        let mut chain = self
-            .account_ui
-            .pending_chain
-            .take()
-            .expect("pending chain exists when its step result arrives");
+        let Some(mut chain) = self.account_ui.pending_chain.take() else {
+            // A result with no pending chain (e.g. state reset raced
+            // it) has nothing to advance.
+            return;
+        };
         debug_assert_eq!(chain.current_id, id);
         match result {
             Ok(_) => {
@@ -2896,9 +2892,9 @@ impl NymLiteApp {
         }
 
         let current_code = {
-            let config = self.config.as_ref().expect("config checked above");
-            let mut code =
-                nodes::resolve_exit(&config.exit_point, self.gateways_for(exit_type)).country_code;
+            let mut code = self.config.as_ref().and_then(|config| {
+                nodes::resolve_exit(&config.exit_point, self.gateways_for(exit_type)).country_code
+            });
             if code.is_none() {
                 code = nodes::live_gateways(self.tunnel.as_ref())
                     .exit

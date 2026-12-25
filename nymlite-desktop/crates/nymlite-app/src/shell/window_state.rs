@@ -200,7 +200,11 @@ pub fn clamp_window_state(state: WindowState, monitors: &[MonitorArea]) -> Windo
         .find(|monitor| monitor.primary)
         .unwrap_or(monitors[0]);
     let had_overlap = best.is_some_and(|monitor| monitor.intersection_area(raw) > 0);
-    let monitor = if had_overlap { best.unwrap() } else { primary };
+    let monitor = if had_overlap {
+        best.unwrap_or(primary)
+    } else {
+        primary
+    };
     let scale = monitor.scale();
     let (min_w, min_h, max_w, max_h) = size_bounds(scale);
 

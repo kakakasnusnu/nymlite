@@ -529,8 +529,9 @@ fn region_view<'a>(region: &str, gateways: &'a [Gateway]) -> NodeView<'a> {
                 .iter()
                 .find(|gw| gw.location.as_ref().is_some_and(|loc| loc.region == region))
         });
-    if let Some(gw) = gw {
-        let loc = gw.location.as_ref().expect("matched on location");
+    if let Some(gw) = gw
+        && let Some(loc) = gw.location.as_ref()
+    {
         NodeView {
             kind: NodeKind::Region,
             title: region.to_owned(),

@@ -741,22 +741,21 @@ pub fn handle_command_result(
         .pending_class
         .as_ref()
         .is_some_and(|pending| pending.id == id)
+        && let Some(pending) = app.locations_ui.pending_class.take()
     {
-        if let Some(pending) = app.locations_ui.pending_class.take() {
-            if let Err(err) = result {
-                if !config_superseded(app, pending.config_revision) {
-                    if let Some(config) = app.config.as_mut() {
-                        config.residential_exit = pending.prev_residential;
-                        config.datacenter_exit = pending.prev_datacenter;
-                    }
-                    app.exit_class_pref = pending.prev_pref;
-                    app.persist_exit_class_pref();
+        if let Err(err) = result {
+            if !config_superseded(app, pending.config_revision) {
+                if let Some(config) = app.config.as_mut() {
+                    config.residential_exit = pending.prev_residential;
+                    config.datacenter_exit = pending.prev_datacenter;
                 }
-                let text = crate::app::friendly_error(command, err);
-                app.push_notice(NoticeKind::Danger, text);
+                app.exit_class_pref = pending.prev_pref;
+                app.persist_exit_class_pref();
             }
-            handled = true;
+            let text = crate::app::friendly_error(command, err);
+            app.push_notice(NoticeKind::Danger, text);
         }
+        handled = true;
     }
 
     let is_apply = app

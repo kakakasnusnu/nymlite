@@ -1,12 +1,12 @@
-# NymLite native desktop — handoff for Hermes orchestration
+# NymLite native desktop — handoff
 
-Updated: 2026-12-25 (hardening pass; earlier entries below are historical)
-Repo: `https://github.com/kakakasnusnu/nymlite` (local canonical checkout: `C:\ta\NymLite-source`)
+Updated: 2026-12-25 (review rounds 1–6; earlier entries below are historical)
+Repo: `https://github.com/kakakasnusnu/nymlite`
 Branch / HEAD: `main` (the `nymlite/native-shell` branch and pre-Wave-5 history referenced below are historical)
-Worker model: `opencode-go/deepseek-v4.1-flash#high` for ALL OpenCode build and
-reviewer runs (owner directive). The orchestrator (Hermes) never edits project
-code; it plans, launches OpenCode runs in worktrees, verifies gates, merges, and
-reports.
+
+This document began as an internal agent-orchestration handoff and is
+kept as a historical record. For current status, `NYMLITE.md` (repo
+root) and CI are authoritative.
 
 ## What this project is
 
@@ -62,17 +62,12 @@ specific fix before treating it as done. No screenshots — the owner verifies.
 | `8fae809` | 5 | Wave 5: center-line fix (shared `graticule_lats/lons` helpers, equator + prime meridian removed from both painters), Settings + banner horizontal centering, connect glow gradient, 20 new daemon bridge commands, full settings surface (Two-hop, Custom DNS card w/ 5-server editor, Privacy, Split tunneling w/ clear+re-add chain, collapsed Advanced: netstack/gateway-independence/fronting/transport/mixnet-tuning/geo-exclusion). `min_gateway_vpn_performance` NOT exposed — no proto RPC exists. Friendly error codes: `settings-rpc-failed`, `bridge-transport-disabled`, `dns-too-many-servers`, `dns-empty-server-name` |
 | `29ae5e0` | 5-polish | Stray marker line fix (route dashes cleared marker halos), Connect map made fully STATIC (pan/zoom/double-click/keys removed; Locations keeps pan/zoom), polish pass (buttons/segmented inset highlights, input focus borders, legacy pop shadows, settings margins, top-bar spacing) |
 
-### Worktrees under `<opencode-worktree-dir>\`
+### Historical worktree list
 
-`brave-wolf` (P2), `misty-river` (P3), `neon-otter` (P4), `lucky-nebula`
-(integration), `proud-moon` (P5), `cosmic-tiger` (pre-cutover polish),
-`neon-engine` (cutover), `tidy-cabin` (wave 5), `neon-cactus` (wave 5 polish).
-Each has its own `CARGO_TARGET_DIR` (`%CARGO_TARGET_DIR%` (per-worktree));
-`CARGO_HOME=%CARGO_HOME%` shared. Long runs: `terminal(background=true, notify=true)`;
-if a foreground run dies at 600 s, resume the surviving session with
-`opencode run --auto -s <ses_id>` in the SAME worktree. Briefs longer than a few
-KB must be passed via a file (`$(cat brief.txt)`) — inline heredocs get
-truncated by the shell wrapper (this bit once).
+Development of the waves below used disposable per-wave worktrees
+(names omitted). Each had its own `CARGO_TARGET_DIR` with a shared
+`CARGO_HOME`. Historical detail only — current work happens on
+`main` in the canonical checkout.
 
 ## Architecture (current)
 

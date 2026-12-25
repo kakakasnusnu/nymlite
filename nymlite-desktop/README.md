@@ -4,8 +4,9 @@ Rust + egui rewrite of the NymLite desktop client. The legacy Tauri app
 (`../nym-vpn-app`) was retired after owner sign-off and deleted from this
 repo; see "Legacy retirement" below.
 
-**Status: Cutover-ready — Phases 0–5 complete plus pre-cutover polish (Wave 4
-step 2) and Wave 5.** The native shell now builds as **`NymLite.exe`** (owner
+**Status: released-line — Phases 0–5 complete plus pre-cutover polish,
+Wave 5, and subsequent hardening/review rounds (see repo-root
+`NYMLITE.md`/`CHANGELOG.md` for the current state).** The native shell now builds as **`NymLite.exe`** (owner
 naming
 decision; the Cargo package/lib target stays `nymlite-app`), with all Phases
 0–5 complete and the pre-cutover polish round merged. Wave 5 gate in this

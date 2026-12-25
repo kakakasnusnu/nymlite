@@ -197,8 +197,15 @@ impl TunnelStateHandler for ErrorState {
                                     allow_lan: self.firewall_policy_params.allow_lan,
                                     api_endpoints: vec![],
                                 };
-                                if let Err(e2) = strict.apply(shared_state) {
-                                    trace_err_chain!(e2, "failed to set blocked firewall policy");
+                                match strict.apply(shared_state) {
+                                    Ok(()) => {
+                                        // Keep stored params in sync with
+                                        // the policy actually applied.
+                                        self.firewall_policy_params = strict;
+                                    }
+                                    Err(e2) => {
+                                        trace_err_chain!(e2, "failed to set blocked firewall policy");
+                                    }
                                 }
                             }
                         }

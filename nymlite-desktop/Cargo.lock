@@ -1710,7 +1710,7 @@ dependencies = [
 [[package]]
 name = "nym-crypto"
 version = "2.0.1"
-source = "git+https://github.com/nymtech/nym?branch=vpn%2Frelease%2F2026.23-jakarta#96c3bde673b41812e1811f902d87f74572d67540"
+source = "git+https://github.com/nymtech/nym?rev=96c3bde673b41812e1811f902d87f74572d67540#96c3bde673b41812e1811f902d87f74572d67540"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -1746,7 +1746,7 @@ dependencies = [
 [[package]]
 name = "nym-pemstore"
 version = "2.0.1"
-source = "git+https://github.com/nymtech/nym?branch=vpn%2Frelease%2F2026.23-jakarta#96c3bde673b41812e1811f902d87f74572d67540"
+source = "git+https://github.com/nymtech/nym?rev=96c3bde673b41812e1811f902d87f74572d67540#96c3bde673b41812e1811f902d87f74572d67540"
 dependencies = [
  "pem",
  "thiserror 2.0.21",

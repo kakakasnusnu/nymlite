@@ -58,11 +58,16 @@ checksum has a tamper-evident anchor outside the setup executable
 itself. As long as binaries stay unsigned, none of this replaces
 verifying the download source (see above).
 
-Lockdown mode limitation: the firewall filters are scoped to the
+Lockdown mode limitations: the firewall filters are scoped to the
 daemon process. If `nym-vpnd` crashes or is killed while lockdown
 is on, clearnet is reachable until the service restarts
 (restart-on-failure is registered). Lockdown covers tunnel/config
-failures, not daemon-process death.
+failures, not daemon-process death. Also note: lockdown can be
+switched off by any local user/process able to run the shipped
+`nym-vpnc.exe` CLI from the install directory (it is an accepted
+IPC client by design, for recovery) — lockdown protects against
+accidental leaks, not against other local users or user-mode
+malware already running on the machine.
 
 ## Maintainer model
 
