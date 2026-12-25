@@ -44,17 +44,19 @@ The daemon authenticates its client by install location: only
 `docs/patch-queue.md`). The installer enforces this: it rejects any
 install directory outside `%ProgramFiles%` (including `..` path
 tricks), both on the directory page and again at startup (which
-also covers silent/preset installs). If you bypass that (e.g. by
-installing the payload
-manually into a user-writable directory), the boundary no longer
-holds — don't.
+also covers silent/preset installs). The daemon also enforces this
+itself: it refuses IPC clients unless its own directory is under
+`%ProgramFiles%`, so a hand-placed daemon in a user-writable
+directory will not authenticate anyone (by design — install it in
+`%ProgramFiles%` instead).
 
-Release pages also link the GitHub Actions build run for the
-release and attach `payload-SHA256SUMS.txt` (per-file hashes of
-the bundled daemon payload), so the checksum has a tamper-evident
-anchor outside the setup executable itself. As long as binaries
-stay unsigned, none of this replaces verifying the download source
-(see above).
+Release pages link the GitHub Actions build run, attach
+`payload-SHA256SUMS.txt` (per-file hashes of the bundled daemon
+payload), and carry a GitHub build-provenance attestation for the
+setup executable (verifiable with `gh attestation verify`), so the
+checksum has a tamper-evident anchor outside the setup executable
+itself. As long as binaries stay unsigned, none of this replaces
+verifying the download source (see above).
 
 Lockdown mode limitation: the firewall filters are scoped to the
 daemon process. If `nym-vpnd` crashes or is killed while lockdown

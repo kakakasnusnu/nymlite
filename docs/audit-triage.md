@@ -1,0 +1,54 @@
+# `cargo audit` triage record
+
+The `audit` CI job (`nymlite.yml`) runs `cargo audit` against both
+lockfiles with `continue-on-error: true` — advisory by design, not
+an oversight. This file is the triage record for that decision.
+
+## Why advisory (2026-12-25)
+
+Both lockfiles are dominated by dependencies inherited from the
+upstream Nym base import (`2aabda2`). As of 2026-12-25 the core
+lockfile carries 20 reported vulnerabilities (plus unmaintained /
+yanked notices; 39 unique RUSTSEC IDs across both lockfiles,
+including `RUSTSEC-2026-0192` in the desktop lockfile). These are
+upstream's dependencies at upstream's versions: this fork cannot
+fix them without either diverging from upstream (large lockfile
+churn against pinned upstream git dependencies) or rebasing onto a
+newer upstream tag. A hard gate today would be permanently red for
+findings this fork did not introduce and cannot patch in place.
+
+Current unique advisory IDs (regenerate from the audit job log;
+per-ID reachability in the shipped Windows binaries has not been
+individually verified):
+
+RUSTSEC-2023-0071, RUSTSEC-2024-0370, RUSTSEC-2024-0388,
+RUSTSEC-2024-0436, RUSTSEC-2024-0449, RUSTSEC-2025-0134,
+RUSTSEC-2025-0141, RUSTSEC-2026-0098, RUSTSEC-2026-0099,
+RUSTSEC-2026-0104, RUSTSEC-2026-0173, RUSTSEC-2026-0192,
+RUSTSEC-2026-0258, RUSTSEC-2026-0346, RUSTSEC-2026-0349,
+RUSTSEC-2026-0374, RUSTSEC-2026-0382, RUSTSEC-2026-0387,
+RUSTSEC-2026-0441, RUSTSEC-2026-0459, RUSTSEC-2026-0542,
+RUSTSEC-2026-0543, RUSTSEC-2026-0544, RUSTSEC-2026-0574,
+RUSTSEC-2026-0575, RUSTSEC-2026-0576, RUSTSEC-2026-0577,
+RUSTSEC-2026-0578, RUSTSEC-2026-0579, RUSTSEC-2026-0580,
+RUSTSEC-2026-0581, RUSTSEC-2026-0582, RUSTSEC-2026-0592,
+RUSTSEC-2026-0620, RUSTSEC-2026-0626, RUSTSEC-2026-0649,
+RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0662
+
+## Triage triggers
+
+- **At each upstream rebase:** re-run the audit; fix anything that
+  lands in this fork's own patch surface or in dependencies this
+  fork bumped; update this file.
+- **Any new advisory in a fork-owned dependency** (crates this fork
+  added or materially changed): fix or explicitly waive here with a
+  reachability note.
+- **Gating criteria:** drop `continue-on-error` once the core
+  lockfile reports zero vulnerabilities after a rebase.
+
+## Desktop lockfile
+
+The desktop workspace (`nymlite-desktop`) is this fork's own code.
+Its audit output is part of the same advisory job; anything beyond
+unmaintained notices there should be fixed promptly or waived
+above — there is no upstream excuse for the app's own lockfile.

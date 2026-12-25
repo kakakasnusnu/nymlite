@@ -319,6 +319,17 @@ fn sha256_file(path: &std::path::Path) -> Result<String, String> {
         .collect())
 }
 
+/// Per-run nonce (pid + wall-clock nanos) for staging dirs and
+/// install markers, so paths in the user-writable download dir are
+/// not guessable in advance by another same-user process.
+fn run_nonce() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
 fn download_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -424,10 +435,7 @@ pub fn prepare_bundled(send: std::sync::mpsc::Sender<DaemonInstallEvent>) {
     // Per-run randomized staging dir: a fixed path would let another
     // same-user process pre-plant symlinks/junctions for
     // `remove_dir_all`/extract to follow.
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nonce = run_nonce();
     let dir = download_dir().join(format!("bundled-{}-{nonce}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fail(format!("Could not create the staging folder: {e}"));
@@ -671,6 +679,7 @@ fn expected_hashes_lit() -> Result<String, String> {
 /// syntax. Rejects the whole archive on the first bad entry. Pure
 /// and unit-tested.
 fn validate_zip_entries(listing: &str) -> Result<(), String> {
+    let mut seen: Vec<&str> = Vec::new();
     for raw in listing.lines() {
         let entry = raw.trim();
         if entry.is_empty() {
@@ -686,6 +695,13 @@ fn validate_zip_entries(listing: &str) -> Result<(), String> {
         {
             return Err(format!("unexpected entry in bundled payload zip: {entry}"));
         }
+        // Duplicate entries: extractors differ on which copy wins, so
+        // a zip listing the same name twice could smuggle a second,
+        // unverified copy past the manifest check. Reject outright.
+        if seen.contains(&name) {
+            return Err(format!("duplicate entry in bundled payload zip: {entry}"));
+        }
+        seen.push(name);
     }
     Ok(())
 }
@@ -760,8 +776,13 @@ pub fn install_daemon_only(
     // whose binary is missing, verifies the service reaches RUNNING,
     // and only then writes the success marker. Failures land in the
     // fail marker with the PowerShell error message.
-    let marker = download_dir().join("daemon-install.done");
-    let fail_marker = download_dir().join("daemon-install.fail");
+    // Randomized marker names: fixed names in a user-writable dir
+    // could be pre-planted by a same-user process to fake an outcome
+    // (impact is limited — the outcome is re-checked against live
+    // service state — but there is no reason to leave the guessable
+    // surface). The elevated script only writes these exact paths.
+    let marker = download_dir().join(format!("daemon-install-{}.done", run_nonce()));
+    let fail_marker = download_dir().join(format!("daemon-install-{}.fail", run_nonce()));
     let files_lit = DAEMON_FILES
         .iter()
         .map(|f| format!("'{f}'"))
@@ -1031,6 +1052,9 @@ mod tests {
     fn zip_entry_listing_validation() {
         assert!(validate_zip_entries("nym-vpnd.exe\nwintun.dll\n").is_ok());
         assert!(validate_zip_entries("./nym-vpnd.exe\n").is_ok());
+        // Duplicates (incl. ./-spelled) are rejected.
+        assert!(validate_zip_entries("nym-vpnd.exe\nnym-vpnd.exe\n").is_err());
+        assert!(validate_zip_entries("nym-vpnd.exe\n./nym-vpnd.exe\n").is_err());
         assert!(validate_zip_entries("").is_ok());
         // Traversal, absolute, nested, drive-relative, unknown, dir entries.
         for bad in [

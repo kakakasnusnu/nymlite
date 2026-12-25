@@ -46,7 +46,7 @@ specific fix before treating it as done. No screenshots — the owner verifies.
   (`1cc0cdf91`), sibling `nym-vpnc.exe` IPC acceptance (`cd401b6f1`). See
   `docs/patch-queue.md`.
 
-### Commit chain (oldest → newest, all on `nymlite/native-shell`)
+### Commit chain (oldest → newest; historical — landed on `main` via the retired `nymlite/native-shell` branch)
 
 | Commit | Wave | Content |
 |---|---|---|

@@ -49,42 +49,103 @@ fn expected_client_paths_for(daemon_exe: &Path) -> Vec<PathBuf> {
     }
 }
 
+/// Normalized (lowercased, dot-segments resolved) path string used
+/// by `paths_equal` and `is_under_any_dir`. Pure; unit-tested via
+/// those helpers.
+fn normalize_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let s = s.trim_end_matches('\\').to_ascii_lowercase();
+    // Lexically resolve `.`/`..` segments so a client path spelled
+    // with dot segments compares equal to the canonical spelling
+    // (and a traversal spelling cannot smuggle a different dir
+    // past the check). 8.3 short names and junctions are *not*
+    // resolved here — those stay fail-closed (rejected).
+    let mut out: Vec<&str> = Vec::new();
+    for seg in s.split('\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                // Never pop the drive/anchor segment (e.g. `c:`).
+                if out.len() > 1 {
+                    out.pop();
+                }
+            }
+            seg => out.push(seg),
+        }
+    }
+    out.join("\\")
+}
+
 /// Case-insensitive exact-path equality for Windows paths (separator
 /// and `\\?\` prefix differences normalized away). Pure; unit-tested.
 fn paths_equal(a: &Path, b: &Path) -> bool {
-    fn norm(p: &Path) -> String {
-        let s = p.to_string_lossy().replace('/', "\\");
-        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        let s = s.trim_end_matches('\\').to_ascii_lowercase();
-        // Lexically resolve `.`/`..` segments so a client path spelled
-        // with dot segments compares equal to the canonical spelling
-        // (and a traversal spelling cannot smuggle a different dir
-        // past the check). 8.3 short names and junctions are *not*
-        // resolved here — those stay fail-closed (rejected).
-        let mut out: Vec<&str> = Vec::new();
-        for seg in s.split('\\') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    // Never pop the drive/anchor segment (e.g. `c:`).
-                    if out.len() > 1 {
-                        out.pop();
-                    }
-                }
-                seg => out.push(seg),
-            }
+    normalize_path(a) == normalize_path(b)
+}
+
+/// Whether `path` is strictly under one of `dirs` (lexical,
+/// normalized; a separator boundary is required so lookalike
+/// prefixes like `C:\Program Files Evil` do not match). Pure;
+/// unit-tested.
+fn is_under_any_dir(path: &Path, dirs: &[&str]) -> bool {
+    let p = normalize_path(path);
+    dirs.iter().any(|d| {
+        let base = normalize_path(Path::new(d));
+        p.len() > base.len() && p.starts_with(&base) && p.as_bytes()[base.len()] == b'\\'
+    })
+}
+
+/// Whether the daemon's own directory is an admin-only location
+/// (under %ProgramFiles%). The location-pinned auth is only sound
+/// there: in a user-writable directory any local process could
+/// place a same-named client next to the daemon. The daemon itself
+/// enforces this (not just the installer) and fails closed.
+/// Pure given the candidate list; unit-tested.
+fn daemon_dir_is_admin_location_for(daemon_exe: &Path, program_files_dirs: &[&str]) -> bool {
+    daemon_exe
+        .parent()
+        .is_some_and(|dir| is_under_any_dir(dir, program_files_dirs))
+}
+
+/// Program Files candidates for this process: the standard env vars
+/// plus the canonical x64 location as a fallback.
+fn program_files_candidates() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for var in ["ProgramFiles", "ProgramW6432"] {
+        if let Ok(v) = std::env::var(var)
+            && !v.is_empty()
+            && !out.contains(&v)
+        {
+            out.push(v);
         }
-        out.join("\\")
     }
-    norm(a) == norm(b)
+    let fallback = r"C:\Program Files".to_owned();
+    if !out.contains(&fallback) {
+        out.push(fallback);
+    }
+    out
+}
+
+/// Whether `client_exe` is an expected sibling client of the daemon
+/// at `daemon_exe`, given Program Files candidates for the
+/// admin-location check. Pure; unit-tested.
+fn client_is_expected_for_in(
+    daemon_exe: &Path,
+    client_exe: &Path,
+    program_files_dirs: &[&str],
+) -> bool {
+    daemon_dir_is_admin_location_for(daemon_exe, program_files_dirs)
+        && expected_client_paths_for(daemon_exe)
+            .iter()
+            .any(|expected| paths_equal(client_exe, expected))
 }
 
 /// Whether `client_exe` is the expected sibling client of the daemon
-/// at `daemon_exe`. Pure; unit-tested.
+/// at `daemon_exe` (using this process's Program Files candidates).
 fn client_is_expected_for(daemon_exe: &Path, client_exe: &Path) -> bool {
-    expected_client_paths_for(daemon_exe)
-        .iter()
-        .any(|expected| paths_equal(client_exe, expected))
+    let candidates = program_files_candidates();
+    let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    client_is_expected_for_in(daemon_exe, client_exe, &refs)
 }
 
 /// Whether `client_exe` is the expected sibling client of this daemon.
@@ -180,6 +241,40 @@ mod tests {
             Path::new(r"C:\Users\mallory\Downloads\nym-vpnc.exe"),
         ));
         assert!(!client_is_expected_for(daemon, Path::new("nym-vpnd.exe")));
+    }
+
+    #[test]
+    fn daemon_outside_program_files_rejects_even_sibling_clients() {
+        let pf = [r"C:\Program Files"];
+        // Daemon in a user-writable dir: even a perfect sibling
+        // client is rejected — the daemon enforces its own boundary.
+        let rogue = Path::new(r"C:\Users\mallory\NymLite\nym-vpnd.exe");
+        assert!(!client_is_expected_for_in(
+            rogue,
+            Path::new(r"C:\Users\mallory\NymLite\NymLite.exe"),
+            &pf,
+        ));
+        // Daemon under Program Files (incl. a custom subdir): sibling ok.
+        let custom = Path::new(r"C:\Program Files\Apps\NymLite\nym-vpnd.exe");
+        assert!(client_is_expected_for_in(
+            custom,
+            Path::new(r"C:\Program Files\Apps\NymLite\NymLite.exe"),
+            &pf,
+        ));
+        // Lookalike prefix directory does not count as Program Files.
+        let lookalike = Path::new(r"C:\Program Files Evil\NymLite\nym-vpnd.exe");
+        assert!(!client_is_expected_for_in(
+            lookalike,
+            Path::new(r"C:\Program Files Evil\NymLite\NymLite.exe"),
+            &pf,
+        ));
+        // Traversal spelling that resolves outside Program Files fails.
+        let trav = Path::new(r"C:\Program Files\..\Users\mallory\nym-vpnd.exe");
+        assert!(!client_is_expected_for_in(
+            trav,
+            Path::new(r"C:\Users\mallory\NymLite.exe"),
+            &pf,
+        ));
     }
 
     #[test]

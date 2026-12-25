@@ -30,7 +30,9 @@ sign-off; see Legacy retirement below. Historical parity notes below
 refer to that retired app.
 Historical gate entries below were recorded before the binary rename and name
 the then-current `nymlite-desktop.exe`; the same executable now builds as
-`NymLite.exe`.
+`NymLite.exe`. Treat the historical sections as a dated log: binary names,
+test counts and "deferred" items there are as-recorded at the time and are
+superseded by the Status paragraph above and by CI (the source of truth).
 
 ## Layout
 

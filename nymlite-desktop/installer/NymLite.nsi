@@ -109,12 +109,14 @@ Function DirGuardLeave
   ; prefixes and lookalikes like "…\Program Files Evil" fail. Dot
   ; segments are rejected too: the folder must be a plain subpath.
   StrCpy $1 $INSTDIR "" $0
-  ${If} $1 != ""
-    StrCpy $2 $1 1
-    ${If} $2 != '\'
-      MessageBox MB_ICONSTOP|MB_OK "NymLite must be installed in a folder under $PROGRAMFILES64."
-      Abort
-    ${EndIf}
+  ${If} $1 == ""
+    MessageBox MB_ICONSTOP|MB_OK "Choose a subfolder of $PROGRAMFILES64 (for example $PROGRAMFILES64\NymLite), not $PROGRAMFILES64 itself."
+    Abort
+  ${EndIf}
+  StrCpy $2 $1 1
+  ${If} $2 != '\'
+    MessageBox MB_ICONSTOP|MB_OK "NymLite must be installed in a folder under $PROGRAMFILES64."
+    Abort
   ${EndIf}
   ; Reject ".." segments anywhere (manual scan; NSIS has no Contains).
   StrCpy $3 $INSTDIR

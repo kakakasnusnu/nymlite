@@ -308,13 +308,16 @@ impl BlockedPolicyParameters {
 pub(crate) async fn apply_blocked_policy(
     shared_state: &mut SharedState,
 ) -> BlockedPolicyParameters {
-    let firewall_policy_params = BlockedPolicyParameters::from_shared_state(shared_state);
+    let mut firewall_policy_params = BlockedPolicyParameters::from_shared_state(shared_state);
 
     let mut applied = firewall_policy_params.apply(shared_state);
     if let Err(err) = &applied {
         // Fail closed under lockdown: retry once with a maximally
         // blocked policy (no allowed endpoints) instead of proceeding
-        // to allow_networking() with an unapplied policy.
+        // to allow_networking() with an unapplied policy. The strict
+        // params become the effective ones so the bookkeeping below
+        // (and callers storing the returned params) match the policy
+        // actually applied.
         trace_err_chain!(
             err,
             "failed to set firewall policy; retrying with empty endpoints"
@@ -325,6 +328,9 @@ pub(crate) async fn apply_blocked_policy(
             api_endpoints: vec![],
         };
         applied = strict.apply(shared_state);
+        if applied.is_ok() {
+            firewall_policy_params = strict;
+        }
     }
 
     if applied.is_err() {
