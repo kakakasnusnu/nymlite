@@ -1,4 +1,0 @@
-Novidades:
-- Configurações: adição do botão protocolo Lewes.
-- Atualizações de IU: Limpeza das configurações, suporte e salto.
-- Melhorias Técnicas: Adicionado recurso para registro do sistema.

@@ -1,5 +1,0 @@
-Novedades:
-- Se agregaron comprobaciones de suscripción, resúmenes de cuentas y vinculación por red social.
-- Se enmascararon entradas de contraseña y se resolvieron errores de inicio de sesión.
-- Se ha eliminado el cierre de sesión de la configuración y se han corregido las alertas de error de la pantalla principal.
-- Corregidos errores de inicio del dispositivo (receptor de arranque).

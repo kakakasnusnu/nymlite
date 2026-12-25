@@ -1,3 +1,0 @@
-Nouveautés :
-- Amélioration de l'écran des logs
-- Correctifs de bugs

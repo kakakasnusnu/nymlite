@@ -1,3 +1,0 @@
-Nouveautés :
-- Ajout de la vérification des identifiants
-- Ajout du stockage chiffré des identifiants

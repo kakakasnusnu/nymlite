@@ -1,5 +1,0 @@
-Nouveautés :
-- Amélioration de la vitesse à deux sauts avec WireGuard
-- Amélioration des performances de l'application
-- Amélioration de l'interface utilisateur
-- Divers correctifs de bugs

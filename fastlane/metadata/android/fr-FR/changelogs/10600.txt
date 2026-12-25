@@ -1,3 +1,0 @@
-Nouveautés :
-- Ajout de langues
-- Améliorations de l'écran d'accueil

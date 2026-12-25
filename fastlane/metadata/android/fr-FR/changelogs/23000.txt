@@ -1,8 +1,0 @@
-Ce qui change :
-- Ajout du statut QUIC et des détails du serveur
-- Nouvelle icône de streaming et info-bulles mises à jour sur l'écran principal/sortie
-- Nouvel écran de phrase secrète et nouveau flux de création de compte
-- Les écrans d'entrée/sortie affichent désormais les noms de villes au lieu des identifiants de serveur
-- Détails de la passerelle améliorés avec des temps de mise à jour relatifs
-- Correction de l'affichage de la disponibilité du serveur
-- Diverses améliorations et corrections de l'interface

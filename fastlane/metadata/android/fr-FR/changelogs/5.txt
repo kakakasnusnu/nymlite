@@ -1,3 +1,0 @@
-Nouveautés :
-- Correctifs de bugs
-- Ajout de licences

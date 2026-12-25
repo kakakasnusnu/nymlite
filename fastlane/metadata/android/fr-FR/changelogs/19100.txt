@@ -1,9 +1,0 @@
-Nouveautés :
-- Bouton de téléchargement ajouté à l'écran des logs
-- Nouvel écran Confidentialité et données
-- Introduction du flux de surveillance réseau
-- Écran d'accueil ajouté
-- Interface mise à jour pour les modales et la SnackBar
-- Amélioration du stockage de données
-- Correction de plantages matériels sur certains appareils
-- Correction du plantage du lecteur de logs sur certains appareils

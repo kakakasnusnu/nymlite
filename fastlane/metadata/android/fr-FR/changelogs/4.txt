@@ -1,4 +1,0 @@
-Nouveautés :
-- Refactorisation du client VPN
-- Ajout de ressources images
-- Correction de la synchronisation de l'état de l'interface avec le VPN

@@ -1,4 +1,0 @@
-Yenilikler:
-- Reklam engellemeyi güçlendirmek için DoH (HTTPS üzerinden DNS) ve DoT (TLS üzerinden DNS) eklendi 
-- Google’dan arındırılmış Android’de uygulama içi hesap oluşturma 
-- Hickory sistem çözümleyicisinin çökmesine neden olan sorun düzeltildi

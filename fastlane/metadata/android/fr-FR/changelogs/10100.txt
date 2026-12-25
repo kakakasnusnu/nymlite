@@ -1,4 +1,0 @@
-Nouveautés :
-- Améliorations de l'interface
-- Ajout d'une limite d'identifiants
-- Correction temporaire des erreurs de connexion

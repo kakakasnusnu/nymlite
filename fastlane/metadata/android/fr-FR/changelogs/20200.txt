@@ -1,5 +1,0 @@
-Nouveautés :
-- Les écrans et fonctionnalités du Kill switch peuvent désormais être désactivés
-- Amélioration des messages d'erreur pour plus de clarté
-- Mise à jour de la gestion des données de connexion
-- Correction du problème du backstack sur l'écran d'accueil

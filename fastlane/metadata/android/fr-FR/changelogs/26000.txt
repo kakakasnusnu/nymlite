@@ -1,8 +1,0 @@
-Nouveautés :
-- Ajout des détails des nœuds d'entrée et de sortie aux notifications de connexion
-- Vous pouvez désormais voir les détails du serveur directement à partir de l'écran d'accueil
-- Introduction des paramètres DNS personnalisés pour un meilleur contrôle du réseau
-- Sections de l'écran Censure réorganisées pour plus de clarté
-- Logs de configuration du tunnel enrichis avec des détails plus clairs et progressifs
-- Correction de la gestion des applications restreintes dans les configurations de tunnel
-- Résolution d'un problème où le minuteur de connexion pouvait se réinitialiser aléatoirement

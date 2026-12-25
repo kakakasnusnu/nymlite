@@ -1,2 +1,0 @@
-Nouveautés :
-- Correction d'un problème de connexion lié au cycle de vie du tunnel.

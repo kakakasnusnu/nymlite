@@ -1,2 +1,0 @@
-Nouveautés :
-- Mise à jour de la version de l'API

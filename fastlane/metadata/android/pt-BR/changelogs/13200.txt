@@ -1,3 +1,0 @@
-Quais as novidades:
-- Recurso de bypass LAN
-- Correções de erros e melhorias.

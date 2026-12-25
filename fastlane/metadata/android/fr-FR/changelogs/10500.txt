@@ -1,3 +1,0 @@
-Nouveautés :
-- Ajout des langues PT, FR, ES
-- Correctifs de bugs

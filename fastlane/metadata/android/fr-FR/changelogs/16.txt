@@ -1,5 +1,0 @@
-Nouveautés :
-- Améliorations de l'interface
-- Amélioration du cache
-- Ajout de l'intégration Harbour Master
-- Amélioration de la synchronisation des tuiles rapides

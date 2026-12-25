@@ -1,4 +1,0 @@
-Yenilikler:
-- Ayarlar: Lewes protokolü açma/kapama seçeneği eklendi.
-- Arayüz güncellemeleri: Ayarlar, Destek ve Atlama ekranları sadeleştirildi.
-- Teknik iyileştirmeler: Sistem günlükleme için yedek mekanizma eklendi.

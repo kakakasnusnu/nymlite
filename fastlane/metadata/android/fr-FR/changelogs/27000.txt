@@ -1,9 +1,0 @@
-Nouveautés
-- Nouveau flux d'intégration pour les nouveaux utilisateurs
-- Écran d'opt-in technique affiché après la connexion ou l'achat
-- Prise en charge des paramètres régionaux pour le texte haut/bas sur l'écran Détails
-Changements
-- Passage à l'authentification par phrase de passe
-- Remplacement de « passerelle » par « serveur » à travers l'application
-- Fiabilité de connexion améliorée (reconnexion intelligente, contournement du réseau local, split tunneling, DNS personnalisé)
-- Logique de gestion de la censure plus cohérente

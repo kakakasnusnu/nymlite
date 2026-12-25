@@ -1,4 +1,0 @@
-Nouveautés :
-- Améliorations de l'interface
-- Écran de sélection des analyses
-- Diverses améliorations

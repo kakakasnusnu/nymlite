@@ -1,3 +1,0 @@
-Nouveautés :
-- Correction du problème de mise en cache des pays
-- Améliorations des performances Hilt

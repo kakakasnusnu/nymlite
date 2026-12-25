@@ -1,1 +1,0 @@
-WireGuard,Mixnet,Tor,proxy,criptografia,killswitch,wifi,censura,jornalista,ativista,túnel,bloqueio

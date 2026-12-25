@@ -1,8 +1,0 @@
-Nouveautés :
-- Améliorations et correctifs de navigation
-- Amélioration de l'exportation des logs
-- Performances de l'application plus stables
-- Amélioration de l'interface et de l'expérience utilisateur
-- Messages d'erreur et d'information mis à jour
-- Amélioration de la gestion des notifications
-- Mise en œuvre de contrôles appropriés des autorisations d'exécution

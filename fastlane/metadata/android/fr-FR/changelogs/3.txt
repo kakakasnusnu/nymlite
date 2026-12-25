@@ -1,4 +1,0 @@
-Nouveautés :
-- Ajout de l'intégration de la bibliothèque VPN
-- Écran d'accueil
-- Liste des pays

@@ -1,3 +1,0 @@
-Quais as novidades:
-- Adição de credencial de verificação
-- Adição de armazenamento criptografado para credenciais

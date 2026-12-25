@@ -1,4 +1,0 @@
-Nouveautés :
-- Ajout de la prise en charge du VPN permanent
-- Ajout de la prise en charge de la tuile des paramètres rapides
-- Correction du bug de connexion automatique au démarrage

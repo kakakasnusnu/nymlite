@@ -1,5 +1,0 @@
-Nouveautés :
-- Synchronisation de l'état de connexion corrigée
-- Messages d'erreur améliorés
-- Flux de refus d'autorisation ajouté
-- Logs de débogage de la version de production supprimés
