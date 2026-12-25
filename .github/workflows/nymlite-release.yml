@@ -103,7 +103,7 @@ jobs:
           name: NymLite ${{ inputs.tag || github.ref_name }}
           draft: ${{ inputs.publish != true }}
           body: |
-            See CHANGELOG.md. NymLite setup and the bundled daemon are unsigned (built from this repo's nym-vpn-core); Windows SmartScreen may warn on first launch. The installer includes the daemon service (nym-vpnd) only Ã¢â‚¬â€ the official Nym GUI app is never downloaded or installed.
+            See CHANGELOG.md. NymLite setup and the bundled daemon are unsigned (built from this repo's nym-vpn-core); Windows SmartScreen may warn on first launch. The installer includes the daemon service (nym-vpnd) only - the official Nym GUI app is never downloaded or installed.
           files: |
             D:/release-assets/NymLite_*_x64-setup.exe
             D:/release-assets/SHA256SUMS.txt
