@@ -56,8 +56,12 @@ impl OfflineState {
             }
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if let Err(e) = Self::set_firewall_policy(shared_state, &firewall_policy_params) {
-                trace_err_chain!(e, "Failed to apply firewall policy for blocked state");
+            {
+                // Fail-closed like every other blocked-policy apply:
+                // strict empty-endpoint retry, networking stays
+                // disallowed on persistent failure (see
+                // `apply_blocked_policy`).
+                firewall_policy_params = apply_blocked_policy(shared_state).await;
             }
         } else {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]

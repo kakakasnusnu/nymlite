@@ -91,3 +91,7 @@ account. Release tags are likewise cut by the maintainer via the
 - Local audit logs live in `%APPDATA%\NymLite\logs\nymlite.log` and may
   contain daemon error text (paths, configured values). Review before
   sharing them in a report.
+- Uninstall removes the autostart `Run` value only from the hive of
+  the user running the uninstaller; if a different user enabled
+  autostart, that stale entry survives (cosmetic: points at the
+  removed exe).

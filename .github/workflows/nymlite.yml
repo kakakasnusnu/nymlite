@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.23.0
       - name: Audit nymlite-desktop
         working-directory: nymlite-desktop
         run: cargo audit

@@ -875,6 +875,12 @@ pub fn install_daemon_only(
              for ($i=0; $i -lt 12; $i++) {{ try {{ Copy-Item \"{stage_lit}\\$f\" \"$dst\\$f\" -Force; $copied=$true; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}\n\
              if (-not $copied) {{ throw \"could not copy payload file (in use?): $f\" }}\n\
            }}\n\
+          foreach ($kv in $expected.GetEnumerator()) {{\n\
+            $dstPath = Join-Path $dst $kv.Key\n\
+            if (-not (Test-Path $dstPath)) {{ throw \"installed payload file missing: $($kv.Key)\" }}\n\
+            $actual = (Get-FileHash -LiteralPath $dstPath -Algorithm SHA256).Hash.ToLower()\n\
+            if ($actual -ne $kv.Value) {{ throw \"installed payload verification failed (destination changed during copy?): $($kv.Key)\" }}\n\
+          }}\n\
            try {{ pnputil.exe /add-driver \"$dst\\nymvpn-split-tunnel.inf\" /install | Out-Null }} catch {{ Write-Output \"pnputil skipped: $_\" }}\n\
            $created=$false\n\
            for ($i=0; $i -lt 10; $i++) {{\n\
