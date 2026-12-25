@@ -22,7 +22,11 @@ files upstream touches most.
 | `6ce39fa88` | Daemon refuses clients unless its own directory is under `%ProgramFiles%` (daemon-enforced admin location, not just installer) | `nym-ipc/src/authentication/windows.rs` |
 | `084f3b2b5` | IPC auth depth: daemon path canonicalized (junctions/symlinks resolved) and daemon-dir DACL must grant write only to SYSTEM/Administrators/TrustedInstaller/Creator Owner; desktop `expect()` sweep begins | `nym-ipc/src/authentication/windows.rs`, `nymlite-app/src/screens/locations.rs` |
 | `d5184429f` | Client path also canonicalized; ErrorState strict-retry keeps stored firewall params in sync; `nymtech/nym` git deps rev-pinned (`96c3bde6…`) in manifest + both lockfiles; remaining production `expect()` sweep | `nym-ipc`, `nym-vpn-lib/src/tunnel_state_machine/states/error_state.rs`, `nym-vpn-core/Cargo.toml`, both `Cargo.lock`s, `nymlite-app` |
-| `next` | IPC: canonicalization failure fails closed (no lexical fallback); DACL check generalized from broad-SID denylist to trusted-principal allowlist | `nym-ipc/src/authentication/windows.rs` |
+| `30017c41e` | IPC: canonicalization failure fails closed (no lexical fallback); DACL check generalized from broad-SID denylist to trusted-principal allowlist | `nym-ipc/src/authentication/windows.rs` |
+
+Commits after `30017c41e` are post-review-round hardening; see
+`git log` subjects (each names the files touched) rather than a
+hash row here, so this table never lags HEAD by construction.
 
 Notes for rebases:
 

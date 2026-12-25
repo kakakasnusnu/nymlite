@@ -157,8 +157,10 @@ const SID_TRUSTED_INSTALLER: [u8; 32] = [
 ];
 
 /// Write bits in an access mask: FILE_WRITE_DATA | FILE_ADD_FILE |
-/// GENERIC_WRITE | GENERIC_ALL | WRITE_DAC.
-const BROAD_WRITE_MASK: u32 = 0x0002 | 0x0004 | 0x4000_0000 | 0x1000_0000 | 0x0004_0000;
+/// FILE_DELETE_CHILD | GENERIC_WRITE | GENERIC_ALL | WRITE_DAC |
+/// WRITE_OWNER.
+const BROAD_WRITE_MASK: u32 =
+    0x0002 | 0x0004 | 0x0040 | 0x4000_0000 | 0x1000_0000 | 0x0004_0000 | 0x0008_0000;
 
 /// Pure classifier: an ACCESS_ALLOWED ACE (type 0) granting write
 /// to any principal outside the trusted allowlist counts as an
@@ -446,6 +448,8 @@ mod tests {
         // Builtin Users + FILE_WRITE_DATA.
         let users: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0];
         assert!(ace_is_unprivileged_write(&users, 0x0002, 0));
+        // FILE_DELETE_CHILD alone is also a write-equivalent grant.
+        assert!(ace_is_unprivileged_write(&users, 0x0040, 0));
         // A specific unprivileged user SID (S-1-5-21-...) + GENERIC_ALL.
         let user: [u8; 28] = [
             1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 42, 0, 0, 0,

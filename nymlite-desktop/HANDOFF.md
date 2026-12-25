@@ -1,6 +1,6 @@
 # NymLite native desktop — handoff
 
-Updated: 2026-12-25 (review rounds 1–6; earlier entries below are historical)
+Updated: 2026-12-25 (hardening/review rounds; earlier entries below are historical)
 Repo: `https://github.com/kakakasnusnu/nymlite`
 Branch / HEAD: `main` (the `nymlite/native-shell` branch and pre-Wave-5 history referenced below are historical)
 
