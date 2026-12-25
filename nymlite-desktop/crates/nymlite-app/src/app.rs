@@ -869,7 +869,7 @@ impl NymLiteApp {
                         );
                     } else {
                         self.daemon_install_state = DaemonInstallState::Failed(
-                            "The installer finished but the nym-vpnd service was not found afterwards. Try opening the official installer from the download page link."
+                            "The install finished but the nym-vpnd service was not found afterwards. Try installing the daemon again."
                                 .to_owned(),
                         );
                     }
@@ -885,92 +885,57 @@ impl NymLiteApp {
         }
     }
 
-    /// Starts daemon acquisition: prepares the bundled official
-    /// installer (verified locally, no network) when this build carries
-    /// one; otherwise downloads+verifies the latest official installer.
-    /// No-op while a step is already running or a verified installer is
+    /// Starts daemon acquisition: prepares the bundled patched-daemon
+    /// payload (verified locally, no network) when this build carries
+    /// one. There is no download path: this build either carries the
+    /// bundled patched-daemon payload or it cannot install a daemon.
+    /// No-op while a step is already running or a verified payload is
     /// waiting for the user's install click.
     pub fn request_daemon_download(&mut self) {
         match &self.daemon_install_state {
             DaemonInstallState::Busy(_) | DaemonInstallState::Ready(_) => return,
             _ => {}
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.daemon_install_rx = Some(rx);
-        if crate::shell::daemon_install::bundled_setup_available() {
-            // One click: verify the bundled payload, then install
-            // daemon-only in the same flow (UAC is the confirmation).
-            self.daemon_install_state = DaemonInstallState::Busy(
-                "Verifying bundled daemon and installing — approve the Windows prompt…".to_owned(),
+        if !crate::shell::daemon_install::bundled_setup_available() {
+            self.daemon_install_state = DaemonInstallState::Failed(
+                "This NymLite build does not carry a bundled daemon payload. \
+                 Reinstall NymLite from the setup package to repair the daemon install."
+                    .to_owned(),
             );
-            crate::shell::logger::info("bundled daemon one-click install requested");
-            std::thread::spawn(move || {
-                crate::shell::daemon_install::install_bundled_direct(tx);
-            });
             return;
         }
-        let arch = std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_default();
-        let suffix = crate::shell::daemon_install::installer_suffix_for_arch(&arch)
-            .unwrap_or("x64")
-            .to_owned();
-        self.daemon_install_state =
-            DaemonInstallState::Busy("Contacting Nymtech releases…".to_owned());
-        crate::shell::logger::info("daemon download requested (latest official installer)");
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.daemon_install_rx = Some(rx);
+        // One click: verify the bundled payload, then install
+        // daemon-only in the same flow (UAC is the confirmation).
+        self.daemon_install_state = DaemonInstallState::Busy(
+            "Verifying bundled daemon and installing — approve the Windows prompt…".to_owned(),
+        );
+        crate::shell::logger::info("bundled daemon one-click install requested");
         std::thread::spawn(move || {
-            crate::shell::daemon_install::download_and_verify(tx, suffix);
+            crate::shell::daemon_install::install_bundled_direct(tx);
         });
     }
 
-    /// Runs the verified installer elevated. Only valid from Ready state.
+    /// Runs the daemon-only install elevated. Only valid from Ready state.
     pub fn request_daemon_install_run(&mut self) {
         let DaemonInstallState::Ready(ready) = &self.daemon_install_state else {
             return;
         };
         let path = ready.path.clone();
-        // Prefer a daemon-only install (extract payload, register the
-        // service) when 7-Zip is available; fall back to the full
-        // official installer otherwise.
-        let seven_zip = if ready.daemon_only_possible {
-            ready.seven_zip.clone()
-        } else {
-            None
-        };
         let payload_dir = ready.payload_dir.clone();
-        let daemon_only = payload_dir.is_some() || seven_zip.is_some();
         let (tx, rx) = std::sync::mpsc::channel();
         self.daemon_install_rx = Some(rx);
-        match daemon_only {
-            true => {
-                self.daemon_install_state = DaemonInstallState::Busy(
-                    "Installing the daemon only (no GUI app) — approve the Windows prompt…"
-                        .to_owned(),
-                );
-                crate::shell::logger::info(&format!(
-                    "daemon-only install requested: {}",
-                    path.display()
-                ));
-                std::thread::spawn(move || {
-                    crate::shell::daemon_install::install_daemon_only(
-                        tx,
-                        path,
-                        seven_zip,
-                        payload_dir,
-                    );
-                });
-            }
-            false => {
-                self.daemon_install_state = DaemonInstallState::Busy(
-                    "Running the official installer — approve the Windows prompt…".to_owned(),
-                );
-                crate::shell::logger::info(&format!(
-                    "daemon install requested: {}",
-                    path.display()
-                ));
-                std::thread::spawn(move || {
-                    crate::shell::daemon_install::install_verified(tx, path);
-                });
-            }
-        }
+        self.daemon_install_state = DaemonInstallState::Busy(
+            "Installing the daemon only (no GUI app) — approve the Windows prompt…".to_owned(),
+        );
+        crate::shell::logger::info(&format!(
+            "daemon-only install requested: {}",
+            path.display()
+        ));
+        std::thread::spawn(move || {
+            crate::shell::daemon_install::install_daemon_only(tx, path, payload_dir);
+        });
     }
 
     /// Whether a *healthy* daemon is installed (cached, re-checked at
@@ -3634,7 +3599,11 @@ pub(crate) fn friendly_error(command: &str, err: &str) -> String {
             if lower.contains("authentication") || lower.contains("auth denied") {
                 return "The VPN service refused the connection.".to_owned();
             }
-            format!("{command} failed: {trimmed}")
+            // Never echo raw daemon/transport text to the user (it can
+            // carry internal paths and RPC details); the raw error goes
+            // to the log only, per trace discipline.
+            crate::shell::logger::warn(&format!("{command} failed: {trimmed}"));
+            format!("{command} failed.")
         }
     }
 }

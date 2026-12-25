@@ -64,12 +64,22 @@ official Nym Technologies release.
   explicit disconnect and from daemon cold start; it still allows only cached
   Nym API endpoints, and graceful service stop resets the firewall so no
   persistent boot-time WFP block is left behind.
+- **The bundled daemon is self-built.** `tools/daemon/build-payload.ps1`
+  builds `nym-vpnd` from this repo's core and swaps it into the payload
+  (all other files remain upstream-signed originals). There is no
+  download fallback and the official Nym GUI app is never downloaded
+  or installed. Because the self-built daemon carries no Authenticode
+  certificate, upstream's certificate-serial IPC check is replaced in
+  `nym-ipc` by fail-closed **install-location pinning**: the daemon
+  only accepts RPCs from `NymLite.exe` sitting next to it in the
+  (admin-writable) install directory.
 
 ### Deferred for v1
 
-SOCKS5 proxy, QR pairing, ticketbook purchase, light theme,
+QR pairing, ticketbook purchase, light theme,
 Linux/macOS, in-app updater. The upstream commands/types still exist in the
-Rust backend, they are just not exposed in the new UI.
+Rust backend, they are just not exposed in the new UI. (The SOCKS5 proxy
+toggle *is* exposed in Settings.)
 
 ## Building
 

@@ -107,7 +107,7 @@ Function ComponentsPageCreate
     ${NSD_SetState} $1 ${BST_UNCHECKED}
     EnableWindow $1 0
   ${Else}
-    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled, signature-verified)"
+    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled, SHA-256 verified)"
     Pop $1
     ${NSD_SetState} $1 ${BST_CHECKED}
     ${NSD_OnChange} $1 ComponentsDaemonToggle
@@ -119,7 +119,7 @@ Function ComponentsPageCreate
   ${NSD_CreateCheckbox} 8u 88u 100% 10u "Desktop shortcut"
   Pop $3
   ${NSD_OnChange} $3 ComponentsDesktopToggle
-  ${NSD_CreateLabel} 0 104u 100% 28u "The daemon is the official nym-vpnd service, installed from the verified payload bundled in this setup. No Nym GUI app is installed."
+  ${NSD_CreateLabel} 0 104u 100% 28u "The daemon is the NymLite-patched nym-vpnd service, installed from the SHA-256-verified payload bundled in this setup. No Nym GUI app is installed or downloaded."
   Pop $0
   nsDialogs::Show
 FunctionEnd

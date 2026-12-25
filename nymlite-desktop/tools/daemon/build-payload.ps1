@@ -1,0 +1,102 @@
+<#
+.SYNOPSIS
+  Builds the patched nym-vpnd from the in-repo nym-vpn-core and
+  assembles a new tools/daemon/daemon-payload.zip.
+
+.DESCRIPTION
+  The payload is the stock daemon-service files (extracted once from
+  the official 2026.18.0 installer; see README.md in this directory)
+  with nym-vpnd.exe replaced by this repo's build, which adds:
+    - Lockdown mode (SetLockdownMode)
+    - Datacenter exit class (SetDatacenterExit)
+    - Location-pinned IPC client authentication (fail-closed)
+  All other files remain the upstream-signed originals (wintun.dll,
+  split-tunnel driver .sys/.cat/.inf, MSVC runtime, socks5 proxy).
+  The official Nym GUI app is never involved: DAEMON_FILES in
+  daemon_install.rs excludes it and this script never fetches
+  anything from the network.
+
+  After running, SHA256SUMS.txt is regenerated and daemon-payload.zip
+  is replaced in place. Rebuild the app afterwards (build.rs embeds
+  both files); the app test `bundled_payload_and_manifest_are_present`
+  guards that the manifest covers DAEMON_FILES.
+#>
+[CmdletBinding()]
+param(
+    [string]$CargoTargetDir = ""
+)
+$ErrorActionPreference = 'Stop'
+
+$toolsDir = $PSScriptRoot
+$repoRoot = (Resolve-Path (Join-Path $toolsDir '..\..\..')).Path
+$desktopDir = (Resolve-Path (Join-Path $toolsDir '..\..')).Path
+$coreDir = (Resolve-Path (Join-Path $desktopDir '..\nym-vpn-core')).Path
+$zipPath = Join-Path $toolsDir 'daemon-payload.zip'
+$sumsPath = Join-Path $toolsDir 'SHA256SUMS.txt'
+
+if ($CargoTargetDir) { $env:CARGO_TARGET_DIR = $CargoTargetDir }
+# Generate the libwg/winfw import libraries from the payload DLLs
+# (Windows.mk inputs are not vendored; see make-import-libs.ps1).
+# Skip when already generated: fresh timestamps force cargo relinks.
+$libwgLib = Join-Path $repoRoot 'build\lib\x86_64-pc-windows-msvc\libwg.lib'
+$winfwLib = Join-Path $repoRoot 'build\winfw\x64-Release\winfw.lib'
+if (-not ((Test-Path $libwgLib) -and (Test-Path $winfwLib))) {
+    & (Join-Path $toolsDir 'make-import-libs.ps1')
+    if ($LASTEXITCODE -ne 0) { throw "make-import-libs failed ($LASTEXITCODE)" }
+}
+Push-Location $coreDir
+try {
+    cargo build --locked --release -p nym-vpnd
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+}
+finally { Pop-Location }
+
+$targetDir = if ($CargoTargetDir) { $CargoTargetDir }
+    elseif ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR }
+    else { Join-Path $coreDir 'target' }
+$builtVpnd = Join-Path $targetDir 'release\nym-vpnd.exe'
+if (-not (Test-Path $builtVpnd)) { throw "built daemon not found: $builtVpnd" }
+
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+if (-not (Test-Path $tar)) { throw "tar.exe not found at $tar" }
+
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ("nymlite-payload-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+try {
+    & $tar -xf $zipPath -C $work
+    if ($LASTEXITCODE -ne 0) { throw "extracting current payload failed ($LASTEXITCODE)" }
+    if (-not (Test-Path (Join-Path $work 'nym-vpnd.exe'))) { throw "current payload has no nym-vpnd.exe" }
+
+    Copy-Item $builtVpnd (Join-Path $work 'nym-vpnd.exe') -Force
+
+    # Regenerate the manifest in DAEMON_FILES order (find_checksum
+    # parses `<hash>  <filename>` lines; order is cosmetic but keeps
+    # diffs stable).
+    $daemonFiles = @(
+        'nym-vpnd.exe', 'nym-socks5-proxy.exe', 'libwg.dll', 'winfw.dll', 'wintun.dll',
+        'nymvpn-split-tunnel.cat', 'nymvpn-split-tunnel.inf', 'nymvpn-split-tunnel.sys',
+        'concrt140.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
+        'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll', 'vccorlib140.dll',
+        'vcruntime140.dll', 'vcruntime140_1.dll', 'vcruntime140_threads.dll'
+    )
+    $lines = foreach ($f in $daemonFiles) {
+        $p = Join-Path $work $f
+        if (-not (Test-Path $p)) { throw "payload file missing after rebuild: $f" }
+        $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower()
+        "$h  $f"
+    }
+    [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n")
+
+    # .zip extension matters: tar -a picks the format from it.
+    $newZip = Join-Path $toolsDir 'daemon-payload.new.zip'
+    if (Test-Path $newZip) { Remove-Item $newZip -Force }
+    # bsdtar's zip writer defaults to stored (no compression);
+    # deflate keeps the payload near the original ~36 MB.
+    & $tar -a -cf $newZip --options zip:compression=deflate -C $work $daemonFiles
+    if ($LASTEXITCODE -ne 0) { throw "rezipping payload failed ($LASTEXITCODE)" }
+    Move-Item $newZip $zipPath -Force
+    Write-Output "payload rebuilt: $zipPath (nym-vpnd.exe from $builtVpnd)"
+}
+finally {
+    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+}

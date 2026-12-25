@@ -1,15 +1,20 @@
-//! First-run Nym daemon acquisition: locate the latest official Nymtech
-//! Windows installer, download it, verify it (Authenticode publisher +
-//! release SHA-256), and only then offer to run it elevated.
+//! First-run daemon acquisition: install the bundled NymLite-patched
+//! `nym-vpnd` payload (built from the in-repo `nym-vpn-core`, see
+//! `tools/daemon/README.md`), elevated.
 //!
 //! Trust rules (never weakened):
-//! - The download source is fixed to the `nymtech/nym-vpn-client` GitHub
-//!   releases API. No user-supplied URL is ever fetched or executed.
-//! - The installer runs only after BOTH checks pass: a valid Authenticode
-//!   signature whose signer subject names NYM Technologies, and a SHA-256
-//!   matching the release's own `checksums.txt`.
-//! - Nothing installs automatically: the UI asks the user to confirm, and
-//!   the elevated run is the official installer's own UAC prompt.
+//! - There is **no download path**: nothing is fetched from the network
+//!   and the official Nym GUI application is never downloaded or
+//!   installed. The bundled payload is extracted in-process and every
+//!   file is verified against the SHA-256 manifest embedded in this
+//!   binary at build time.
+//! - The payload is self-built and unsigned (no code-signing cert);
+//!   integrity rests on the embedded manifest plus the elevated
+//!   script's re-hash of the staged files before copying (see
+//!   `install_daemon_only`). The daemon authenticates this client by
+//!   install-location pinning (see `nym-ipc`).
+//! - Nothing installs automatically: the UI asks the user to confirm,
+//!   and the elevated run goes through the Windows UAC prompt.
 //! - If the `nym-vpnd` service already exists, this flow is never offered.
 
 use std::os::windows::process::CommandExt;
@@ -37,23 +42,7 @@ pub fn bundled_setup_available() -> bool {
     BUNDLED_PAYLOAD.is_some()
 }
 
-/// GitHub releases API for the official Nym VPN client. The newest
-/// releases are sometimes Android-only, so callers scan recent releases
-/// for the first one carrying a Windows setup asset.
-pub const RELEASES_API: &str =
-    "https://api.github.com/repos/nymtech/nym-vpn-client/releases?per_page=10";
-
-/// One downloadable installer asset from a Nymtech release.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstallerAsset {
-    pub name: String,
-    pub url: String,
-    pub size: u64,
-    /// Expected SHA-256 from the release `checksums.txt`, lowercase hex.
-    pub expected_sha256: Option<String>,
-}
-
-/// Events produced by the background download/verify/install worker.
+/// Events produced by the background verify/install worker.
 #[derive(Debug, Clone)]
 pub enum DaemonInstallEvent {
     /// Human-readable progress label for the UI.
@@ -73,56 +62,9 @@ pub struct InstallerReady {
     pub size: u64,
     pub sha256: String,
     pub signer: String,
-    /// A 7-Zip executable was found, so the daemon payload can be
-    /// extracted from the verified installer without installing the
-    /// official GUI app.
-    pub daemon_only_possible: bool,
-    /// Resolved 7-Zip path for daemon-only extraction from a downloaded
-    /// installer (system install; only used on the download fallback).
-    pub seven_zip: Option<PathBuf>,
-    /// Extracted bundled payload directory, when the installer came
-    /// from the embedded zip (extraction + verification already done).
+    /// Extracted bundled payload directory (extraction + verification
+    /// already done).
     pub payload_dir: Option<PathBuf>,
-}
-
-/// Maps `PROCESSOR_ARCHITECTURE` values to the release asset suffix.
-pub fn installer_suffix_for_arch(arch_env: &str) -> Option<&'static str> {
-    match arch_env.trim().to_ascii_uppercase().as_str() {
-        "AMD64" => Some("x64"),
-        "ARM64" => Some("arm64"),
-        _ => None,
-    }
-}
-
-/// Parses one `name|url|size|sha256-or-empty` line emitted by the
-/// release-scan PowerShell snippet. Pure and unit-tested.
-pub fn parse_asset_line(line: &str) -> Option<InstallerAsset> {
-    let mut parts = line.trim().split('|');
-    let name = parts.next()?.trim().to_owned();
-    let url = parts.next()?.trim().to_owned();
-    let size: u64 = parts.next()?.trim().parse().ok()?;
-    let sha = parts.next().unwrap_or("").trim().to_owned();
-    if name.is_empty() || !url.starts_with("https://") || size == 0 {
-        return None;
-    }
-    Some(InstallerAsset {
-        name,
-        url,
-        size,
-        expected_sha256: (!sha.is_empty()).then_some(sha.to_ascii_lowercase()),
-    })
-}
-
-/// Parses `Status|SignerSubject` from `Get-AuthenticodeSignature`.
-/// Pure and unit-tested.
-pub fn parse_signature_line(line: &str) -> Option<(String, String)> {
-    let mut parts = line.trim().splitn(2, '|');
-    let status = parts.next()?.trim().to_owned();
-    let signer = parts.next()?.trim().to_owned();
-    if status.is_empty() || signer.is_empty() {
-        return None;
-    }
-    Some((status, signer))
 }
 
 /// Finds the expected SHA-256 for `name` in a release `checksums.txt`.
@@ -139,12 +81,6 @@ pub fn find_checksum(checksums_text: &str, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Whether a signer subject identifies Nymtech as the publisher.
-pub fn signer_is_nymtech(subject: &str) -> bool {
-    let s = subject.to_ascii_uppercase();
-    s.contains("NYM TECHNOLOGIES") || s.contains("NYMTECH")
 }
 
 /// Interprets `sc.exe query <service>` output: error 1060 means the
@@ -328,175 +264,6 @@ fn download_dir() -> PathBuf {
     base.join("NymLite").join("downloads")
 }
 
-fn run_powershell(script: &str) -> Result<String, String> {
-    let output = quiet_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        .output()
-        .map_err(|e| format!("could not start PowerShell: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if output.status.success() && !stdout.is_empty() {
-        Ok(stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        Err(if stderr.is_empty() {
-            format!("PowerShell step failed ({})", output.status)
-        } else {
-            stderr.chars().take(300).collect()
-        })
-    }
-}
-
-/// Background worker: find the latest official installer, download it,
-/// and verify signature + checksum. Sends progress and a final event.
-pub fn download_and_verify(send: std::sync::mpsc::Sender<DaemonInstallEvent>, arch_suffix: String) {
-    let progress = |msg: &str| {
-        let _ = send.send(DaemonInstallEvent::Progress(msg.to_owned()));
-    };
-    let fail = |msg: String| {
-        crate::shell::logger::warn(&format!("daemon download failed: {msg}"));
-        let _ = send.send(DaemonInstallEvent::Failed(msg));
-    };
-
-    progress("Contacting Nymtech releases…");
-    // Scan recent releases (newest first) for the first Windows setup
-    // asset for this architecture, plus its SHA-256 from checksums.txt.
-    let scan_script = format!(
-        "$ErrorActionPreference='Stop'; \
-         $h=@{{'User-Agent'='NymLite'}}; \
-         $rels=Invoke-RestMethod -Uri '{RELEASES_API}' -Headers $h; \
-         foreach($r in $rels){{ \
-           $a=$r.assets | Where-Object {{ $_.name -like '*_{suffix}-setup.exe' }} | Select-Object -First 1; \
-           if($a){{ \
-             $sha=''; \
-             $sum=$r.assets | Where-Object {{ $_.name -eq 'checksums.txt' }} | Select-Object -First 1; \
-             if($sum){{ try {{ $raw=(Invoke-WebRequest -Uri $sum.browser_download_url -Headers $h -UseBasicParsing).Content; $txt=if($raw -is [string]){{$raw}}else{{[Text.Encoding]::UTF8.GetString($raw)}}; \
-               foreach($line in ($txt -split \"`n\")){{ $f=$line.Trim() -split '\\s+'; if($f.Count -ge 2 -and $f[1].Trim('*') -eq $a.name){{ $sha=$f[0].ToLower() }} }} }} catch {{}} }}; \
-             Write-Output ($a.name+'|'+$a.browser_download_url+'|'+$a.size+'|'+$sha); break }} \
-         }}",
-        suffix = arch_suffix
-    );
-    let line = match run_powershell(&scan_script) {
-        Ok(line) => line,
-        Err(e) => {
-            fail(format!("Could not reach the Nymtech release list: {e}"));
-            return;
-        }
-    };
-    let Some(asset) = line.lines().find_map(parse_asset_line) else {
-        fail("No Windows installer was found in the latest Nymtech releases.".to_owned());
-        return;
-    };
-    crate::shell::logger::info(&format!(
-        "daemon installer located: {} ({} bytes) from {}",
-        asset.name, asset.size, asset.url
-    ));
-
-    let dir = download_dir();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        fail(format!("Could not create the download folder: {e}"));
-        return;
-    }
-    let path = dir.join(&asset.name);
-    progress(&format!("Downloading {}…", asset.name));
-    // PowerShell single-quoted literals: our URL/path contain no quotes.
-    let url_lit = asset.url.replace('\'', "''");
-    let path_lit = path.to_string_lossy().replace('\'', "''");
-    let dl_script = format!(
-        "$ErrorActionPreference='Stop'; \
-         Invoke-WebRequest -Uri '{url_lit}' -OutFile '{path_lit}' -UseBasicParsing; \
-         Write-Output 'done'"
-    );
-    if let Err(e) = run_powershell(&dl_script) {
-        fail(format!("Download failed: {e}"));
-        return;
-    }
-
-    progress("Verifying download signature…");
-    let (sha256, signer) = match verify_installer(&path, asset.expected_sha256.as_deref()) {
-        Ok(pair) => pair,
-        Err(e) => {
-            fail(e);
-            return;
-        }
-    };
-    crate::shell::logger::info(&format!(
-        "daemon installer verified: {} sha256={sha256} signer={signer}",
-        asset.name
-    ));
-    let seven_zip = find_7zip();
-    let _ = send.send(DaemonInstallEvent::Ready(InstallerReady {
-        path,
-        name: asset.name,
-        size: asset.size,
-        sha256,
-        signer,
-        daemon_only_possible: seven_zip.is_some(),
-        seven_zip,
-        payload_dir: None,
-    }));
-}
-
-/// Verifies an installer file: Authenticode signature must be Valid with
-/// a NYM Technologies signer, and its SHA-256 must match `expected`
-/// when given. Returns (sha256, signer subject).
-fn verify_installer(
-    path: &std::path::Path,
-    expected: Option<&str>,
-) -> Result<(String, String), String> {
-    let path_lit = path.to_string_lossy().replace('\'', "''");
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let sig_script = format!(
-        "$s=Get-AuthenticodeSignature -FilePath '{path_lit}'; \
-         Write-Output ($s.Status.ToString()+'|'+$s.SignerCertificate.Subject)"
-    );
-    let sig_line =
-        run_powershell(&sig_script).map_err(|e| format!("Signature check failed: {e}"))?;
-    let (status, signer) = sig_line
-        .lines()
-        .find_map(parse_signature_line)
-        .ok_or_else(|| "The file has no readable digital signature.".to_owned())?;
-    if status != "Valid" || !signer_is_nymtech(&signer) {
-        return Err(format!(
-            "Refusing to install: signature status {status}, publisher “{signer}” (expected NYM Technologies)."
-        ));
-    }
-    let sha256 = sha256_file(path).map_err(|e| {
-        format!(
-            "Checksum computation failed: {}",
-            e.replace(&path.to_string_lossy().to_string(), &file_name)
-        )
-    })?;
-    // Fail closed: without an expected checksum from the release's own
-    // checksums.txt the download path must not proceed on signature alone.
-    // (The bundled-payload caller passes None for the daemon binary itself,
-    // which is verified against the bundled manifest before this point.)
-    match expected {
-        Some(expected) if sha256 != expected => {
-            return Err(format!(
-                "Refusing to install: checksum mismatch (expected {expected}, got {sha256})."
-            ));
-        }
-        Some(_) => {}
-        None => {
-            return Err(
-                "Refusing to install: no expected checksum for this download (checksums.txt entry missing)."
-                    .to_owned(),
-            );
-        }
-    }
-    Ok((sha256, signer))
-}
-
 /// Locates Windows' built-in `tar.exe` (bsdtar, ships with Windows
 /// 10+), used to unpack the bundled payload zip — no external
 /// extractor dependency.
@@ -559,8 +326,8 @@ fn verify_payload_manifest(dir: &std::path::Path, manifest: &str) -> Result<(), 
 
 /// Background worker: writes the bundled payload zip out of the
 /// binary, extracts it with the built-in `tar.exe`, verifies every
-/// file against the embedded SHA-256 manifest and the `nym-vpnd.exe`
-/// signature, and reports Ready. No network involved.
+/// file against the embedded SHA-256 manifest, and reports Ready.
+/// No network involved.
 pub fn prepare_bundled(send: std::sync::mpsc::Sender<DaemonInstallEvent>) {
     let progress = |msg: &str| {
         let _ = send.send(DaemonInstallEvent::Progress(msg.to_owned()));
@@ -599,25 +366,26 @@ pub fn prepare_bundled(send: std::sync::mpsc::Sender<DaemonInstallEvent>) {
         return;
     }
     let vpnd = payload_dir.join("nym-vpnd.exe");
-    let bundled_expected = find_checksum(BUNDLED_PAYLOAD_SHA256SUMS, "nym-vpnd.exe");
-    let (sha256, signer) = match verify_installer(&vpnd, bundled_expected.as_deref()) {
-        Ok(pair) => pair,
+    // Self-built payload: no Authenticode signer to check. Integrity
+    // rests on the embedded SHA-256 manifest verified above (every
+    // file), anchored in this binary at build time; the elevated
+    // install script re-hashes the staged files before copying.
+    let sha256 = match sha256_file(&vpnd) {
+        Ok(sha) => sha,
         Err(e) => {
-            fail(e);
+            fail(format!("could not hash bundled nym-vpnd.exe: {e}"));
             return;
         }
     };
     crate::shell::logger::info(&format!(
-        "bundled daemon payload verified: nym-vpnd.exe sha256={sha256} signer={signer}"
+        "bundled daemon payload verified against embedded manifest: nym-vpnd.exe sha256={sha256}"
     ));
     let _ = send.send(DaemonInstallEvent::Ready(InstallerReady {
         path: vpnd,
-        name: "Nym daemon payload (bundled)".to_owned(),
+        name: "NymLite daemon payload (bundled)".to_owned(),
         size: bytes.len() as u64,
         sha256,
-        signer,
-        daemon_only_possible: true,
-        seven_zip: None,
+        signer: "NymLite bundled payload (SHA-256 manifest verified)".to_owned(),
         payload_dir: Some(payload_dir),
     }));
 }
@@ -660,7 +428,7 @@ pub fn install_bundled_direct(send: std::sync::mpsc::Sender<DaemonInstallEvent>)
         ));
         return;
     };
-    install_daemon_only(send, ready.path, ready.seven_zip, ready.payload_dir);
+    install_daemon_only(send, ready.path, ready.payload_dir);
 }
 
 /// Files extracted from the official NSIS installer for a daemon-only
@@ -686,53 +454,6 @@ pub const DAEMON_FILES: &[&str] = &[
     "vcruntime140_1.dll",
     "vcruntime140_threads.dll",
 ];
-
-/// Locates a 7-Zip executable (PATH, then the standard install dirs).
-/// Needed to unpack the NSIS installer for a daemon-only install.
-pub fn find_7zip() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            candidates.push(dir.join("7z.exe"));
-        }
-    }
-    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-        if let Some(base) = std::env::var_os(var) {
-            candidates.push(PathBuf::from(base).join("7-Zip").join("7z.exe"));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Extracts [`DAEMON_FILES`] from the verified installer into `out_dir`.
-fn extract_daemon_files(
-    installer: &std::path::Path,
-    seven_zip: &std::path::Path,
-    out_dir: &std::path::Path,
-) -> Result<(), String> {
-    if out_dir.exists() {
-        std::fs::remove_dir_all(out_dir)
-            .map_err(|e| format!("could not clear staging folder: {e}"))?;
-    }
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("could not create staging folder: {e}"))?;
-    let mut cmd = quiet_command(seven_zip);
-    cmd.arg("x")
-        .arg(installer)
-        .arg(format!("-o{}", out_dir.display()))
-        .arg("-y");
-    cmd.args(DAEMON_FILES);
-    let output = cmd
-        .output()
-        .map_err(|e| format!("could not run 7-Zip: {e}"))?;
-    if !output.status.success() || !out_dir.join("nym-vpnd.exe").is_file() {
-        return Err(format!(
-            "7-Zip could not extract the daemon payload (exit {})",
-            output.status
-        ));
-    }
-    Ok(())
-}
 
 /// Whether the process was invoked as `NymLite.exe --install-daemon`
 /// (used by the installer, which is already elevated, to register the
@@ -799,38 +520,113 @@ fn report_install_outcome(
     ));
 }
 
-/// Background worker: daemon-only install. Extracts the service payload
-/// from the verified installer with 7-Zip, then elevated: copies it to
-/// `%ProgramFiles%\NymLite`, installs the split-tunnel driver (best
-/// effort), registers `nym-vpnd` exactly as the official installer does
-/// (auto-start, BFE/NSI dependencies, restart-on-failure 3s/30s/600s,
-/// reset 900s), and starts it.
+/// Base64-encodes `bytes` (standard alphabet, with padding).
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Encodes a PowerShell script for `-EncodedCommand` (UTF-16LE base64).
+/// Passing the elevated script as a command-line argument generated by
+/// this (trusted, already verified) process removes the user-writable
+/// `.ps1`/`.vbs` staging files an attacker could swap between write
+/// and the UAC-approved run.
+fn ps_encoded_command(script: &str) -> String {
+    let le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64_encode(&le)
+}
+
+/// PowerShell hashtable literal of expected SHA-256 hashes for the
+/// staged daemon payload, computed by this process from the files it
+/// just verified/extracted. Embedded in the elevated script so the
+/// elevated run re-hashes every staged file and aborts on any change
+/// (the staging directory itself remains user-writable).
+fn expected_hashes_lit(staging: &std::path::Path) -> Result<String, String> {
+    let mut entries = Vec::with_capacity(DAEMON_FILES.len());
+    for name in DAEMON_FILES {
+        let hash = sha256_file(&staging.join(name))
+            .map_err(|e| format!("could not hash staged payload file {name}: {e}"))?;
+        entries.push(format!("'{name}'='{hash}'"));
+    }
+    Ok(format!("@{{{}}}", entries.join(",")))
+}
+
+/// Runs `program` elevated (`runas`, hidden) via ShellExecuteW, with
+/// the arguments carried in-process — no launcher file on disk for a
+/// same-user process to tamper with. `SW_HIDE` (0) keeps it invisible.
+#[cfg(windows)]
+pub fn shell_execute_runas(program: &str, args: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let operation = wide("runas");
+    let program_w = wide(program);
+    let args_w = wide(args);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            program_w.as_ptr(),
+            args_w.as_ptr(),
+            std::ptr::null(),
+            0, // SW_HIDE
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not launch {program} elevated (ShellExecute error {})",
+            result as isize
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn shell_execute_runas(_program: &str, _args: &str) -> Result<(), String> {
+    Err("elevation is only implemented on Windows".to_owned())
+}
+
+/// Background worker: daemon-only install. The payload was already
+/// extracted+verified by `prepare_bundled`; elevated it is re-hashed
+/// (see script below), copied to `%ProgramFiles%\NymLite`, the
+/// split-tunnel driver is installed (best effort), `nym-vpnd` is
+/// registered (auto-start, BFE/NSI dependencies, restart-on-failure
+/// 3s/30s/600s, reset 900s), and started.
 pub fn install_daemon_only(
     send: std::sync::mpsc::Sender<DaemonInstallEvent>,
-    installer: PathBuf,
-    seven_zip: Option<PathBuf>,
+    _installer: PathBuf,
     payload_dir: Option<PathBuf>,
 ) {
     let fail = |msg: String| {
         crate::shell::logger::warn(&format!("daemon-only install failed: {msg}"));
         let _ = send.send(DaemonInstallEvent::Failed(msg));
     };
-    // Bundled path: payload already extracted+verified by prepare_bundled.
-    // Download fallback: extract from the verified installer with 7-Zip.
-    let staging = match payload_dir {
-        Some(dir) => dir,
-        None => {
-            let Some(seven_zip) = seven_zip else {
-                fail("No 7-Zip available to unpack the downloaded installer.".to_owned());
-                return;
-            };
-            let staging = download_dir().join("daemon-payload");
-            if let Err(e) = extract_daemon_files(&installer, &seven_zip, &staging) {
-                fail(e);
-                return;
-            }
-            staging
-        }
+    let Some(staging) = payload_dir else {
+        fail("Bundled daemon payload was not prepared.".to_owned());
+        return;
     };
     let program_files =
         std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
@@ -851,6 +647,17 @@ pub fn install_daemon_only(
         .map(|f| format!("'{f}'"))
         .collect::<Vec<_>>()
         .join(",");
+    // Hash the staged payload now (post-verification) and embed the
+    // hashes in the elevated script: the elevated run re-hashes every
+    // file and refuses to copy anything that changed in the staging
+    // directory after verification (user-writable TOCTOU window).
+    let expected_lit = match expected_hashes_lit(&staging) {
+        Ok(lit) => lit,
+        Err(e) => {
+            fail(e);
+            return;
+        }
+    };
     let script = format!(
         "$ErrorActionPreference='Stop'\n\
          $dst='{dst_lit}'\n\
@@ -858,6 +665,13 @@ pub fn install_daemon_only(
          $failmarker='{failmarker_lit}'\n\
          try {{ Start-Transcript -Path '{log_lit}' -Force | Out-Null }} catch {{}}\n\
          try {{\n\
+         $expected = {expected_lit}\n\
+         foreach ($kv in $expected.GetEnumerator()) {{\n\
+           $stagePath = Join-Path '{stage_lit}' $kv.Key\n\
+           if (-not (Test-Path $stagePath)) {{ throw \"staged payload file missing: $($kv.Key)\" }}\n\
+           $actual = (Get-FileHash -LiteralPath $stagePath -Algorithm SHA256).Hash.ToLower()\n\
+           if ($actual -ne $kv.Value) {{ throw \"staged payload verification failed: $($kv.Key) changed after verification\" }}\n\
+         }}\n\
          New-Item -ItemType Directory -Force -Path $dst | Out-Null\n\
          $needCreate=$true\n\
          $qc = sc.exe qc nym-vpnd 2>$null\n\
@@ -905,12 +719,14 @@ pub fn install_daemon_only(
         marker_lit = lit(&marker.to_string_lossy()),
         failmarker_lit = lit(&fail_marker.to_string_lossy()),
         log_lit = lit(&download_dir().join("daemon-install.log").to_string_lossy()),
+        expected_lit = expected_lit,
     );
-    let script_path = download_dir().join("daemon-only-install.ps1");
-    if let Err(e) = std::fs::write(&script_path, &script) {
-        fail(format!("could not write the install script: {e}"));
-        return;
-    }
+    // The elevated script is carried in-process as -EncodedCommand —
+    // never written to a user-writable .ps1/.vbs file a same-user
+    // process could swap between verification and the UAC run. The
+    // script itself re-hashes the staged payload (hashes embedded
+    // above) before copying anything.
+    let encoded = ps_encoded_command(&script);
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::remove_file(&fail_marker);
     // Already elevated (the NSIS `--install-daemon` case): run inline
@@ -920,11 +736,13 @@ pub fn install_daemon_only(
             .args([
                 "-NoProfile",
                 "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-File",
+                "-EncodedCommand",
             ])
-            .arg(&script_path)
+            .arg(&encoded)
             .output()
         {
             Ok(out) => {
@@ -941,25 +759,15 @@ pub fn install_daemon_only(
         }
         return;
     }
-    // Hidden elevation launcher: wscript (GUI subsystem, no console)
-    // ShellExecutes PowerShell elevated with window style 0 (hidden).
-    // Start-Process -Verb RunAs -WindowStyle Hidden still flashes its
-    // parent console; this does not.
-    let vbs_path = download_dir().join("elevate-install.vbs");
-    let script_quoted = script_path.to_string_lossy().replace('"', "\"\"");
-    let vbs = format!(
-        "CreateObject(\"Shell.Application\").ShellExecute \"powershell.exe\", \"-NoProfile -ExecutionPolicy Bypass -File \"\"{script_quoted}\"\"\", \"\", \"runas\", 0\n"
+    // Hidden elevation: ShellExecuteW("runas", ..., SW_HIDE) launches
+    // PowerShell elevated with no console and no launcher file on
+    // disk. (Start-Process -Verb RunAs -WindowStyle Hidden still
+    // flashes its parent console; this does not.)
+    let elevated_args = format!(
+        "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded}"
     );
-    if let Err(e) = std::fs::write(&vbs_path, &vbs) {
-        fail(format!("could not write the elevation launcher: {e}"));
-        return;
-    }
-    match quiet_command("wscript.exe")
-        .arg("//B")
-        .arg(&vbs_path)
-        .status()
-    {
-        Ok(_) => {
+    match shell_execute_runas("powershell.exe", &elevated_args) {
+        Ok(()) => {
             // Poll for the success/fail marker the elevated script
             // leaves (a cancelled UAC leaves neither -> timeout).
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
@@ -977,56 +785,9 @@ pub fn install_daemon_only(
     }
 }
 
-/// Background worker: run the verified installer elevated (UAC) and wait,
-/// then re-check whether the daemon service now exists.
-pub fn install_verified(send: std::sync::mpsc::Sender<DaemonInstallEvent>, path: PathBuf) {
-    let path_lit = path.to_string_lossy().replace('\'', "''");
-    let script = format!("Start-Process -FilePath '{path_lit}' -Verb RunAs -Wait");
-    match run_powershell(&script) {
-        Ok(_) => {
-            let present = daemon_service_present();
-            crate::shell::logger::info(&format!(
-                "daemon installer finished; service present: {present}"
-            ));
-            let _ = send.send(DaemonInstallEvent::Installed {
-                service_present: present,
-            });
-        }
-        Err(e) => {
-            let _ = send.send(DaemonInstallEvent::Failed(format!(
-                "The installer could not be started (it may have been cancelled at the UAC prompt): {e}"
-            )));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_asset_line_roundtrip() {
-        let asset = parse_asset_line(
-            "NymVPN_2026.18.0_x64-setup.exe|https://github.com/nymtech/nym-vpn-client/releases/download/nym-vpn-v2026.18.0/NymVPN_2026.18.0_x64-setup.exe|123456|ABCDEF",
-        )
-        .expect("asset");
-        assert_eq!(asset.name, "NymVPN_2026.18.0_x64-setup.exe");
-        assert_eq!(asset.size, 123456);
-        assert_eq!(asset.expected_sha256.as_deref(), Some("abcdef"));
-        assert!(parse_asset_line("garbage").is_none());
-        assert!(parse_asset_line("x.exe|http://insecure.example/x|10|").is_none());
-    }
-
-    #[test]
-    fn parse_signature_and_publisher() {
-        let (status, signer) =
-            parse_signature_line("Valid|CN=NYM Technologies SA, O=NYM Technologies SA")
-                .expect("sig");
-        assert_eq!(status, "Valid");
-        assert!(signer_is_nymtech(&signer));
-        assert!(!signer_is_nymtech("CN=Some Other Corp"));
-        assert!(parse_signature_line("Valid").is_none());
-    }
 
     #[test]
     fn find_checksum_in_checksums_file() {
@@ -1105,9 +866,12 @@ mod tests {
     }
 
     #[test]
-    fn arch_suffix_mapping() {
-        assert_eq!(installer_suffix_for_arch("AMD64"), Some("x64"));
-        assert_eq!(installer_suffix_for_arch("arm64"), Some("arm64"));
-        assert_eq!(installer_suffix_for_arch("x86"), None);
+    fn ps_encoded_command_is_utf16le_base64() {
+        // "A" as UTF-16LE is [0x41, 0x00] -> base64 "QQA=".
+        assert_eq!(ps_encoded_command("A"), "QQA=");
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
     }
 }

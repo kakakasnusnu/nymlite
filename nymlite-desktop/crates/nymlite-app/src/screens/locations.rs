@@ -162,14 +162,25 @@ fn read_pref_lines() -> Vec<String> {
 
 fn write_pref_lines(lines: &[String]) {
     let path = prefs_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(parent) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        crate::shell::logger::warn(&format!(
+            "locations prefs: could not create {}: {e}",
+            parent.display()
+        ));
+        return;
     }
     let mut out = lines.join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
-    let _ = std::fs::write(&path, out);
+    if let Err(e) = std::fs::write(&path, out) {
+        crate::shell::logger::warn(&format!(
+            "locations prefs: could not write {}: {e}",
+            path.display()
+        ));
+    }
 }
 
 /// Loads the persisted 24h exit-rotation history (`exit_history=CODE:MS`

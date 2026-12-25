@@ -43,11 +43,18 @@ jobs:
       - name: Format check
         run: cargo fmt --check
 
+      # Build the patched daemon from nym-vpn-core and re-embed the
+      # payload (build.rs picks up daemon-payload.zip + SHA256SUMS.txt
+      # at app build time). Uses the job-level CARGO_TARGET_DIR.
+      - name: Build bundled daemon payload
+        shell: pwsh
+        run: ./tools/daemon/build-payload.ps1
+
       - name: Unit tests
-        run: cargo test -p nymlite-app
+        run: cargo test --locked -p nymlite-app
 
       - name: Release build
-        run: cargo build --release -p nymlite-app
+        run: cargo build --locked --release -p nymlite-app
 
       - name: Package installer (NSIS)
         shell: pwsh
@@ -73,7 +80,7 @@ jobs:
           name: NymLite ${{ inputs.tag || github.ref_name }}
           draft: ${{ inputs.publish != true }}
           body: |
-            See CHANGELOG.md. NymLite setup is unsigned; Windows SmartScreen may warn on first launch. The installer includes the official Nym daemon service (nym-vpnd, bundled and signature-verified) — the official Nym GUI app is not installed.
+            See CHANGELOG.md. NymLite setup and the bundled daemon are unsigned (built from this repo's nym-vpn-core); Windows SmartScreen may warn on first launch. The installer includes the daemon service (nym-vpnd) only — the official Nym GUI app is never downloaded or installed.
           files: |
             D:/release-assets/NymLite_*_x64-setup.exe
             D:/release-assets/SHA256SUMS.txt

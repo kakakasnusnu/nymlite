@@ -12,7 +12,7 @@ decision; the Cargo package/lib target stays `nymlite-app`), with all Phases
 worktree: **187/187 unit tests green** at that gate; the current main-checkout
 gate (Connect parity + polish + daemon auto-start + declutter/connect-progress
 rounds, see below) is
-**215/215 unit tests green**, `cargo fmt --check` clean, release build
+**256/256 unit tests green**, `cargo fmt --check` clean, release build
 produces `%CARGO_TARGET_DIR%\release\NymLite.exe`. Earlier cutover gate: release
 build `%CARGO_TARGET_DIR%\release\NymLite.exe` (8,911,872 bytes at the
 cutover review-fix commit), and both
@@ -37,7 +37,7 @@ the then-current `nymlite-desktop.exe`; the same executable now builds as
 crates/nymlite-app/
   Cargo.toml
   build.rs                    bakes VPND_COMPAT_REQ from vpnd_compat.toml
-  vpnd_compat.toml            required daemon version (>=2026.18.1)
+  vpnd_compat.toml            required daemon version (>=2026.18.0)
   src/main.rs                 thin entry point / module declarations
   src/app.rs                  app state, screen router, top bar, bridge actions,
                               diagnostics (--bench / --idle / --trace)
@@ -75,7 +75,8 @@ node tools/gen-world-ne.mjs
 
 ## Build and run
 
-Prerequisites: Windows with an MSVC Rust toolchain (≥ 1.85, edition 2024),
+Prerequisites: Windows with an MSVC Rust toolchain (≥ 1.97 — the sibling
+`nym-vpn-core` workspace declares `rust-version = "1.97"`, edition 2024),
 `protoc` on PATH (proto codegen in `nym-vpn-proto`), and MinGW `windres`
 on PATH or `$WINDRES` set (release builds embed the exe icon and fail
 without it). Build from the repo root checkout — `nymlite-desktop/`
@@ -143,7 +144,8 @@ follows `listen_to_events`. Each event is forwarded to the UI over an
 polling timer in the UI. A dropped stream or a failed connection turns into a
 `Down` state and the bridge reconnects after 2 s (the legacy
 `VPND_RETRY_INTERVAL`), or immediately when Retry is clicked. The daemon
-version is checked with semver against `vpnd_compat.toml` (`>=2026.18.1`),
+version is checked with semver against `vpnd_compat.toml` (`>=2026.18.0`;
+fail-closed — an unparseable daemon version or requirement is a mismatch),
 baked in at compile time by `build.rs`.
 
 Status mapping is ported from `nym-vpn-app/src/App.tsx` `statusInfo` and
@@ -508,9 +510,9 @@ Secret handling guarantee:
   map to fixed `"Something went wrong."` text without daemon details.
 - Intentional deviation from legacy: the editor is cleared after a failed Add
   account (legacy kept the typed phrase); the error banner guides re-entry.
-  Follow-up (pre-existing legacy behavior, not changed in Phase 4): the generic
-  `friendly_error` fallback for non-account commands can echo arbitrary error
-  strings. Tests assert the editor buffer and backing allocation are zeroized,
+  The generic `friendly_error` fallback for non-account commands no longer
+  echoes arbitrary daemon error strings either (fixed text to the user, raw
+  text to the log only). Tests assert the editor buffer and backing allocation are zeroized,
   `Debug` is redacted, bridge events/traces never contain the test phrase, and
   raw daemon/add-account error details are never echoed.
 
@@ -1116,7 +1118,7 @@ Implemented in the main checkout against the legacy build
 ### Gate results
 | Check | Result |
 | --- | --- |
-| `cargo test -p nymlite-app` | 215 passed |
+| `cargo test -p nymlite-app` | 256 passed |
 | `cargo fmt --check` | clean |
 | `cargo build --release` | `%CARGO_TARGET_DIR%\release\NymLite.exe` produced and launched screenshot-verified |
 

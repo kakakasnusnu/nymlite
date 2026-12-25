@@ -203,6 +203,14 @@ impl TryFrom<&NamedPipeServer> for ProcessCertVerifier {
 }
 
 impl ProcessCertVerifier {
+    /// Full path of this process's executable image, via
+    /// `QueryFullProcessImageNameW` with `PROCESS_QUERY_LIMITED_INFORMATION`
+    /// (works cross-integrity for a SYSTEM daemon inspecting a user
+    /// process). Used by the NymLite IPC client-location check.
+    pub fn exe_path(&self) -> Result<std::path::PathBuf, Error> {
+        process_exe_path(self.pid)
+    }
+
     pub fn verify_certificate_signature(
         &self,
         nym_certificate_serial_number: &str,
@@ -213,6 +221,51 @@ impl ProcessCertVerifier {
             Err(Error::SerialNumberMismatch)
         } else {
             Ok(())
+        }
+    }
+}
+
+/// Full path of the executable image for `pid`. NymLite addition: used
+/// for client-location IPC authentication in `nym-ipc`.
+pub fn process_exe_path(pid: u32) -> Result<std::path::PathBuf, Error> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: pid is a process id obtained from the kernel
+    // (GetNamedPipeClientProcessId or the caller's own pid); the
+    // limited-information access right needs no elevation.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map_err(Error::OpenProcess)?;
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let mut len = buf.len() as u32;
+        // SAFETY: buf/len describe a writable u16 buffer of len elements.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                Default::default(),
+                windows::core::PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        match ok {
+            Ok(()) => {
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+                buf.truncate(len as usize);
+                return Ok(std::path::PathBuf::from(String::from_utf16_lossy(&buf)));
+            }
+            Err(e)
+                if e.code()
+                    == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && buf.len() < 32768 =>
+            {
+                // Buffer too small: grow and retry.
+                buf.resize(buf.len() * 2, 0);
+            }
+            Err(e) => {
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+                return Err(Error::QueryImage(e));
+            }
         }
     }
 }
@@ -235,6 +288,19 @@ pub enum Error {
     /// Serial number mismatch
     #[error("serial number of certificate signature is not from Nym")]
     SerialNumberMismatch,
+
+    /// OpenProcess failed
+    #[error("failed to open process {0:?}")]
+    OpenProcess(#[source] windows::core::Error),
+
+    /// QueryFullProcessImageNameW failed
+    #[error("failed to query process image path {0:?}")]
+    QueryImage(#[source] windows::core::Error),
+
+    /// Client executable is not at the expected location
+    /// (NymLite client-location check in `nym-ipc`)
+    #[error("client process is not the expected sibling client binary")]
+    ClientLocationMismatch,
 }
 
 #[cfg(test)]

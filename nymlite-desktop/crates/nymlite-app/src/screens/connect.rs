@@ -578,22 +578,13 @@ pub fn daemon_setup_card(app: &mut NymLiteApp, ui: &mut egui::Ui) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
             }
             DaemonInstallState::Ready(ready) => {
-                // Show just the CN (e.g. "NYM Technologies SA") — the raw
-                // subject is a long OID list with non-ASCII place names.
-                let publisher = ready
-                    .signer
-                    .split("CN=")
-                    .nth(1)
-                    .map(|rest| rest.split(',').next().unwrap_or(rest).trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("NYM Technologies SA");
                 inner.add(
                     egui::Label::new(
                         egui::RichText::new(format!(
-                            "Verified installer ready: {} ({:.0} MB)\nPublisher: {}\nSHA-256: {}…",
+                            "Verified bundled daemon ready: {} ({:.0} MB)\n{}\nSHA-256: {}…",
                             ready.name,
                             ready.size as f32 / 1_000_000.0,
-                            publisher,
+                            ready.signer,
                             &ready.sha256[..32.min(ready.sha256.len())]
                         ))
                         .size(12.5)
@@ -602,23 +593,16 @@ pub fn daemon_setup_card(app: &mut NymLiteApp, ui: &mut egui::Ui) {
                     .wrap(),
                 );
                 inner.add_space(12.0);
-                let install_label = if ready.daemon_only_possible {
-                    "Install daemon only"
-                } else {
-                    "Install daemon"
-                };
-                if buttons::button(&mut inner, install_label, buttons::ButtonStyle::Primary)
+                if buttons::button(&mut inner, "Install daemon only", buttons::ButtonStyle::Primary)
                     .clicked()
                 {
                     app.request_daemon_install_run();
                 }
                 inner.add_space(6.0);
                 inner.label(
-                    egui::RichText::new(if ready.daemon_only_possible {
-                        "Installs only the daemon service from the verified installer — no Nym GUI app. Windows will ask for administrator permission (UAC)."
-                    } else {
-                        "Windows will ask for administrator permission (UAC) — the prompt comes from Nymtech's official installer."
-                    })
+                    egui::RichText::new(
+                        "Installs only the bundled NymLite daemon service — no download and no Nym GUI app. Windows will ask for administrator permission (UAC).",
+                    )
                     .size(12.0)
                     .color(theme::TEXT_DIM),
                 );
@@ -642,36 +626,35 @@ pub fn daemon_setup_card(app: &mut NymLiteApp, ui: &mut egui::Ui) {
                 }
                 if missing {
                     let bundled = crate::shell::daemon_install::bundled_setup_available();
-                    if buttons::button(
-                        &mut inner,
-                        if bundled {
-                            "Install daemon"
-                        } else {
-                            "Download daemon installer"
-                        },
-                        buttons::ButtonStyle::Primary,
-                    )
-                    .clicked()
-                    {
-                        app.request_daemon_download();
+                    if bundled {
+                        if buttons::button(&mut inner, "Install daemon", buttons::ButtonStyle::Primary)
+                            .clicked()
+                        {
+                            app.request_daemon_download();
+                        }
+                        inner.add_space(8.0);
+                        inner.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Installs the bundled NymLite daemon only — no download and no Nym GUI app. Nothing installs without your confirmation.",
+                                )
+                                .size(12.0)
+                                .color(theme::TEXT_DIM),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        inner.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "This NymLite build does not carry a daemon payload. Reinstall NymLite from the setup package to repair the daemon install.",
+                                )
+                                .size(12.0)
+                                .color(theme::TEXT_DIM),
+                            )
+                            .wrap(),
+                        );
                     }
-                    inner.add_space(8.0);
-                    inner.add(
-                        egui::Label::new(
-                            egui::RichText::new(if bundled {
-                                "Installs the bundled, signature-verified Nym daemon only — no download and no Nym GUI app. Nothing installs without your confirmation."
-                            } else {
-                                "Downloads the latest official Nym installer, verifies its NYM Technologies signature and release checksum, and installs only after your confirmation."
-                            })
-                            .size(12.0)
-                            .color(theme::TEXT_DIM),
-                        )
-                        .wrap(),
-                    );
-                }
-                inner.add_space(8.0);
-                if buttons::link_button(&mut inner, "Open the official download page").clicked() {
-                    let _ = crate::shell::external::open_external("https://nym.com/download/windows");
                 }
             }
         }

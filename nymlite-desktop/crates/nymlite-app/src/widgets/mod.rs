@@ -9,13 +9,12 @@ pub mod app_icon;
 pub mod badges;
 pub mod buttons;
 pub mod inputs;
-pub mod lists;
 pub mod popovers;
 pub mod segmented;
 pub mod toggles;
 pub mod tooltips;
 
-use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, pos2, vec2};
+use eframe::egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect};
 
 /// Measures a single line of text in the given font.
 pub fn text_width(painter: &Painter, text: &str, font: FontId) -> f32 {

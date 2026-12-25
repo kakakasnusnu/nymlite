@@ -22,8 +22,6 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -613,31 +611,23 @@ fn record_autostart_attempt(running: bool) {
     }
 }
 
-/// Hidden elevation launcher (VBScript) for the autostart `sc start`:
-/// wscript (GUI subsystem — no console window at any point)
-/// ShellExecutes a hidden-window PowerShell elevated (`runas`, style 0)
-/// to run `sc.exe start`. The service is never stopped or restarted
-/// here — this path is only reached when the pipe refused to connect
-/// and the binary is present.
+/// Hidden elevated autostart command for `sc start`: a plain-token
+/// PowerShell invocation (no quoted arguments) launched via
+/// `ShellExecuteW("runas", SW_HIDE)` directly from this process — no
+/// launcher file in `%TEMP%` for a same-user process to swap before
+/// the UAC run. The service is never stopped or restarted here —
+/// this path is only reached when the pipe refused to connect and
+/// the binary is present.
 #[cfg(windows)]
-fn daemon_start_vbs() -> String {
-    // NB: VBScript has no backslash escaping — the inner command takes
-    // no quoted arguments (plain tokens only).
+fn daemon_start_args() -> String {
     format!(
-        "CreateObject(\"Shell.Application\").ShellExecute \"powershell.exe\", \"-NoProfile -NonInteractive -WindowStyle Hidden -Command sc.exe start {DAEMON_SERVICE_NAME}\", \"\", \"runas\", 0\n"
+        "-NoProfile -NonInteractive -WindowStyle Hidden -Command sc.exe start {DAEMON_SERVICE_NAME}"
     )
 }
 
 #[cfg(windows)]
 fn start_daemon_service() -> Result<bool, String> {
-    let vbs_path = std::env::temp_dir().join("nymlite-start-daemon.vbs");
-    std::fs::write(&vbs_path, daemon_start_vbs())
-        .map_err(|e| format!("could not write the elevation launcher: {e}"))?;
-    let mut cmd = std::process::Command::new("wscript.exe");
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    cmd.arg("//B") // batch mode: never pop a Script Host error dialog
-        .arg(&vbs_path)
-        .status()
+    crate::shell::daemon_install::shell_execute_runas("powershell.exe", &daemon_start_args())
         .map_err(|e| format!("could not launch the elevation helper: {e}"))?;
     // ShellExecute gives us no handle: poll for RUNNING (a cancelled
     // UAC simply never reaches it and the poll times out).
@@ -1976,16 +1966,32 @@ async fn execute_command_inner<C: SessionClient>(
 }
 
 /// Classifies a freshly fetched info response against the daemon version
-/// requirement from `vpnd_compat.toml`.
+/// requirement from `vpnd_compat.toml`. Fail-closed: a missing or
+/// unparseable requirement — or an unparseable daemon version — is a
+/// version mismatch, never silently "compatible". (build.rs also refuses
+/// to build without a requirement, so the missing-requirement arm is
+/// defense in depth.) Security-relevant UI claims (lockdown, exit
+/// classes) must not be presented against an unverified daemon.
 fn daemon_state(info: DaemonInfo) -> DaemonState {
     let Some(requirement) = VPND_COMPAT_REQ else {
-        return DaemonState::Ok(info);
+        return DaemonState::NonCompat {
+            requirement: "a known daemon version (compatibility check unavailable)".to_owned(),
+            info,
+        };
     };
     let Ok(req) = semver::VersionReq::parse(requirement) else {
-        return DaemonState::Ok(info);
+        return DaemonState::NonCompat {
+            requirement: format!(
+                "a valid version requirement (baked-in value {requirement:?} is unparseable)"
+            ),
+            info,
+        };
     };
     let Ok(version) = semver::Version::parse(&info.version) else {
-        return DaemonState::Ok(info);
+        return DaemonState::NonCompat {
+            requirement: requirement.to_owned(),
+            info,
+        };
     };
 
     if req.matches(&version) {
@@ -2228,16 +2234,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn autostart_launcher_is_hidden_elevated_sc_start_only() {
-        let vbs = daemon_start_vbs();
-        assert!(vbs.contains("ShellExecute"), "{vbs}");
-        assert!(vbs.contains("\"runas\""), "{vbs}");
-        assert!(vbs.contains(", 0"), "{vbs}"); // hidden window style
-        assert!(vbs.contains("sc.exe start"), "{vbs}");
-        assert!(!vbs.contains("\\\""), "{vbs}"); // VBScript: no \" escaping
-        assert!(vbs.contains(DAEMON_SERVICE_NAME), "{vbs}");
+        let args = daemon_start_args();
+        assert!(args.contains("sc.exe start"), "{args}");
+        assert!(args.contains(DAEMON_SERVICE_NAME), "{args}");
+        // Plain tokens only: nothing quotable for ShellExecute to misparse.
+        assert!(!args.contains('"'), "{args}");
+        assert!(!args.contains('\''), "{args}");
         // Never stop/restart an (about-to-be) running service.
-        assert!(!vbs.contains("stop"), "{vbs}");
-        assert!(!vbs.contains("restart"), "{vbs}");
+        assert!(!args.contains("stop"), "{args}");
+        assert!(!args.contains("restart"), "{args}");
     }
 
     struct FakeEvents {

@@ -4,7 +4,9 @@ target/
 build/
 /android/
 bin/
-.env/
+.env
+.env.*
+!.env.example
 .env.dev/
 .vscode/
 .zed/
@@ -62,6 +64,12 @@ maestro-debug/
 .worktrees/
 
 # Local backups / misc artifacts (never commit: may contain credentials)
+*.pfx
+*.key
+*.pem
+id_rsa*
+id_ed25519*
+*.exe
 *.tar.gz
 *.tgz
 *.zip

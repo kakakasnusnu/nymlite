@@ -31,14 +31,20 @@ fn main() {
 
         match requirement {
             Some(req) if !req.is_empty() => println!("cargo:rustc-env=VPND_COMPAT_REQ={req}"),
-            _ => println!(
-                "cargo:warning=no version requirement found in `{}`; daemon version check disabled",
+            // Fail closed: without a baked-in requirement the client
+            // cannot verify daemon compatibility, and `daemon_state`
+            // treats unknown as incompatible — a build like that would
+            // ship permanently unable to connect. Refuse it instead.
+            _ => panic!(
+                "no version requirement found in `{}`; refusing to build a client \
+                 that cannot check daemon compatibility",
                 compat_file.display()
             ),
         }
     } else {
-        println!(
-            "cargo:warning=failed to read `{}`; daemon version check disabled",
+        panic!(
+            "failed to read `{}`; refusing to build a client that cannot \
+             check daemon compatibility",
             compat_file.display()
         );
     }

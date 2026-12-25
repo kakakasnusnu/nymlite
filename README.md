@@ -4,7 +4,7 @@
 
 A fast, native Windows desktop client for the [Nym](https://nym.com) network — written in Rust with egui, no webview, no embedded browser. NymLite is a lightweight frontend for the official Nym daemon (`nym-vpnd`): it gives you a decluttered Connect screen, an interactive world map for picking entry/exit locations, pinned gateways and favorites, and full control over daemon settings — at a fraction of the resource cost of a Tauri/Electron UI.
 
-> **Requires the Nym daemon.** NymLite provides the interface; the tunnel, account, and networking are handled by Nym's official daemon service (`nym-vpnd`). NymLite bundles the daemon payload (extracted from the official, NYM-signed Nym installer): on first run, if the service is missing, one click verifies every bundled file by SHA-256 plus the daemon's signature and installs just the daemon service — no download, no Nym GUI app, a single UAC prompt. You can also install the daemon yourself from [nym.com/download/windows](https://nym.com/download/windows).
+> **Requires the Nym daemon.** NymLite provides the interface; the tunnel, account, and networking are handled by the `nym-vpnd` daemon service. NymLite bundles a daemon payload built from this repository's `nym-vpn-core` (with NymLite's Lockdown/datacenter-exit patches; ancillary signed files such as the split-tunnel driver are reused from upstream): on first run, if the service is missing, one click verifies every bundled file against the embedded SHA-256 manifest, re-hashes them again inside the elevated installer, and installs just the daemon service — no download and no official Nym GUI app, ever, a single UAC prompt. The daemon only accepts RPCs from the NymLite client installed next to it.
 
 ## Features
 
@@ -23,7 +23,7 @@ A fast, native Windows desktop client for the [Nym](https://nym.com) network —
 
 Grab `NymLite_<version>_x64-setup.exe` from the [Releases](https://github.com/kakakasnusnu/nymlite/releases) page and run it — one elevated setup installs NymLite and (unless you uncheck it) the bundled Nym daemon service, with optional shortcuts. The official Nym GUI app is never installed. Checksums are published alongside (`SHA256SUMS.txt`).
 
-> NymLite is unsigned, so Windows SmartScreen may show a warning on first launch (“More info → Run anyway”). The bundled Nym daemon binaries *are* officially signed by NYM Technologies SA; NymLite re-verifies each file's SHA-256 (embedded manifest) and the daemon signature before installing anything.
+> NymLite is unsigned (no code-signing certificate), so Windows SmartScreen may show a warning on first launch (“More info → Run anyway”). The bundled daemon is built from this repo and is likewise unsigned; its files are reused upstream-signed binaries where applicable (split-tunnel driver, wintun). Before installing anything, NymLite verifies every payload file's SHA-256 against the manifest embedded in the app, and the elevated install re-hashes the staged files before copying them.
 
 ## Build from source
 
@@ -39,7 +39,7 @@ cargo build --release -p nymlite-app
 
 Prerequisites:
 
-- Rust ≥ 1.85 (MSVC toolchain)
+- Rust ≥ 1.97 (MSVC toolchain; `nym-vpn-core`'s workspace declares `rust-version = "1.97"` and the app builds against its path crates)
 - `protoc` on PATH (protobuf codegen for the daemon RPC types)
 - MinGW (`windres`) available for resources — set `$env:WINDRES` if needed
 - Network access on first build (git dependencies of the Nym crates)
@@ -53,7 +53,7 @@ Release builds in CI use short cargo paths (`CARGO_HOME`/`CARGO_TARGET_DIR`) bec
 | `nymlite-desktop/crates/nymlite-app` | The NymLite app (single `NymLite` binary) |
 | `nymlite-desktop/tools/` | Asset generators (flags, world map) |
 | `nym-vpn-core/crates/nym-vpn-lib-types`, `nym-vpn-proto` | Daemon RPC types used by the bridge |
-| `NYMLITE.md` | Upstream Nym documentation kept from the monorepo |
+| `NYMLITE.md` | NymLite fork notes: how this client differs from upstream and what the in-repo core patches change |
 
 ## License
 

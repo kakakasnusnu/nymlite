@@ -1,3 +1,8 @@
+// Copyright 2026 - Nym Technologies SA <contact@nymtech.net>
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::path::{Path, PathBuf};
+
 use nym_windows::process::ProcessCertVerifier;
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio_stream::Stream;
@@ -9,44 +14,83 @@ use crate::{
 
 pub(crate) type Transport = Connector<tokio::net::windows::named_pipe::NamedPipeServer>;
 
-fn verify(
-    stream: &Connector<NamedPipeServer>,
-    nym_certificate_serial_number: &str,
-) -> Result<(), nym_windows::process::Error> {
-    let client_process = ProcessCertVerifier::try_from(&stream.0)?;
-    client_process.verify_certificate_signature(nym_certificate_serial_number)?;
-    Ok(())
+// NymLite patched-daemon authentication (no code-signing certificate):
+//
+// The daemon is installed by an elevated, hash-verifying installer
+// into an admin-writable directory (e.g. %ProgramFiles%\NymLite)
+// alongside the NymLite GUI client. A client is authorized only if its
+// executable is the expected sibling client binary in the daemon's own
+// directory. Anything that can place an executable there already has
+// admin rights, so location pinning is a sound boundary without
+// Authenticode. This REPLACES upstream's certificate-serial check and
+// its "unsigned daemon skips all client verification" fallback: our
+// release builds fail closed — no path match, no RPC access.
+//
+// Debug builds accept an override env var (NYMLITE_ALLOW_ANY_CLIENT=1)
+// so developers can run the daemon from a target directory while the
+// client runs elsewhere; the override is compiled out of release
+// builds (checked via cfg!(debug_assertions) at compile time below).
+
+/// The one client executable name the daemon accepts, expected to sit
+/// next to `nym-vpnd.exe` in the install directory.
+const EXPECTED_CLIENT_EXE: &str = "NymLite.exe";
+
+/// Expected client path: `NymLite.exe` next to this daemon executable.
+fn expected_client_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(|dir| dir.join(EXPECTED_CLIENT_EXE))
 }
 
-// Check the stream is from a binary signed by Nym
-pub(crate) async fn is_authenticated(
-    stream: &mut Transport,
-    auth_material: AuthenticationMaterial,
-) -> Result<(), AuthenticationError> {
-    if let Err(err) = verify(stream, &auth_material.nym_certificate_serial_number) {
-        tracing::debug!("Client certificate verification failed: {err:?}");
-        Err(AuthenticationError::AuthorizationDenied)
-    } else {
+/// Case-insensitive exact-path equality for Windows paths (separator
+/// and `\\?\` prefix differences normalized away). Pure; unit-tested.
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.trim_end_matches('\\').to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+/// Whether `client_exe` is the expected sibling client of this daemon.
+fn client_is_expected(client_exe: &Path) -> bool {
+    expected_client_path().is_some_and(|expected| paths_equal(client_exe, &expected))
+}
+
+fn verify(stream: &Connector<NamedPipeServer>) -> Result<(), nym_windows::process::Error> {
+    let client_process = ProcessCertVerifier::try_from(&stream.0)?;
+    let client_exe = client_process.exe_path()?;
+    if client_is_expected(&client_exe) {
         Ok(())
+    } else {
+        tracing::debug!(
+            "Client location check failed: {} is not the expected sibling client",
+            client_exe.display()
+        );
+        Err(nym_windows::process::Error::ClientLocationMismatch)
     }
 }
 
-fn skip_authentication_checks(nym_certificate_serial_number: &str) -> bool {
-    let proc = nym_windows::process::ProcessCertVerifier {
-        pid: std::process::id(),
-    };
-    // if windows daemon process was signed, we expect the clients to be too
-    if let Err(err) = proc.verify_certificate_signature(nym_certificate_serial_number) {
-        tracing::debug!(
-            "Own certificate signature verification failed: {err:?}, skipping client verification"
-        );
-        true
+// The client must be our own signed-by-location GUI binary residing
+// next to the daemon (see module comment). The upstream
+// certificate-serial material is accepted for API compatibility and
+// ignored.
+pub(crate) async fn is_authenticated(
+    stream: &mut Transport,
+    _auth_material: AuthenticationMaterial,
+) -> Result<(), AuthenticationError> {
+    if cfg!(debug_assertions)
+        && std::env::var_os("NYMLITE_ALLOW_ANY_CLIENT").is_some_and(|v| v == "1")
+    {
+        return Ok(());
+    }
+    if let Err(err) = verify(stream) {
+        tracing::debug!("Client location verification failed: {err:?}");
+        Err(AuthenticationError::AuthorizationDenied)
     } else {
-        tracing::debug!(
-            "Own binary with PID {} is signed, verifying client",
-            proc.pid
-        );
-        false
+        Ok(())
     }
 }
 
@@ -55,13 +99,9 @@ pub(crate) fn incoming(
     auth_material: AuthenticationMaterial,
 ) -> std::io::Result<impl Stream<Item = std::io::Result<Transport>>> {
     let listener = Box::pin(named_pipe.incoming()?);
-    let auth_material = if skip_authentication_checks(&auth_material.nym_certificate_serial_number)
-    {
-        None
-    } else {
-        Some(auth_material)
-    };
-    let auth_layer = AuthenticationLayer::new(listener, auth_material);
+    // Fail closed: authentication is always on for the patched daemon,
+    // regardless of how this binary itself is signed.
+    let auth_layer = AuthenticationLayer::new(listener, Some(auth_material));
     Ok(auth_layer.stream())
 }
 
@@ -70,10 +110,37 @@ mod tests {
     use super::*;
 
     #[test]
-    // Test builds are not signed and are authorized
-    fn unsigned_build_authorized() {
-        assert!(skip_authentication_checks(
-            "4ec9356d8c87f9cf3ccf60e7bdad022f"
+    fn sibling_client_path_matches_case_insensitively() {
+        assert!(paths_equal(
+            Path::new(r"C:\Program Files\NymLite\NymLite.exe"),
+            Path::new(r"c:\program files\nymlite\nymlite.exe"),
+        ));
+        assert!(paths_equal(
+            Path::new(r"C:\Program Files\NymLite\NymLite.exe"),
+            Path::new(r"\\?\C:\Program Files\NymLite\NymLite.exe"),
+        ));
+    }
+
+    #[test]
+    fn other_paths_do_not_match() {
+        let expected = Path::new(r"C:\Program Files\NymLite\NymLite.exe");
+        // Different directory (e.g. a user-writable copy) is rejected.
+        assert!(!paths_equal(
+            Path::new(r"C:\Users\mallory\Downloads\NymLite.exe"),
+            expected,
+        ));
+        // The daemon itself, and lookalikes, are not the client.
+        assert!(!paths_equal(
+            Path::new(r"C:\Program Files\NymLite\nym-vpnd.exe"),
+            expected,
+        ));
+        assert!(!paths_equal(
+            Path::new(r"C:\Program Files\NymLite\NymLite2.exe"),
+            expected,
+        ));
+        assert!(!paths_equal(
+            Path::new(r"C:\Program Files\NymLite\sub\NymLite.exe"),
+            expected,
         ));
     }
 }
