@@ -118,7 +118,9 @@ truncated by the shell wrapper (this bit once).
 4. External links: https-only, no shell interpolation, hex/octal host labels
    rejected. Registry: HKCU only. No secrets in logs.
 5. Renderer stays eframe/egui glow — do NOT switch to wgpu.
-6. Never stop/restart the nym-vpnd service; never touch `C:\Program Files\NymLite`.
+6. Agent-operator rule: never stop/restart the nym-vpnd service by hand and
+   never modify files under `%ProgramFiles%\NymLite` outside the app's own
+   installer flows (this constrains verification agents, not end users).
    Exception (owner-authorized): the bridge may *start*
    `nym-vpnd` once at launch when the pipe is unreachable before ever
    connecting (elevated `sc start` via UAC; never on AuthDenied/mid-session

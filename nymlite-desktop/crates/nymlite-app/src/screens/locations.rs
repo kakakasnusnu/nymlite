@@ -742,24 +742,21 @@ pub fn handle_command_result(
         .as_ref()
         .is_some_and(|pending| pending.id == id)
     {
-        let pending = app
-            .locations_ui
-            .pending_class
-            .take()
-            .expect("pending class checked above");
-        if let Err(err) = result {
-            if !config_superseded(app, pending.config_revision) {
-                if let Some(config) = app.config.as_mut() {
-                    config.residential_exit = pending.prev_residential;
-                    config.datacenter_exit = pending.prev_datacenter;
+        if let Some(pending) = app.locations_ui.pending_class.take() {
+            if let Err(err) = result {
+                if !config_superseded(app, pending.config_revision) {
+                    if let Some(config) = app.config.as_mut() {
+                        config.residential_exit = pending.prev_residential;
+                        config.datacenter_exit = pending.prev_datacenter;
+                    }
+                    app.exit_class_pref = pending.prev_pref;
+                    app.persist_exit_class_pref();
                 }
-                app.exit_class_pref = pending.prev_pref;
-                app.persist_exit_class_pref();
+                let text = crate::app::friendly_error(command, err);
+                app.push_notice(NoticeKind::Danger, text);
             }
-            let text = crate::app::friendly_error(command, err);
-            app.push_notice(NoticeKind::Danger, text);
+            handled = true;
         }
-        handled = true;
     }
 
     let is_apply = app
@@ -773,31 +770,28 @@ pub fn handle_command_result(
         let mut finished: Option<PendingApply> = None;
         let mut bridge_down = false;
         {
-            let pending = app
-                .locations_ui
-                .pending_apply
-                .as_mut()
-                .expect("pending apply checked above");
-            match result {
-                Ok(_) => {
-                    match pending.in_flight {
-                        ApplyCommand::SetEntryPoint(_) | ApplyCommand::SetExitPoint(_) => {
-                            pending.node_committed = true;
+            if let Some(pending) = app.locations_ui.pending_apply.as_mut() {
+                match result {
+                    Ok(_) => {
+                        match pending.in_flight {
+                            ApplyCommand::SetEntryPoint(_) | ApplyCommand::SetExitPoint(_) => {
+                                pending.node_committed = true;
+                            }
+                            ApplyCommand::SetExitClass(_) => {
+                                pending.class_committed = true;
+                            }
                         }
-                        ApplyCommand::SetExitClass(_) => {
-                            pending.class_committed = true;
+                        if let Some(next) = pending.remaining.pop_front() {
+                            follow_up = Some(next);
+                        } else {
+                            complete = true;
                         }
                     }
-                    if let Some(next) = pending.remaining.pop_front() {
-                        follow_up = Some(next);
-                    } else {
+                    Err(err) => {
+                        pending.remaining.clear();
+                        pending.error = Some(crate::app::friendly_error(command, err));
                         complete = true;
                     }
-                }
-                Err(err) => {
-                    pending.remaining.clear();
-                    pending.error = Some(crate::app::friendly_error(command, err));
-                    complete = true;
                 }
             }
         }
@@ -818,18 +812,15 @@ pub fn handle_command_result(
                     }
                 }
                 None => {
-                    let mut pending = app
-                        .locations_ui
-                        .pending_apply
-                        .take()
-                        .expect("pending apply exists when follow-up send fails");
-                    pending.remaining.clear();
-                    pending.error = Some(crate::app::friendly_error(
-                        "Set location",
-                        "Bridge unavailable",
-                    ));
+                    if let Some(mut pending) = app.locations_ui.pending_apply.take() {
+                        pending.remaining.clear();
+                        pending.error = Some(crate::app::friendly_error(
+                            "Set location",
+                            "Bridge unavailable",
+                        ));
+                        finished = Some(pending);
+                    }
                     bridge_down = true;
-                    finished = Some(pending);
                 }
             }
         }

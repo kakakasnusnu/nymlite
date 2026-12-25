@@ -64,6 +64,17 @@ is on, clearnet is reachable until the service restarts
 (restart-on-failure is registered). Lockdown covers tunnel/config
 failures, not daemon-process death.
 
+## Maintainer model
+
+This is a single-maintainer project. `main` is protected by
+required CI checks (`test`, `core-test`, `secrets`) with no
+force-push or deletion, but with zero required approvals and
+admin bypass retained — with one maintainer there is no second
+identity to approve PRs, so the protection is a tripwire against
+accidents and CI bypass, not against a compromised maintainer
+account. Release tags are likewise cut by the maintainer via the
+`nymlite-release` workflow.
+
 ## Scope notes
 
 - The recovery phrase (mnemonic) is handled with zeroization and

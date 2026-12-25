@@ -49,6 +49,14 @@ RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0662
 ## Desktop lockfile
 
 The desktop workspace (`nymlite-desktop`) is this fork's own code.
-Its audit output is part of the same advisory job; anything beyond
-unmaintained notices there should be fixed promptly or waived
-above — there is no upstream excuse for the app's own lockfile.
+
+- **RUSTSEC-2026-0192 (`ttf-parser` 0.25.1, unmaintained): WAIVED
+  2026-12-25.** Transitive via egui/epaint font handling; the
+  advisory is "unmaintained", not a vulnerability, and states no
+  fixed upgrade is available. Revisit when egui bumps its
+  ttf-parser dependency; a future *vulnerability* advisory in this
+  crate reopens it immediately.
+
+Anything beyond unmaintained notices in the desktop lockfile
+should be fixed promptly or waived here with a reachability note —
+there is no upstream excuse for the app's own lockfile.

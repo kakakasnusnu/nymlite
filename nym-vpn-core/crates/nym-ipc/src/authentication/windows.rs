@@ -140,12 +140,142 @@ fn client_is_expected_for_in(
             .any(|expected| paths_equal(client_exe, expected))
 }
 
+/// Well-known SID encodings (revision 1, little-endian
+/// subauthorities) for Everyone, Authenticated Users and Builtin
+/// Users — the broad principals that must never hold write access
+/// to the daemon directory.
+const SID_EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+const SID_AUTHENTICATED_USERS: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
+const SID_BUILTIN_USERS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0];
+
+/// Write bits in an access mask: FILE_WRITE_DATA | FILE_ADD_FILE |
+/// GENERIC_WRITE | GENERIC_ALL | WRITE_DAC.
+const BROAD_WRITE_MASK: u32 = 0x0002 | 0x0004 | 0x4000_0000 | 0x1000_0000 | 0x0004_0000;
+
+/// Pure classifier: an ACCESS_ALLOWED ACE (type 0) granting write to
+/// Everyone / Authenticated Users / Builtin Users counts as a broad
+/// write grant on the daemon directory. Unit-tested.
+fn ace_is_broad_write(sid: &[u8], mask: u32, ace_type: u8) -> bool {
+    ace_type == 0
+        && mask & BROAD_WRITE_MASK != 0
+        && (sid == SID_EVERYONE || sid == SID_AUTHENTICATED_USERS || sid == SID_BUILTIN_USERS)
+}
+
+/// Whether the daemon directory's DACL grants write to any broad
+/// principal (Everyone/Users). Defense in depth on top of the
+/// %ProgramFiles% prefix check: a lax-ACL subdirectory someone else
+/// created under Program Files must not qualify. Fail-closed: any
+/// API error or unreadable ACL rejects.
+fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE, HLOCAL},
+        Security::{
+            ACL,
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, GetAce,
+        },
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        },
+    };
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        match CreateFileW(
+            windows::core::PCWSTR::from_raw(wide.as_ptr()),
+            0x8000_0000, // GENERIC_READ
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(_) => return false,
+        }
+    };
+    let result = unsafe {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut owner = windows::Win32::Security::PSID(std::ptr::null_mut());
+        let mut group = windows::Win32::Security::PSID(std::ptr::null_mut());
+        let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR(std::ptr::null_mut());
+        let status = GetSecurityInfo(
+            HANDLE(handle.0),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            Some(&raw mut owner),
+            Some(&raw mut group),
+            Some(&mut dacl),
+            None,
+            Some(&raw mut sd),
+        );
+        let mut broad_write = status.is_err() || dacl.is_null();
+        if status.is_ok() && !dacl.is_null() {
+            // Iterate ACEs: header is AceType(u8), AceFlags(u8),
+            // AceSize(u16); allowed ACEs follow with AccessMask(u32)
+            // then the SID.
+            let acl_count = (*dacl).AceCount;
+            for i in 0..u32::from(acl_count) {
+                let mut ace: *mut std::ffi::c_void = std::ptr::null_mut();
+                if GetAce(dacl, i, &mut ace).is_err() || ace.is_null() {
+                    broad_write = true;
+                    break;
+                }
+                let base = ace as *const u8;
+                let ace_type = *base;
+                let ace_size = u16::from_ne_bytes([*base.add(2), *base.add(3)]) as usize;
+                if ace_type == 0 && ace_size >= 8 {
+                    let mask = u32::from_ne_bytes([
+                        *base.add(4),
+                        *base.add(5),
+                        *base.add(6),
+                        *base.add(7),
+                    ]);
+                    let sid_len = {
+                        let count = (*base.add(9)) as usize;
+                        8 + 4 * count
+                    };
+                    if ace_size >= 8 + sid_len {
+                        let sid = std::slice::from_raw_parts(base.add(8), sid_len);
+                        if ace_is_broad_write(sid, mask, ace_type) {
+                            broad_write = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for ptr in [owner.0, group.0, sd.0] {
+            if !ptr.is_null() {
+                let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(ptr)));
+            }
+        }
+        !broad_write
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
 /// Whether `client_exe` is the expected sibling client of the daemon
 /// at `daemon_exe` (using this process's Program Files candidates).
+/// The daemon path is canonicalized first (junctions/symlinks
+/// resolved) and its directory DACL must not grant broad write.
 fn client_is_expected_for(daemon_exe: &Path, client_exe: &Path) -> bool {
+    let resolved = std::fs::canonicalize(daemon_exe).unwrap_or_else(|_| daemon_exe.to_path_buf());
+    let Some(dir) = resolved.parent() else {
+        return false;
+    };
+    if !daemon_dir_acl_is_admin_only(dir) {
+        return false;
+    }
     let candidates = program_files_candidates();
     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    client_is_expected_for_in(daemon_exe, client_exe, &refs)
+    client_is_expected_for_in(&resolved, client_exe, &refs)
 }
 
 /// Whether `client_exe` is the expected sibling client of this daemon.
@@ -221,26 +351,34 @@ mod tests {
     #[test]
     fn sibling_client_of_daemon_matches_explicitly() {
         let daemon = Path::new(r"C:\Program Files\NymLite\nym-vpnd.exe");
-        assert!(client_is_expected_for(
+        assert!(client_is_expected_for_in(
             daemon,
             Path::new(r"C:\Program Files\NymLite\NymLite.exe"),
+            &["C:\\Program Files"],
         ));
-        assert!(!client_is_expected_for(
+        assert!(!client_is_expected_for_in(
             daemon,
             Path::new(r"C:\Users\mallory\Downloads\NymLite.exe"),
+            &["C:\\Program Files"],
         ));
         // Our own CLI is accepted only as a sibling in the install
         // dir (shipped in the payload for lockdown recovery)...
-        assert!(client_is_expected_for(
+        assert!(client_is_expected_for_in(
             daemon,
             Path::new(r"C:\Program Files\NymLite\nym-vpnc.exe"),
+            &["C:\\Program Files"],
         ));
         // ...but the same CLI from anywhere else is rejected.
-        assert!(!client_is_expected_for(
+        assert!(!client_is_expected_for_in(
             daemon,
             Path::new(r"C:\Users\mallory\Downloads\nym-vpnc.exe"),
+            &["C:\\Program Files"],
         ));
-        assert!(!client_is_expected_for(daemon, Path::new("nym-vpnd.exe")));
+        assert!(!client_is_expected_for_in(
+            daemon,
+            Path::new("nym-vpnd.exe"),
+            &["C:\\Program Files"]
+        ));
     }
 
     #[test]
@@ -275,6 +413,23 @@ mod tests {
             Path::new(r"C:\Users\mallory\NymLite.exe"),
             &pf,
         ));
+    }
+
+    #[test]
+    fn broad_write_ace_classification() {
+        // Everyone + GENERIC_WRITE (allowed ACE) is broad write.
+        assert!(ace_is_broad_write(&SID_EVERYONE, 0x4000_0000, 0));
+        // Builtin Users + FILE_WRITE_DATA.
+        assert!(ace_is_broad_write(&SID_BUILTIN_USERS, 0x0002, 0));
+        // Authenticated Users + GENERIC_ALL.
+        assert!(ace_is_broad_write(&SID_AUTHENTICATED_USERS, 0x1000_0000, 0));
+        // Read-only grant to Everyone is fine.
+        assert!(!ace_is_broad_write(&SID_EVERYONE, 0x8000_0000, 0));
+        // Deny ACE (type 1) does not grant anything.
+        assert!(!ace_is_broad_write(&SID_EVERYONE, 0x4000_0000, 1));
+        // SYSTEM (S-1-5-18) write is not broad.
+        let system: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        assert!(!ace_is_broad_write(&system, 0x1000_0000, 0));
     }
 
     #[test]

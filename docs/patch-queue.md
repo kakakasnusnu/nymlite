@@ -19,7 +19,7 @@ files upstream touches most.
 | `1cc0cdf91` | IPC path normalization in auth (`.`/`..` segments), exit-class-only settings push without reconnect | `nym-ipc/src/authentication/windows.rs`, `nym-vpn-lib/src/tunnel_state_machine/` |
 | `cd401b6f1` | Ship `nym-vpnc.exe` in payload; daemon also accepts the sibling CLI (lockdown recovery path) | `nym-ipc/src/authentication/windows.rs`, `nymlite-desktop/tools/daemon/` |
 | `594e72318` | Lockdown fail-closed when applying the blocked firewall policy fails (strict empty-endpoint retry; networking stays disallowed on persistent failure) | `nym-vpn-lib/src/tunnel_state_machine/states/error_state.rs` |
-| `next` | Daemon refuses clients unless its own directory is under `%ProgramFiles%` (daemon-enforced admin location, not just installer) | `nym-ipc/src/authentication/windows.rs` |
+| `6ce39fa88` | Daemon refuses clients unless its own directory is under `%ProgramFiles%` (daemon-enforced admin location, not just installer) | `nym-ipc/src/authentication/windows.rs` |
 
 Notes for rebases:
 
