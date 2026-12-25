@@ -7,7 +7,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub fn hwnd_from_frame(frame: &eframe::Frame) -> Option<isize> {
     let handle = frame.window_handle().ok()?;
     match handle.as_raw() {
-        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as isize),
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
         _ => None,
     }
 }

@@ -55,9 +55,7 @@ pub fn validate_https_url(raw: &str) -> Result<&str, UrlError> {
     if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
         return Err(UrlError::MissingHost);
     }
-    let authority_end = rest
-        .find(|ch| matches!(ch, '/' | '?' | '#'))
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() {
         return Err(UrlError::MissingHost);

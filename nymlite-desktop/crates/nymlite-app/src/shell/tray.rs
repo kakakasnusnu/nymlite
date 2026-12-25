@@ -534,7 +534,7 @@ fn rgba_to_hicon(width: u32, height: u32, rgba: Vec<u8>) -> Result<HICON, String
     }
     let mut and_mask = Vec::with_capacity(pixel_count);
     let mut bgra = rgba;
-    for pixel in bgra.chunks_exact_mut(4) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
         and_mask.push(pixel[3].wrapping_sub(u8::MAX));
         pixel.swap(0, 2);
     }

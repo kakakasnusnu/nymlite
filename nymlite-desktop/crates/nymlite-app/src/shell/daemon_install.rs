@@ -260,12 +260,12 @@ fn sha256_file(path: &std::path::Path) -> Result<String, String> {
 fn download_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir());
+        .unwrap_or_else(std::env::temp_dir);
     base.join("NymLite").join("downloads")
 }
 
 /// Locates Windows' built-in `tar.exe` (bsdtar, ships with Windows
-/// 10+), used to unpack the bundled payload zip — no external
+/// 10+), used to unpack the bundled payload zip â€” no external
 /// extractor dependency.
 pub fn find_tar() -> Option<PathBuf> {
     let root = std::env::var_os("SystemRoot")
@@ -282,6 +282,20 @@ fn extract_payload_zip(
     tar: &std::path::Path,
     out_dir: &std::path::Path,
 ) -> Result<(), String> {
+    // Validate the archive's entry list before extracting anything:
+    // only bare `DAEMON_FILES` filenames are ever expected.
+    let listing = quiet_command(tar)
+        .args(["-tf"])
+        .arg(zip)
+        .output()
+        .map_err(|e| format!("could not list bundled payload with tar.exe: {e}"))?;
+    if !listing.status.success() {
+        return Err(format!(
+            "tar.exe could not list the bundled payload (exit {})",
+            listing.status
+        ));
+    }
+    validate_zip_entries(&String::from_utf8_lossy(&listing.stdout))?;
     if out_dir.exists() {
         std::fs::remove_dir_all(out_dir)
             .map_err(|e| format!("could not clear staging folder: {e}"))?;
@@ -344,8 +358,15 @@ pub fn prepare_bundled(send: std::sync::mpsc::Sender<DaemonInstallEvent>) {
         fail("Windows tar.exe was not found; cannot unpack the bundled daemon payload.".to_owned());
         return;
     };
-    progress("Preparing the bundled daemon payload…");
-    let dir = download_dir().join("bundled");
+    progress("Preparing the bundled daemon payloadâ€¦");
+    // Per-run randomized staging dir: a fixed path would let another
+    // same-user process pre-plant symlinks/junctions for
+    // `remove_dir_all`/extract to follow.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = download_dir().join(format!("bundled-{}-{nonce}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fail(format!("Could not create the staging folder: {e}"));
         return;
@@ -360,7 +381,7 @@ pub fn prepare_bundled(send: std::sync::mpsc::Sender<DaemonInstallEvent>) {
         fail(e);
         return;
     }
-    progress("Verifying bundled daemon payload…");
+    progress("Verifying bundled daemon payloadâ€¦");
     if let Err(e) = verify_payload_manifest(&payload_dir, BUNDLED_PAYLOAD_SHA256SUMS) {
         fail(e);
         return;
@@ -558,22 +579,52 @@ fn ps_encoded_command(script: &str) -> String {
 }
 
 /// PowerShell hashtable literal of expected SHA-256 hashes for the
-/// staged daemon payload, computed by this process from the files it
-/// just verified/extracted. Embedded in the elevated script so the
-/// elevated run re-hashes every staged file and aborts on any change
-/// (the staging directory itself remains user-writable).
-fn expected_hashes_lit(staging: &std::path::Path) -> Result<String, String> {
+/// daemon payload, taken from the embedded manifest
+/// (`BUNDLED_PAYLOAD_SHA256SUMS`, anchored in this binary at build
+/// time and verified against the extracted payload in
+/// `prepare_bundled`). Embedded in the elevated script so the
+/// elevated run re-hashes every staged file against these trusted
+/// values and aborts on any change. Never hash the staged files
+/// themselves to build this table: staging is user-writable, so
+/// staged-file hashes would be self-referential (a swap before this
+/// point would get its own hashes trusted).
+fn expected_hashes_lit() -> Result<String, String> {
     let mut entries = Vec::with_capacity(DAEMON_FILES.len());
     for name in DAEMON_FILES {
-        let hash = sha256_file(&staging.join(name))
-            .map_err(|e| format!("could not hash staged payload file {name}: {e}"))?;
+        let hash = find_checksum(BUNDLED_PAYLOAD_SHA256SUMS, name)
+            .ok_or_else(|| format!("bundled manifest has no entry for {name}"))?;
         entries.push(format!("'{name}'='{hash}'"));
     }
     Ok(format!("@{{{}}}", entries.join(",")))
 }
 
+/// Validates a `tar -tf` listing of the bundled payload zip: every
+/// entry must be a bare filename in `DAEMON_FILES` â€” no directories,
+/// absolute paths, `..` traversal, drive-colon or alternate-stream
+/// syntax. Rejects the whole archive on the first bad entry. Pure
+/// and unit-tested.
+fn validate_zip_entries(listing: &str) -> Result<(), String> {
+    for raw in listing.lines() {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let name = entry.strip_prefix("./").unwrap_or(entry);
+        if name.ends_with('/')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains(':')
+            || name == ".."
+            || !DAEMON_FILES.contains(&name)
+        {
+            return Err(format!("unexpected entry in bundled payload zip: {entry}"));
+        }
+    }
+    Ok(())
+}
+
 /// Runs `program` elevated (`runas`, hidden) via ShellExecuteW, with
-/// the arguments carried in-process — no launcher file on disk for a
+/// the arguments carried in-process â€” no launcher file on disk for a
 /// same-user process to tamper with. `SW_HIDE` (0) keeps it invisible.
 #[cfg(windows)]
 pub fn shell_execute_runas(program: &str, args: &str) -> Result<(), String> {
@@ -647,11 +698,12 @@ pub fn install_daemon_only(
         .map(|f| format!("'{f}'"))
         .collect::<Vec<_>>()
         .join(",");
-    // Hash the staged payload now (post-verification) and embed the
-    // hashes in the elevated script: the elevated run re-hashes every
-    // file and refuses to copy anything that changed in the staging
-    // directory after verification (user-writable TOCTOU window).
-    let expected_lit = match expected_hashes_lit(&staging) {
+    // Embed the trusted manifest hashes (anchored in this binary,
+    // not hashes of the staged files) in the elevated script: the
+    // elevated run re-hashes every file before copying, and again
+    // immediately before each individual copy, refusing anything
+    // that changed in the user-writable staging directory.
+    let expected_lit = match expected_hashes_lit() {
         Ok(lit) => lit,
         Err(e) => {
             fail(e);
@@ -687,7 +739,10 @@ pub fn install_daemon_only(
            sc.exe delete nym-vpnd | Out-Null\n\
            for ($i=0; $i -lt 15; $i++) {{ $q = sc.exe query nym-vpnd 2>$null | Out-String; if ($q -match '1060') {{ break }}; Start-Sleep -Seconds 2 }}\n\
            foreach ($f in @({files_lit})) {{\n\
-             $copied=$false\n\
+              $stageFile = Join-Path '{stage_lit}' $f\n\
+              $actual = (Get-FileHash -LiteralPath $stageFile -Algorithm SHA256).Hash.ToLower()\n\
+              if ($actual -ne $expected[$f]) {{ throw \"staged payload verification failed immediately before copy: $f\" }}\n\
+              $copied=$false\n\
              for ($i=0; $i -lt 12; $i++) {{ try {{ Copy-Item \"{stage_lit}\\$f\" \"$dst\\$f\" -Force; $copied=$true; break }} catch {{ Start-Sleep -Milliseconds 500 }} }}\n\
              if (-not $copied) {{ throw \"could not copy payload file (in use?): $f\" }}\n\
            }}\n\
@@ -721,7 +776,7 @@ pub fn install_daemon_only(
         log_lit = lit(&download_dir().join("daemon-install.log").to_string_lossy()),
         expected_lit = expected_lit,
     );
-    // The elevated script is carried in-process as -EncodedCommand —
+    // The elevated script is carried in-process as -EncodedCommand â€”
     // never written to a user-writable .ps1/.vbs file a same-user
     // process could swap between verification and the UAC run. The
     // script itself re-hashes the staged payload (hashes embedded
@@ -730,7 +785,7 @@ pub fn install_daemon_only(
     let _ = std::fs::remove_file(&marker);
     let _ = std::fs::remove_file(&fail_marker);
     // Already elevated (the NSIS `--install-daemon` case): run inline
-    // and capture the outcome — no second UAC, no blind marker poll.
+    // and capture the outcome â€” no second UAC, no blind marker poll.
     if process_is_elevated() {
         match quiet_command("powershell.exe")
             .args([
@@ -854,6 +909,68 @@ mod tests {
                 "manifest missing entry for {name}"
             );
         }
+    }
+
+    #[test]
+    fn zip_entry_listing_validation() {
+        assert!(validate_zip_entries("nym-vpnd.exe\nwintun.dll\n").is_ok());
+        assert!(validate_zip_entries("./nym-vpnd.exe\n").is_ok());
+        assert!(validate_zip_entries("").is_ok());
+        // Traversal, absolute, nested, drive-relative, unknown, dir entries.
+        for bad in [
+            "../evil.exe\n",
+            "sub/nym-vpnd.exe\n",
+            "C:\\nym-vpnd.exe\n",
+            "C:nym-vpnd.exe\n",
+            "NymVPN.exe\n",
+            "nym-vpnd.exe/\n",
+            "nym-vpnd.exe:stream\n",
+        ] {
+            assert!(validate_zip_entries(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn expected_hashes_come_from_embedded_manifest() {
+        // The elevated script must be anchored to the build-time
+        // manifest, never to hashes of (user-writable) staged files.
+        let lit = expected_hashes_lit().expect("manifest hashes");
+        for name in DAEMON_FILES {
+            let hash = find_checksum(BUNDLED_PAYLOAD_SHA256SUMS, name).expect("entry");
+            assert!(
+                lit.contains(&format!("'{name}'='{hash}'")),
+                "missing {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_zip_contents_match_manifest() {
+        // Extract the actual checked-in zip and verify every file
+        // hashes to its manifest entry (presence-only checks miss
+        // a stale/mismatched zip).
+        let Some(bytes) = BUNDLED_PAYLOAD else {
+            panic!("daemon-payload.zip must be present");
+        };
+        let Some(tar) = find_tar() else {
+            panic!("tar.exe not found; cannot verify bundled zip");
+        };
+        let root = std::env::temp_dir().join(format!(
+            "nymlite-zip-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let zip_path = root.join("daemon-payload.zip");
+        std::fs::write(&zip_path, bytes).expect("write zip");
+        let out_dir = root.join("payload");
+        let result = extract_payload_zip(&zip_path, &tar, &out_dir)
+            .and_then(|()| verify_payload_manifest(&out_dir, BUNDLED_PAYLOAD_SHA256SUMS));
+        let _ = std::fs::remove_dir_all(&root);
+        result.expect("bundled zip contents must match embedded manifest");
     }
 
     #[test]

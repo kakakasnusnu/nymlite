@@ -196,7 +196,7 @@ impl VpnServiceConfigManager {
         }
     }
 
-    pub async fn set_residential_exit(&mut self, residential_only: bool) {
+    pub async fn set_residential_exit(&mut self, residential_only: bool) -> bool {
         let mut changed = false;
         if self.config.residential_exit != residential_only {
             self.config.residential_exit = residential_only;
@@ -210,11 +210,12 @@ impl VpnServiceConfigManager {
         if changed {
             self.save_config_and_send_event().await;
         }
+        changed
     }
 
     /// NymLite fork: restrict auto-selected exits to gateways whose ASN is explicitly
     /// non-residential (hosting / datacenter). Setting this clears `residential_exit`.
-    pub async fn set_datacenter_exit(&mut self, datacenter_only: bool) {
+    pub async fn set_datacenter_exit(&mut self, datacenter_only: bool) -> bool {
         let mut changed = false;
         if self.config.datacenter_exit != datacenter_only {
             self.config.datacenter_exit = datacenter_only;
@@ -227,6 +228,7 @@ impl VpnServiceConfigManager {
         if changed {
             self.save_config_and_send_event().await;
         }
+        changed
     }
 
     pub async fn set_auto_connect(&mut self, auto_connect: bool) -> bool {

@@ -18,6 +18,7 @@ updates:
         patterns:
           - "*"
         update-types:
+          - "minor"
           - "patch"
   # The daemon core. Monthly and capped: many deps are pinned to a
   # moving upstream git branch, so updates need human review.
@@ -33,4 +34,5 @@ updates:
         patterns:
           - "*"
         update-types:
+          - "minor"
           - "patch"

@@ -123,7 +123,7 @@ pub fn refresh_exit_candidates(gateways: &[Gateway], pref: ExitClass) -> Vec<Str
             continue;
         };
         let code = code.to_ascii_uppercase();
-        if !codes.iter().any(|existing| *existing == code) {
+        if !codes.contains(&code) {
             codes.push(code);
         }
     }

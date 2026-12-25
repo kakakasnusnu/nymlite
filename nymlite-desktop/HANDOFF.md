@@ -138,21 +138,24 @@ truncated by the shell wrapper (this bit once).
   raw-text leaks) so daemon rewordings keep their specific friendly message.
 - Commit identity scrubbed to `kakakasnusnu
   <kakakasnusnu@users.noreply.github.com>` across all history (tree unchanged);
-  stale Dependabot branches and wave worktrees removed; repo remains private.
+  stale Dependabot branches and wave worktrees removed locally. (Historical
+  note: the repo is now public as a fork; inherited upstream branches/tags
+  on the remote are tracked in the hardening plan, Phase 5.)
 - Locations view mode, exit-class pref, and client region marks persist in
   `locations-prefs.ini` (`view_mode=`/`exit_class=`/`region_mark=` lines;
   each writer preserves the others' lines).
 - Post-ship backlog: WM_DPICHANGED window-proc subclass (mixed-DPI late
   rescale), disk persistence for shell-state beyond geometry,
-  uniffi pre-first-poll zeroization window, `connect_client` RPC timeout,
+  uniffi pre-first-poll zeroization window,
   refresh watchdog margin, keyboard/AccessKit.
+  (`connect_client` RPC timeout: done in the hardening pass.)
 
 ## Owner verification model
 
 The owner granted full self-verification (scripted input + screenshots) for
 the Connect parity / Locations / polish rounds; all were verified against the
 legacy build at 1600×1000 (Connect drag+wheel: 0 differing map pixels;
-Locations wheel: identical 400%, double-click 180%). Current build (241 tests): `%CARGO_TARGET_DIR%\release\NymLite.exe`
+Locations wheel: identical 400%, double-click 180%). Current build: `%CARGO_TARGET_DIR%\release\NymLite.exe`
 (main checkout `CARGO_TARGET_DIR`); release asset is the NSIS installer
 `NymLite_<version>_x64-setup.exe` (see `installer/NymLite.nsi`), which
 installs the app plus the bundled `nym-vpnd` daemon service only — the

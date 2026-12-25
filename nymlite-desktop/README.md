@@ -1,8 +1,8 @@
 # NymLite native desktop shell
 
-Rust + egui rewrite of the NymLite desktop client. This workspace is separate
-from the legacy Tauri app in `../nym-vpn-app`, which stays runnable (untouched)
-until the owner's manual sign-off.
+Rust + egui rewrite of the NymLite desktop client. The legacy Tauri app
+(`../nym-vpn-app`) was retired after owner sign-off and deleted from this
+repo; see "Legacy retirement" below.
 
 **Status: Cutover-ready — Phases 0–5 complete plus pre-cutover polish (Wave 4
 step 2) and Wave 5.** The native shell now builds as **`NymLite.exe`** (owner
@@ -12,7 +12,8 @@ decision; the Cargo package/lib target stays `nymlite-app`), with all Phases
 worktree: **187/187 unit tests green** at that gate; the current main-checkout
 gate (Connect parity + polish + daemon auto-start + declutter/connect-progress
 rounds, see below) is
-**256/256 unit tests green**, `cargo fmt --check` clean, release build
+**all unit tests green** (count varies as tests are added; CI is the source
+of truth), `cargo fmt --check` clean, release build
 produces `%CARGO_TARGET_DIR%\release\NymLite.exe`. Earlier cutover gate: release
 build `%CARGO_TARGET_DIR%\release\NymLite.exe` (8,911,872 bytes at the
 cutover review-fix commit), and both
@@ -1147,8 +1148,8 @@ Executed after the owner's sign-off and a mechanical verification pass:
 
 Phases 0–5 and the pre-cutover polish round are complete; the native shell is
 cutover-ready as `NymLite.exe` and the performance sign-off static checks pass.
-Remaining: the owner's manual runtime/rename checks above and sign-off before
-executing the legacy retirement plan. Locations persistence now covers
-collapsed regions, favorite gateways and the 24h exit-rotation history in
-`%APPDATA%/NymLite/locations-prefs.ini` (see the Locations rounds above);
-view mode / client region marks remain session-only.
+Remaining: the owner's manual runtime/rename checks above. (The legacy
+retirement itself is complete — see "Legacy retirement" above.) Locations
+persistence covers collapsed regions, favorite gateways, the 24h
+exit-rotation history, view mode and client region marks in
+`%APPDATA%/NymLite/locations-prefs.ini` (see the Locations rounds above).

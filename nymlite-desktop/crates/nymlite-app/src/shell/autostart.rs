@@ -94,14 +94,14 @@ pub fn match_launch_entry_with(
     if commands_match(&stored, &launch_command(exe)) {
         return Ok(LaunchEntryMatch::CurrentExe);
     }
-    if let Some((alias, is_future)) = cutover_alias_path(exe) {
-        if commands_match(&stored, &launch_command(&alias)) {
-            return Ok(if is_future {
-                LaunchEntryMatch::FutureNymLiteExe
-            } else {
-                LaunchEntryMatch::LegacyNymLiteDesktopExe
-            });
-        }
+    if let Some((alias, is_future)) = cutover_alias_path(exe)
+        && commands_match(&stored, &launch_command(&alias))
+    {
+        return Ok(if is_future {
+            LaunchEntryMatch::FutureNymLiteExe
+        } else {
+            LaunchEntryMatch::LegacyNymLiteDesktopExe
+        });
     }
     Ok(LaunchEntryMatch::Disabled)
 }
@@ -278,7 +278,6 @@ impl RegistryStore for WinRegistryStore {
         }
 
         let mut bytes = vec![0u8; size as usize];
-        let mut size = size;
         let status = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -294,7 +293,9 @@ impl RegistryStore for WinRegistryStore {
             return Err(format!("read autostart value failed ({status})"));
         }
         let units: Vec<u16> = bytes[..size as usize]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .take_while(|unit| *unit != 0)
             .collect();

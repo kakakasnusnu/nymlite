@@ -5,3 +5,11 @@
 # Windows batch need to be checked out using CRLF locally
 *.bat eol=crlf
 *.sln text eol=crlf
+
+# Binary assets: never text-normalize (payload zip is ~38 MB and
+# must round-trip byte-exact).
+*.zip binary
+*.png binary
+*.bmp binary
+*.ico binary
+*.gz binary

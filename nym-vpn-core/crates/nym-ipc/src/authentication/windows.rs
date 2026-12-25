@@ -47,7 +47,26 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     fn norm(p: &Path) -> String {
         let s = p.to_string_lossy().replace('/', "\\");
         let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        s.trim_end_matches('\\').to_ascii_lowercase()
+        let s = s.trim_end_matches('\\').to_ascii_lowercase();
+        // Lexically resolve `.`/`..` segments so a client path spelled
+        // with dot segments compares equal to the canonical spelling
+        // (and a traversal spelling cannot smuggle a different dir
+        // past the check). 8.3 short names and junctions are *not*
+        // resolved here — those stay fail-closed (rejected).
+        let mut out: Vec<&str> = Vec::new();
+        for seg in s.split('\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    // Never pop the drive/anchor segment (e.g. `c:`).
+                    if out.len() > 1 {
+                        out.pop();
+                    }
+                }
+                seg => out.push(seg),
+            }
+        }
+        out.join("\\")
     }
     norm(a) == norm(b)
 }
@@ -87,9 +106,10 @@ pub(crate) async fn is_authenticated(
     stream: &mut Transport,
     _auth_material: AuthenticationMaterial,
 ) -> Result<(), AuthenticationError> {
-    if cfg!(debug_assertions)
-        && std::env::var_os("NYMLITE_ALLOW_ANY_CLIENT").is_some_and(|v| v == "1")
-    {
+    // Debug-only developer override; compiled out of release builds
+    // entirely (`#[cfg]` on the block, not just a runtime check).
+    #[cfg(debug_assertions)]
+    if std::env::var_os("NYMLITE_ALLOW_ANY_CLIENT").is_some_and(|v| v == "1") {
         return Ok(());
     }
     if let Err(err) = verify(stream) {
@@ -143,6 +163,39 @@ mod tests {
             Path::new(r"C:\Program Files\NymLite\nym-vpnc.exe"),
         ));
         assert!(!client_is_expected_for(daemon, Path::new("nym-vpnd.exe")));
+    }
+
+    #[test]
+    fn dot_segments_are_normalized_but_traversal_is_rejected() {
+        let expected = Path::new(r"C:\Program Files\NymLite\NymLite.exe");
+        // `.` segments and redundant separators normalize away.
+        assert!(paths_equal(
+            Path::new(r"C:\Program Files\.\NymLite\NymLite.exe"),
+            expected,
+        ));
+        assert!(paths_equal(
+            Path::new(r"C:\Program Files\NymLite\.\NymLite.exe"),
+            expected,
+        ));
+        // `..` that resolves back to the install dir matches...
+        assert!(paths_equal(
+            Path::new(r"C:\Program Files\Other\..\NymLite\NymLite.exe"),
+            expected,
+        ));
+        // ...but traversal escaping the install dir does not.
+        assert!(!paths_equal(
+            Path::new(r"C:\Program Files\NymLite\..\Downloads\NymLite.exe"),
+            expected,
+        ));
+        assert!(!paths_equal(
+            Path::new(r"C:\Program Files\NymLite\..\..\Downloads\NymLite.exe"),
+            expected,
+        ));
+        // 8.3 short names are not resolved (fail-closed by design).
+        assert!(!paths_equal(
+            Path::new(r"C:\PROGRA~1\NymLite\NymLite.exe"),
+            Path::new(r"C:\Program Files\NymLite\NymLite.exe"),
+        ));
     }
 
     #[test]

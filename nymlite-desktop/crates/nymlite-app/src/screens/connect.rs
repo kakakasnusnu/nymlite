@@ -21,9 +21,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Sense, Shadow,
     Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use nym_vpn_lib_types::{
-    EntryPoint, ErrorStateReason, EstablishConnectionState, Gateway, TunnelState,
-};
+use nym_vpn_lib_types::{ErrorStateReason, EstablishConnectionState, Gateway, TunnelState};
 
 use crate::app::{NymLiteApp, RouteKey};
 use crate::bridge::ExitClass;
@@ -401,7 +399,7 @@ fn take_snapshot(app: &NymLiteApp) -> Option<Snapshot> {
                     "All matching exits look slow right now — Connect may fail. {}",
                     match exit_class_only {
                         Some(cls) if !cls.is_any() => {
-                            format!("Try Any class or another country.")
+                            "Try Any class or another country.".to_string()
                         }
                         _ => "Try another country.".to_owned(),
                     }
@@ -727,7 +725,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
             // ── card geometry (needed before the map stage) ────────────────
             let seg_options: [&str; 2] = MODE_OPTIONS;
             let seg_size = segmented::segmented_size(&painter, &seg_options);
-            let card_w = ((rect.width() - 48.0).max(0.0)).min(theme::CONNECT_CARD_WIDTH);
+            let card_w = (rect.width() - 48.0).clamp(0.0, theme::CONNECT_CARD_WIDTH);
             let content_w = (card_w - CARD_BORDER * 2.0 - CARD_PAD_X * 2.0).max(0.0);
             let error_h = snap
                 .error
@@ -808,27 +806,26 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 let outside = |p: Pos2| {
                     p.x < box_left || p.x > box_right || p.y < box_top || p.y > box_bottom
                 };
-                if outside(e) || outside(x) {
-                    if let (Some(em), Some(xm)) =
+                if (outside(e) || outside(x))
+                    && let (Some(em), Some(xm)) =
                         (snap.entry_marker.as_ref(), snap.exit_marker.as_ref())
-                    {
-                        let entry_pt = map::project(em.lat as f32, em.lon as f32);
-                        let exit_pt = map::wrap_point_near(
-                            map::project(xm.lat as f32, xm.lon as f32),
-                            entry_pt.x,
-                        );
-                        view = ensure_route_fits(view, stage_rect, entry_pt, exit_pt);
-                        let (mr, ep, xp) = project_and_anchor(
-                            base_map_rect,
-                            stage_rect,
-                            view,
-                            snap.entry_marker.as_ref(),
-                            snap.exit_marker.as_ref(),
-                        );
-                        map_rect = mr;
-                        entry_pos = ep;
-                        exit_pos = xp;
-                    }
+                {
+                    let entry_pt = map::project(em.lat as f32, em.lon as f32);
+                    let exit_pt = map::wrap_point_near(
+                        map::project(xm.lat as f32, xm.lon as f32),
+                        entry_pt.x,
+                    );
+                    view = ensure_route_fits(view, stage_rect, entry_pt, exit_pt);
+                    let (mr, ep, xp) = project_and_anchor(
+                        base_map_rect,
+                        stage_rect,
+                        view,
+                        snap.entry_marker.as_ref(),
+                        snap.exit_marker.as_ref(),
+                    );
+                    map_rect = mr;
+                    entry_pos = ep;
+                    exit_pos = xp;
                 }
             }
             let stage_painter = painter.with_clip_rect(stage_rect);
@@ -849,8 +846,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                 paint_stage_bottom_fade(&stage_painter, stage_rect);
                 paint_stage_side_fades(&stage_painter, stage_rect);
                 let hollow = !matches!(snap.kind, TunnelKind::Connected | TunnelKind::Connecting);
-                if let (Some(marker), Some(pos)) = (snap.entry_marker.as_ref(), entry_pos) {
-                    if paint_marker(
+                if let (Some(marker), Some(pos)) = (snap.entry_marker.as_ref(), entry_pos)
+                    && paint_marker(
                         ui,
                         &stage_painter,
                         stage_rect,
@@ -858,12 +855,12 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                         Hop::Entry,
                         marker.ghost,
                         hollow,
-                    ) {
-                        picked_hop = Some(Hop::Entry);
-                    }
+                    )
+                {
+                    picked_hop = Some(Hop::Entry);
                 }
-                if let (Some(marker), Some(pos)) = (snap.exit_marker.as_ref(), exit_pos) {
-                    if paint_marker(
+                if let (Some(marker), Some(pos)) = (snap.exit_marker.as_ref(), exit_pos)
+                    && paint_marker(
                         ui,
                         &stage_painter,
                         stage_rect,
@@ -871,9 +868,9 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                         Hop::Exit,
                         marker.ghost,
                         hollow,
-                    ) {
-                        picked_hop = Some(Hop::Exit);
-                    }
+                    )
+                {
+                    picked_hop = Some(Hop::Exit);
                 }
             }
 
@@ -2193,7 +2190,7 @@ fn paint_route_side(
 
     let _ = tooltips::attach_tooltip(
         response.clone(),
-        &format!("{}: {} — click to change", hop.label(), display.title),
+        format!("{}: {} — click to change", hop.label(), display.title),
     );
     if hovered {
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -2216,7 +2213,7 @@ mod tests {
     use super::*;
     use crate::app::tests::test_app;
     use eframe::egui::{Event, Modifiers, MouseWheelUnit, PointerButton, RawInput, Vec2, vec2};
-    use nym_vpn_lib_types::{ExitPoint, VpnServiceConfig};
+    use nym_vpn_lib_types::{EntryPoint, ExitPoint, VpnServiceConfig};
 
     fn key_event(key: egui::Key) -> Event {
         Event::Key {

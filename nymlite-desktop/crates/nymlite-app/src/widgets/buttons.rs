@@ -399,9 +399,7 @@ pub fn nav_button_at(
     }
     let fg = if let Some(c) = pulse {
         c
-    } else if active {
-        theme::TEXT
-    } else if hovered {
+    } else if active || hovered {
         theme::TEXT
     } else {
         theme::TEXT_2

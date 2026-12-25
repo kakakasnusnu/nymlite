@@ -511,6 +511,22 @@ impl TunnelSettingsDiff {
         self.is_field_changed(&TunnelSettingsDiffFields::GeoLocationEnabled)
     }
 
+    /// NymLite fork: true when the diff consists solely of exit-class
+    /// (residential/datacenter) flag changes. Such changes are pushed
+    /// into the shared tunnel settings so failover re-selection
+    /// honours the new class, but they must not bounce an already
+    /// established tunnel (see ConnectedState).
+    pub fn only_exit_class_changed(&self) -> bool {
+        !self.0.is_empty()
+            && self.0.iter().all(|field| {
+                matches!(
+                    field,
+                    TunnelSettingsDiffFields::ResidentialExit
+                        | TunnelSettingsDiffFields::DatacenterExit
+                )
+            })
+    }
+
     // Returns true if changed tunnel settings should lead to tunnel reconnect
     pub fn should_reconnect(&self, tunnel_type: TunnelType) -> bool {
         self.0
@@ -1988,6 +2004,26 @@ impl From<nym_registration_client::RegistrationClientError> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_settings_diff_exit_class_only_change_is_identified() {
+        // NymLite fork: an exit-class-only change updates the shared
+        // tunnel settings (so failover/node-change re-selection uses
+        // the new class) but must not bounce an established tunnel.
+        let only_dc = TunnelSettingsDiff(HashSet::from([TunnelSettingsDiffFields::DatacenterExit]));
+        assert!(only_dc.only_exit_class_changed());
+        let both = TunnelSettingsDiff(HashSet::from([
+            TunnelSettingsDiffFields::ResidentialExit,
+            TunnelSettingsDiffFields::DatacenterExit,
+        ]));
+        assert!(both.only_exit_class_changed());
+        let mixed = TunnelSettingsDiff(HashSet::from([
+            TunnelSettingsDiffFields::DatacenterExit,
+            TunnelSettingsDiffFields::Dns,
+        ]));
+        assert!(!mixed.only_exit_class_changed());
+        assert!(!TunnelSettingsDiff::default().only_exit_class_changed());
+    }
 
     #[test]
     fn tunnel_settings_diff_bridge_mode_reconnects_only_for_wireguard() {

@@ -66,7 +66,7 @@ fn paint_generic(painter: &Painter, rect: Rect) {
 /// Converts packed BGRA pixels (top-down rows) to egui RGBA order.
 pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     rgba
@@ -225,6 +225,9 @@ mod tests {
         assert!((16..=64).contains(&w), "width {w}");
         assert_eq!(w, h);
         assert_eq!(px.len(), (w * h * 4) as usize);
-        assert!(px.chunks_exact(4).any(|p| p[3] > 0), "some opaque pixel");
+        assert!(
+            px.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
+            "some opaque pixel"
+        );
     }
 }

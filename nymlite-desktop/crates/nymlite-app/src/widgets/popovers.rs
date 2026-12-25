@@ -166,8 +166,7 @@ pub fn help_tip(ui: &mut Ui, id_salt: &str, text: &str) -> Response {
         d.insert_temp(dismissed_id, dismissed_hover);
     });
 
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    response
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 #[cfg(test)]

@@ -1,5 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-#![allow(dead_code)] // placeholder screens and future-phase widget helpers
+#![allow(dead_code)]
+// placeholder screens and future-phase widget helpers
+// Clippy gates (`-D warnings` in CI) with crate-level allowances for
+// patterns that are intentional here:
+// - FFI structs are built via `Default` + field assignment (`cbSize` etc.)
+// - egui paint helpers legitimately take many parameters
+// - `to_*` accessors on `Copy` types and `Set*` command variants are APIs
+// - a few long-lived channel/state alias types predate `type` factoring
+#![allow(clippy::field_reassign_with_default)]
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::wrong_self_convention)]
+#![allow(clippy::enum_variant_names)]
+#![allow(clippy::type_complexity)]
 
 //! NymLite native shell.
 //!

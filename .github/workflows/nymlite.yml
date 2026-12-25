@@ -4,15 +4,20 @@ on:
   push:
     paths:
       - "nymlite-desktop/**"
-      - "nym-vpn-core/crates/nym-vpn-lib-types/**"
-      - "nym-vpn-core/crates/nym-vpn-proto/**"
+      - "nym-vpn-core/**"
       - ".github/workflows/nymlite.yml"
+      - ".github/workflows/nymlite-release.yml"
+      - ".github/dependabot.yml"
   pull_request:
     paths:
       - "nymlite-desktop/**"
-      - "nym-vpn-core/crates/nym-vpn-lib-types/**"
-      - "nym-vpn-core/crates/nym-vpn-proto/**"
+      - "nym-vpn-core/**"
       - ".github/workflows/nymlite.yml"
+      - ".github/workflows/nymlite-release.yml"
+      - ".github/dependabot.yml"
+
+permissions:
+  contents: read
 
 jobs:
   # Advisory-only for now: reports known-vulnerable deps in both
@@ -21,8 +26,8 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@cargo-audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
       - name: Audit nymlite-desktop
         working-directory: nymlite-desktop
         run: cargo audit
@@ -31,6 +36,14 @@ jobs:
         working-directory: nym-vpn-core
         run: cargo audit
         continue-on-error: true
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@dcedce43c6f43de0b836d1fe38946645c9c638dc # v2
 
   test:
     runs-on: windows-latest
@@ -43,17 +56,22 @@ jobs:
       run:
         working-directory: nymlite-desktop
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install protoc and MinGW windres
         shell: pwsh
         run: choco install protoc mingw -y --no-progress
 
-      - name: Install Rust (stable, MSVC)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (pinned, MSVC)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.100.1"
 
       - name: Format check
         run: cargo fmt --check
+
+      - name: Clippy (app)
+        run: cargo clippy --locked --all-targets -p nymlite-app -- -D warnings
 
       - name: Unit tests
         run: cargo test --locked -p nymlite-app
@@ -62,8 +80,42 @@ jobs:
         run: cargo build --locked --release -p nymlite-app
 
       - name: Upload release exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: NymLite
           path: D:/cargo-target/release/NymLite.exe
           if-no-files-found: error
+
+  # The patched daemon crates are the riskiest code in the fork and
+  # previously had no CI coverage at all (path filters only covered
+  # the app + proto/types).
+  core-test:
+    runs-on: windows-latest
+    env:
+      CARGO_HOME: "D:\\cargo-home"
+      CARGO_TARGET_DIR: "D:\\cargo-target"
+    defaults:
+      run:
+        working-directory: nym-vpn-core
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install protoc and MinGW windres
+        shell: pwsh
+        run: choco install protoc mingw -y --no-progress
+
+      - name: Install Rust (pinned, MSVC)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.100.1"
+
+      - name: Format check (core, patched crates)
+        run: cargo fmt --check -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory -p nym-vpn-lib-types -p nym-vpn-proto
+
+      - name: Test patched core crates
+        run: >-
+          cargo test --locked
+          -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory
+          -p nym-vpn-lib-types -p nym-vpn-proto
+          -p nym-vpn-account-controller -p nym-vpn-api-client
+          -p nym-windows -p nym-routing -p nym-statistics

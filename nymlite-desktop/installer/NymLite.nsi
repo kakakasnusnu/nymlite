@@ -71,6 +71,22 @@ Page custom ComponentsPageCreate ComponentsPageLeave
 
 !insertmacro MUI_LANGUAGE "English"
 
+; FindChar: $R0 = haystack, $R1 = needle character (1-char string).
+; Result $R2 = index of first match, or -1. Uses $R7/$R8/$R9.
+Function FindChar
+  StrLen $R8 $R0
+  StrCpy $R9 0
+  StrCpy $R2 -1
+  ${While} $R9 < $R8
+    StrCpy $R7 $R0 1 $R9
+    ${If} $R7 == $R1
+      StrCpy $R2 $R9
+      ${Break}
+    ${EndIf}
+    IntOp $R9 $R9 + 1
+  ${EndWhile}
+FunctionEnd
+
 Function .onInit
   ; "Existing daemon" requires the registered binary to actually exist
   ; on disk — a delete-pending/stale registration left by an uninstall
@@ -78,6 +94,32 @@ Function .onInit
   ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\nym-vpnd" "ImagePath"
   StrCpy $DaemonDetected 0
   ${If} $0 != ""
+    ; Derive the registered binary path from ImagePath itself
+    ; (quoted: `"C:\...\nym-vpnd.exe" -v ...`; unquoted: cut at the
+    ; first space) so a daemon registered at a custom path is
+    ; detected, not just the two well-known install dirs.
+    StrCpy $1 $0 1
+    ${If} $1 == '"'
+      StrCpy $1 $0 "" 1
+      StrCpy $R0 $1
+      StrCpy $R1 '"'
+      Call FindChar
+      ${If} $R2 >= 0
+        StrCpy $1 $1 $R2
+      ${Else}
+        StrCpy $1 ""
+      ${EndIf}
+    ${Else}
+      StrCpy $R0 $1
+      StrCpy $R1 ' '
+      Call FindChar
+      ${If} $R2 >= 0
+        StrCpy $1 $1 $R2
+      ${EndIf}
+    ${EndIf}
+    ${If} ${FileExists} "$1"
+      StrCpy $DaemonDetected 1
+    ${EndIf}
     ${If} ${FileExists} "$PROGRAMFILES64\NymLite\nym-vpnd.exe"
     ${OrIf} ${FileExists} "$PROGRAMFILES64\NymVPN\nym-vpnd.exe"
       StrCpy $DaemonDetected 1

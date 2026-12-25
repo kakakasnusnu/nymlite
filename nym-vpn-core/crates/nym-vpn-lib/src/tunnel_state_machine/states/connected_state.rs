@@ -452,8 +452,14 @@ impl TunnelStateHandler for ConnectedState {
                             }
                         }
 
-                        // Not all changes require the tunnel to be reconnected
-                        if diff.should_reconnect(shared_state.tunnel_settings.tunnel_type_used()) {
+                        // Not all changes require the tunnel to be reconnected.
+                        // NymLite fork: an exit-class-only change is already
+                        // applied to shared_state.tunnel_settings above, so
+                        // failover re-selection will honour it; don't bounce
+                        // the established tunnel for it.
+                        if diff.should_reconnect(shared_state.tunnel_settings.tunnel_type_used())
+                            && !diff.only_exit_class_changed()
+                        {
                             self.disconnect(PrivateActionAfterDisconnect::Reconnect, shared_state).await
                         } else {
                             NextTunnelState::SameState(self)

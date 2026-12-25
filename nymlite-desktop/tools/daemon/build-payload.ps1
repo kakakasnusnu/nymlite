@@ -23,7 +23,12 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$CargoTargetDir = ""
+    [string]$CargoTargetDir = "",
+    # Where daemon-payload.zip + SHA256SUMS.txt are written. Defaults
+    # to this tools dir (in-tree, for local dev); CI passes a build-dir
+    # path so the checkout stays clean and the artifacts flow to the
+    # app build via $env:NYMLITE_DAEMON_PAYLOAD_DIR.
+    [string]$OutDir = ""
 )
 $ErrorActionPreference = 'Stop'
 
@@ -31,8 +36,17 @@ $toolsDir = $PSScriptRoot
 $repoRoot = (Resolve-Path (Join-Path $toolsDir '..\..\..')).Path
 $desktopDir = (Resolve-Path (Join-Path $toolsDir '..\..')).Path
 $coreDir = (Resolve-Path (Join-Path $desktopDir '..\nym-vpn-core')).Path
+if ($OutDir) {
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    $outDirResolved = (Resolve-Path $OutDir).Path
+} else {
+    $outDirResolved = $toolsDir
+}
+# The source zip is always read from the tools dir (the committed
+# ancillary payload); outputs go to $OutDir.
 $zipPath = Join-Path $toolsDir 'daemon-payload.zip'
-$sumsPath = Join-Path $toolsDir 'SHA256SUMS.txt'
+$sumsPath = Join-Path $outDirResolved 'SHA256SUMS.txt'
+$outZipPath = Join-Path $outDirResolved 'daemon-payload.zip'
 
 if ($CargoTargetDir) { $env:CARGO_TARGET_DIR = $CargoTargetDir }
 # Generate the libwg/winfw import libraries from the payload DLLs
@@ -56,6 +70,9 @@ $targetDir = if ($CargoTargetDir) { $CargoTargetDir }
     else { Join-Path $coreDir 'target' }
 $builtVpnd = Join-Path $targetDir 'release\nym-vpnd.exe'
 if (-not (Test-Path $builtVpnd)) { throw "built daemon not found: $builtVpnd" }
+# The payload daemon must be a release build: debug builds compile in
+# the NYMLITE_ALLOW_ANY_CLIENT IPC override (see nym-ipc windows.rs).
+if ($builtVpnd -notlike '*\release\*') { throw "daemon must come from a release build dir: $builtVpnd" }
 
 $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 if (-not (Test-Path $tar)) { throw "tar.exe not found at $tar" }
@@ -87,15 +104,24 @@ try {
     }
     [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n")
 
+    # Normalize timestamps for reproducible zip bytes when
+    # SOURCE_DATE_EPOCH is set (CI sets it; local builds may omit).
+    if ($env:SOURCE_DATE_EPOCH) {
+        $epoch = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH)
+        foreach ($f in $daemonFiles) {
+            (Get-Item (Join-Path $work $f)).LastWriteTime = $epoch.LocalDateTime
+        }
+    }
+
     # .zip extension matters: tar -a picks the format from it.
-    $newZip = Join-Path $toolsDir 'daemon-payload.new.zip'
+    $newZip = Join-Path $outDirResolved 'daemon-payload.new.zip'
     if (Test-Path $newZip) { Remove-Item $newZip -Force }
     # bsdtar's zip writer defaults to stored (no compression);
     # deflate keeps the payload near the original ~36 MB.
     & $tar -a -cf $newZip --options zip:compression=deflate -C $work $daemonFiles
     if ($LASTEXITCODE -ne 0) { throw "rezipping payload failed ($LASTEXITCODE)" }
-    Move-Item $newZip $zipPath -Force
-    Write-Output "payload rebuilt: $zipPath (nym-vpnd.exe from $builtVpnd)"
+    Move-Item $newZip $outZipPath -Force
+    Write-Output "payload rebuilt: $outZipPath (nym-vpnd.exe from $builtVpnd)"
 }
 finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue

@@ -40,6 +40,7 @@ const CARD_PAD_TOP: f32 = 34.0;
 const CARD_PAD_BOTTOM: f32 = 30.0;
 
 /// Ephemeral editor buffer for the recovery phrase, zeroized on drop.
+#[derive(Default)]
 pub struct MnemonicInput(String);
 
 impl MnemonicInput {
@@ -64,12 +65,6 @@ impl MnemonicInput {
     }
 }
 
-impl Default for MnemonicInput {
-    fn default() -> Self {
-        Self(String::new())
-    }
-}
-
 impl fmt::Debug for MnemonicInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MnemonicInput([redacted])")
@@ -84,24 +79,13 @@ impl Drop for MnemonicInput {
 
 /// Settings-free onboarding UI state (busy flags, error text and account links
 /// request bookkeeping). No recovery phrase is retained here once submitted.
+#[derive(Default)]
 pub struct OnboardingState {
     pub input: MnemonicInput,
     pub busy: bool,
     pub error: Option<String>,
     pub pending: Option<RequestId>,
     pub links_requested: bool,
-}
-
-impl Default for OnboardingState {
-    fn default() -> Self {
-        Self {
-            input: MnemonicInput::default(),
-            busy: false,
-            error: None,
-            pending: None,
-            links_requested: false,
-        }
-    }
 }
 
 fn word_count(text: &str) -> usize {

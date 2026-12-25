@@ -241,7 +241,7 @@ fn exit_class_from_lines(lines: &[String]) -> Option<ExitClass> {
     lines
         .iter()
         .filter_map(|line| line.strip_prefix("exit_class="))
-        .last()
+        .next_back()
         .and_then(parse_exit_class_value)
 }
 
@@ -272,7 +272,7 @@ fn reset_used_from_lines(lines: &[String]) -> bool {
     lines
         .iter()
         .filter_map(|line| line.strip_prefix("reset_used_on_refresh="))
-        .last()
+        .next_back()
         .is_some_and(|v| v.trim() == "1")
 }
 
@@ -1308,7 +1308,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
         ui_state.search_opened_for.clear();
     } else if ui_state.search_opened_for != query_lower {
         ui_state.search_opened_for = query_lower.clone();
-        let best = best_search_code(&groups, &query_lower).map(str::to_owned);
+        let best = best_search_code(groups, &query_lower).map(str::to_owned);
         if let Some(code) = best {
             ui_state.active_code = Some(code);
         }
@@ -1570,7 +1570,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                     mixnet,
                     gateways,
                     groups,
-                    available_codes: &available_codes,
+                    available_codes,
                     active_key: active_key_str,
                     active_region_key: active_region_key_str,
                     shown_key: shown_key.as_deref(),

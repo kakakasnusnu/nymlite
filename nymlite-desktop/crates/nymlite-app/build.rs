@@ -54,13 +54,22 @@ fn main() {
 }
 
 /// Embeds the bundled daemon payload (`daemon-payload.zip` +
-/// `SHA256SUMS.txt` from `tools/daemon/`) into the binary via a
-/// generated `bundled.rs` in OUT_DIR. Missing files degrade to
-/// `None`/empty — the app then falls back to downloading the
-/// installer at first run.
+/// `SHA256SUMS.txt`) into the binary via a generated `bundled.rs` in
+/// OUT_DIR. The payload dir defaults to `tools/daemon/` at the
+/// workspace root (two levels above this crate) and can be overridden
+/// with `NYMLITE_DAEMON_PAYLOAD_DIR` (CI builds the payload into a
+/// build dir; see `tools/daemon/build-payload.ps1 -OutDir`).
+/// Missing files degrade to `None`/empty in debug builds only;
+/// release builds fail closed — a release binary without the bundled
+/// payload could never install the daemon (there is no download
+/// fallback).
 fn bundle_daemon(manifest_dir: &Path) {
+    println!("cargo:rerun-if-env-changed=NYMLITE_DAEMON_PAYLOAD_DIR");
+    let release = env::var("PROFILE").as_deref() != Ok("debug");
     // `tools/` lives at the workspace root, two levels above this crate.
-    let dir = manifest_dir.join("../../tools/daemon");
+    let dir = env::var_os("NYMLITE_DAEMON_PAYLOAD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../tools/daemon"));
     let embed = |name: &str| -> String {
         let path = dir.join(name);
         println!("cargo:rerun-if-changed={}", path.display());
@@ -69,9 +78,15 @@ fn bundle_daemon(manifest_dir: &Path) {
                 "Some(include_bytes!(\"{}\"))",
                 path.to_string_lossy().replace('\\', "/")
             )
+        } else if release {
+            panic!(
+                "bundled daemon file `{}` not found; release builds must embed the daemon payload \
+                 (see tools/daemon/build-payload.ps1)",
+                path.display()
+            );
         } else {
             println!(
-                "cargo:warning=bundled daemon file `{}` not found; daemon download fallback used",
+                "cargo:warning=bundled daemon file `{}` not found; debug build without bundled payload",
                 path.display()
             );
             "None".to_owned()
@@ -85,6 +100,11 @@ fn bundle_daemon(manifest_dir: &Path) {
                 "include_str!(\"{}\")",
                 path.to_string_lossy().replace('\\', "/")
             )
+        } else if release {
+            panic!(
+                "bundled daemon manifest `{}` not found; release builds must embed it",
+                path.display()
+            );
         } else {
             "\"\"".to_owned()
         }

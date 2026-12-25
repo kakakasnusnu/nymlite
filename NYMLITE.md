@@ -129,12 +129,18 @@ Produces `NymLite.exe` in the target `release` directory. See
 ## Running
 
 1. Stop and disable the official `nym-vpnd` service if it is installed.
-2. Replace the service binary with the locally built, unsigned `nym-vpnd.exe`
-   and start the service (`nym-vpnd.exe install-service`). An unsigned daemon
-   skips client signature verification, which is required for a self-built
-   client. The daemon keeps its data directory (`%ProgramData%\nym-vpnd`), so
+2. Install the locally built daemon the supported way: run the bundled
+   payload installer (`NymLite.exe --install-daemon`, elevated), or use
+   the NSIS setup, which does the same. The patched daemon does **not**
+   skip client verification: it fail-closed accepts only a client whose
+   executable is `NymLite.exe` next to `nym-vpnd.exe` in the (admin-
+   writable) install directory — install-location pinning replaces
+   upstream's certificate-serial check (see `nym-ipc` and
+   `docs/patch-queue.md`). A hand-replaced binary in a user-writable
+   directory will therefore be rejected by the daemon, by design.
+   The daemon keeps its data directory (`%ProgramData%\nym-vpnd`), so
    an existing account/ticketbooks keep working.
-3. Start `NymLite.exe`.
+3. Start `NymLite.exe` from the install directory.
 
 Quick CLI check of the new flag:
 

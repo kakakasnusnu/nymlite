@@ -832,7 +832,7 @@ impl NymLiteApp {
         crate::shell::logger::info(&format!("notice [{kind:?}]: {text}"));
         self.notice = Some(Notice {
             kind,
-            text: text.into(),
+            text,
             expires_at_ms: Self::now_ms() + NOTICE_TTL_MS,
         });
     }
@@ -2068,10 +2068,10 @@ impl NymLiteApp {
         }
         let previous = match field {
             SettingField::GatewayIndependence | SettingField::GatewayIndependenceNotifications => {
-                SettingValue::GatewayIndependence(config.gateway_independence.clone())
+                SettingValue::GatewayIndependence(config.gateway_independence)
             }
             SettingField::NetworkStatsEnabled | SettingField::NetworkStatsAllowDisconnected => {
-                SettingValue::NetworkStats(config.network_stats.clone())
+                SettingValue::NetworkStats(config.network_stats)
             }
             _ => SettingValue::Bool(current),
         };
@@ -2674,35 +2674,32 @@ impl NymLiteApp {
             return;
         }
         let mut queued = false;
-        if self.account_ui.pending_account_state.is_none() {
-            if let Some(id) = self
+        if self.account_ui.pending_account_state.is_none()
+            && let Some(id) = self
                 .bridge
                 .as_ref()
                 .and_then(|bridge| bridge.send(Command::GetAccountState))
-            {
-                self.account_ui.pending_account_state = Some(id);
-                queued = true;
-            }
+        {
+            self.account_ui.pending_account_state = Some(id);
+            queued = true;
         }
-        if self.account_ui.pending_account_id.is_none() {
-            if let Some(id) = self
+        if self.account_ui.pending_account_id.is_none()
+            && let Some(id) = self
                 .bridge
                 .as_ref()
                 .and_then(|bridge| bridge.send(Command::GetAccountId))
-            {
-                self.account_ui.pending_account_id = Some(id);
-                queued = true;
-            }
+        {
+            self.account_ui.pending_account_id = Some(id);
+            queued = true;
         }
-        if self.account_ui.pending_account_summary.is_none() {
-            if let Some(id) = self
+        if self.account_ui.pending_account_summary.is_none()
+            && let Some(id) = self
                 .bridge
                 .as_ref()
                 .and_then(|bridge| bridge.send(Command::GetAccountSummary))
-            {
-                self.account_ui.pending_account_summary = Some(id);
-                queued = true;
-            }
+        {
+            self.account_ui.pending_account_summary = Some(id);
+            queued = true;
         }
         if queued {
             self.account_ui.account_details_requested = true;
@@ -3362,7 +3359,7 @@ impl NymLiteApp {
 
         let elapsed = now - bench.start;
         if elapsed >= bench.last_report + 1.0 {
-            let report: Vec<f32> = bench.frames.drain(..).collect();
+            let report: Vec<f32> = std::mem::take(&mut bench.frames);
             Bench::report(&format!("t={elapsed:.1}s"), &report);
             bench.last_report = elapsed;
         }
@@ -4106,9 +4103,7 @@ pub(crate) mod tests {
         assert_eq!(app.refresh_wait, Some(GatewayType::Wg));
 
         // Same-mode (WireGuard) config event: the wait survives.
-        events
-            .send(BridgeEvent::Config(Box::new(VpnServiceConfig::default())))
-            .unwrap();
+        events.send(BridgeEvent::Config(Box::default())).unwrap();
         app.pump_bridge();
 
         assert!(app.refresh_busy);

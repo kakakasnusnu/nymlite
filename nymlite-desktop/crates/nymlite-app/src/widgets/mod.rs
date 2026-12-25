@@ -36,7 +36,7 @@ pub fn truncate_text(painter: &Painter, text: &str, font: FontId, max_width: f32
     let mut lo = 0usize;
     let mut hi = chars.len();
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let mut candidate: String = chars[..mid].iter().collect();
         candidate.push('…');
         if text_width(painter, &candidate, font.clone()) <= max_width {

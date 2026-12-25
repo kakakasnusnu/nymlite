@@ -20,7 +20,7 @@ pub const MIN_ZOOM_WIDTH: f32 = 100.0;
 
 const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
 const PX_PER_LON_DEGREE: f32 = MAP_WIDTH / 360.0;
-const MAX_MERCATOR_LAT: f32 = 85.051_128_78;
+const MAX_MERCATOR_LAT: f32 = 85.051_13;
 
 fn mercator_deg(lat: f32) -> f32 {
     let clamped = lat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
@@ -373,7 +373,7 @@ impl World {
                 }
                 match earcutr::earcut(&flat, &[], 2) {
                     Ok(indices) if indices.len() >= 3 => {
-                        for t in indices.chunks_exact(3) {
+                        for t in indices.as_chunks::<3>().0 {
                             tris.push([base + t[0] as u32, base + t[1] as u32, base + t[2] as u32]);
                         }
                     }

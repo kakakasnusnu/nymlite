@@ -1736,20 +1736,30 @@ impl NymVpnService {
     }
 
     async fn handle_set_residential_exit(&mut self, residential_exit: bool) {
-        // NymLite fork: the exit class only narrows automatic exit selection.
-        // Persist it without pushing new tunnel settings, so changing the
-        // preference never reconnects an active tunnel. The new flag is picked
-        // up on the next connect, node change or reconnect.
-        self.config_manager
+        // NymLite fork: persist the exit class and push the updated
+        // tunnel settings so the state machine's shared settings (used
+        // for failover/node-change re-selection) reflect the new flag
+        // immediately. ConnectedState treats an exit-class-only diff
+        // as no-reconnect, so an established tunnel is not bounced;
+        // ConnectingState re-selects, and the next connect uses it too.
+        if self
+            .config_manager
             .set_residential_exit(residential_exit)
-            .await;
+            .await
+        {
+            self.update_tunnel_settings_with_throttle();
+        }
     }
 
     async fn handle_set_datacenter_exit(&mut self, datacenter_exit: bool) {
         // NymLite fork: see handle_set_residential_exit.
-        self.config_manager
+        if self
+            .config_manager
             .set_datacenter_exit(datacenter_exit)
-            .await;
+            .await
+        {
+            self.update_tunnel_settings_with_throttle();
+        }
     }
 
     async fn handle_set_enable_custom_dns(&mut self, enable_custom_dns: bool) {

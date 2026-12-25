@@ -585,7 +585,7 @@ fn autostart_stamp_path() -> Option<std::path::PathBuf> {
 /// Seconds since the persisted last autostart attempt, if any.
 fn last_autostart_age_secs() -> Option<u64> {
     let text = std::fs::read_to_string(autostart_stamp_path()?).ok()?;
-    let then: u64 = text.trim().split_whitespace().next()?.parse().ok()?;
+    let then: u64 = text.split_whitespace().next()?.parse().ok()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
@@ -685,12 +685,16 @@ enum SessionEnd {
 }
 
 async fn connect_client(emit: &Emitter) -> ConnectOutcome {
-    match RpcClient::new().await {
-        Ok(client) => {
+    // Bound the pipe connect with the same timeout as other RPCs: an
+    // unbounded `RpcClient::new()` can wedge the supervisor forever
+    // on a stuck pipe, with no retry and no autostart.
+    let outcome = tokio::time::timeout(RPC_TIMEOUT, RpcClient::new()).await;
+    match outcome {
+        Ok(Ok(client)) => {
             emit.trace(format_args!("connected to the daemon pipe"));
             ConnectOutcome::Connected(client)
         }
-        Err(RpcError::AuthenticationRequired) => {
+        Ok(Err(RpcError::AuthenticationRequired)) => {
             emit.trace(format_args!("pipe refused the connection"));
             if emit.send(BridgeEvent::Daemon(DaemonState::AuthDenied)) {
                 ConnectOutcome::Retry(false)
@@ -698,7 +702,17 @@ async fn connect_client(emit: &Emitter) -> ConnectOutcome {
                 ConnectOutcome::Shutdown
             }
         }
-        Err(err) => {
+        Err(_) => {
+            emit.trace(format_args!("connect timed out after {RPC_TIMEOUT:?}"));
+            if emit.send(BridgeEvent::Daemon(DaemonState::Down(
+                REQUEST_TIMEOUT_CODE.to_owned(),
+            ))) {
+                ConnectOutcome::Retry(true)
+            } else {
+                ConnectOutcome::Shutdown
+            }
+        }
+        Ok(Err(err)) => {
             emit.trace(format_args!("connect failed: {err}"));
             if emit.send(BridgeEvent::Daemon(DaemonState::Down(err.to_string()))) {
                 ConnectOutcome::Retry(true)

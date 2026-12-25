@@ -3,7 +3,7 @@ name: nymlite-release
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
     inputs:
       tag:
@@ -25,42 +25,66 @@ jobs:
     env:
       CARGO_HOME: "D:\\cargo-home"
       CARGO_TARGET_DIR: "D:\\cargo-target"
+      # Payload built by build-payload.ps1 -OutDir below; build.rs
+      # embeds daemon-payload.zip + SHA256SUMS.txt from this dir.
+      NYMLITE_DAEMON_PAYLOAD_DIR: "D:\\payload"
     defaults:
       run:
         working-directory: nymlite-desktop
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+
+      - name: Validate release tag against workspace version
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "tag '$tag' is not a vX.Y.Z release tag" }
+          $version = $tag.Substring(1)
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "workspace version not found in Cargo.toml" }
+          $workspaceVersion = $Matches[1]
+          if ($version -ne $workspaceVersion) { throw "tag version $version != workspace version $workspaceVersion (bump Cargo.toml workspace.package.version first)" }
+          Write-Output "release version $version validated"
 
       - name: Install protoc, MinGW windres and NSIS
         shell: pwsh
         run: choco install protoc mingw nsis -y --no-progress
 
-      - name: Install Rust (stable, MSVC)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust (pinned, MSVC)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
+        with:
+          toolchain: "1.100.1"
 
       - name: Format check
         run: cargo fmt --check
 
-      # Build the patched daemon from nym-vpn-core and re-embed the
-      # payload (build.rs picks up daemon-payload.zip + SHA256SUMS.txt
-      # at app build time). Uses the job-level CARGO_TARGET_DIR.
-      - name: Build bundled daemon payload
-        shell: pwsh
-        run: ./tools/daemon/build-payload.ps1
-
+      # Tests first (includes bundled_zip_contents_match_manifest,
+      # which verifies the checked-in payload zip against its
+      # manifest) — only then spend minutes rebuilding the daemon.
       - name: Unit tests
         run: cargo test --locked -p nymlite-app
 
+      # Build the patched daemon from nym-vpn-core; outputs go to
+      # $env:NYMLITE_DAEMON_PAYLOAD_DIR (build.rs embeds from there).
+      - name: Build bundled daemon payload
+        shell: pwsh
+        run: ./tools/daemon/build-payload.ps1 -OutDir $env:NYMLITE_DAEMON_PAYLOAD_DIR
+
       - name: Release build
-        run: cargo build --locked --release -p nymlite-app
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p nymlite-app
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          $zipHashes = Get-Content (Join-Path $env:NYMLITE_DAEMON_PAYLOAD_DIR "SHA256SUMS.txt")
+          if (-not $zipHashes) { throw "payload manifest missing in $env:NYMLITE_DAEMON_PAYLOAD_DIR" }
 
       - name: Package installer (NSIS)
         shell: pwsh
         run: |
           $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
-          $version = $tag.TrimStart('v')
+          $version = $tag.Substring(1)
           New-Item -ItemType Directory -Force -Path D:/release-assets/src | Out-Null
           Copy-Item D:/cargo-target/release/NymLite.exe D:/release-assets/src/NymLite.exe
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
@@ -74,7 +98,7 @@ jobs:
           Write-Output "tag=$tag setup=$setup sha256=$hash"
 
       - name: Create GitHub release (draft unless publish=true)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: NymLite ${{ inputs.tag || github.ref_name }}
