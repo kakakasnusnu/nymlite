@@ -28,6 +28,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-audit
       - name: Audit nymlite-desktop
         working-directory: nymlite-desktop
         run: cargo audit
@@ -66,6 +68,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: "1.100.1"
+          components: rustfmt, clippy
 
       - name: Format check
         run: cargo fmt --check
@@ -108,6 +111,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: "1.100.1"
+          components: rustfmt, clippy
 
       - name: Format check (core, patched crates)
         run: cargo fmt --check -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory -p nym-vpn-lib-types -p nym-vpn-proto
