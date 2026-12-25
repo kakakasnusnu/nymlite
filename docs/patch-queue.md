@@ -1,0 +1,31 @@
+# NymLite patch queue (vs upstream)
+
+Base import: `2aabda2` — "Upstream nym-vpn-v2026.18.1 (unmodified import)".
+Everything in `nym-vpn-core/` after that commit is ours. When moving to a
+newer upstream tag: import the new tag as a fresh base, then re-apply
+these commits in order (they are written to apply cleanly in sequence),
+resolving conflicts in `nym-vpn-lib` config / proto first — those are the
+files upstream touches most.
+
+| Commit | What | Key areas |
+|---|---|---|
+| `13c55c8` | Datacenter-only exit selection (`datacenter_exit`, config schema v17, `SetDatacenterExit`) | `nym-gateway-directory`, `nym-vpn-lib-types`, `nym-vpn-proto`, `nym-vpn-lib/src/service/config/` (incl. new `v17.rs`), `nym-vpnc` |
+| `5ebd86d` | Locations map/list app change; exit-class change no longer reconnects | `nym-vpn-lib` (1 file) |
+| `326fac7` | Lockdown mode (`lockdown_mode`, `SetLockdownMode`, firewall blocks clearnet while down in all states) | `nym-vpn-lib/src/tunnel_state_machine/states/{disconnected,error,offline}_state.rs`, config v13–v17, proto, `nym-vpnc/src/commands/lockdown.rs` |
+| `f062810` | Phase 4 review fixes touching core: phrase zeroization, account error sanitization/parity | `nym-vpn-account-controller`, `nym-vpn-lib-types` |
+| `179c2aa` | Phase 4 follow-up: uniffi-compatible zeroization, closed-set account error codes | `nym-vpn-lib-uniffi`, account types |
+| `9692539` | Self-built payload: location-pinned IPC auth replaces cert-serial auth (fail-closed, no unsigned-skip); `process_exe_path` in `nym-windows` | `nym-ipc/src/authentication/windows.rs` (rewritten), `nym-windows/src/process.rs` |
+| hardening pass (leak/panic fixes) | `sid.rs` handle leaks (token/LSA/LocalAlloc), `nym-wg-go` error-path `wgTurnOff`/proxy-stop, JWT sign failure no longer panics, Amnezia RNG fallback instead of panic, route-monitor cancel-or-leak-context, statistics pending-report cap (1000), `nym-ipc` testability refactor + strum derive fix | as named |
+
+Notes for rebases:
+
+- Config schema is at **v17** (`datacenter_exit`, `lockdown_mode` added
+  along the way). If upstream bumps the schema, add a migration from v17
+  rather than renumbering.
+- `nym-ipc` Windows auth is a *replacement*, not a patch: upstream
+  cert-serial verification and `skip_authentication_checks` are gone in
+  our build. Re-applying means re-checking that file wholesale.
+- The daemon payload (`nymlite-desktop/tools/daemon/`) is assembled by
+  `build-payload.ps1`; `libwg.lib`/`winfw.lib` are generated import
+  libraries (see `make-import-libs.ps1`) because `Windows.mk` inputs
+  (`wireguard/`, `nym-vpn-windows/`) were trimmed from this repo.

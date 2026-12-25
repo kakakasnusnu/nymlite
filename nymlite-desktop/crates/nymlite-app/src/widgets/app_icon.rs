@@ -22,6 +22,14 @@ pub struct AppIconCache {
 }
 
 impl AppIconCache {
+    /// Drops the cached icon for `path`, releasing its GPU texture.
+    /// Called when an app leaves the split-tunnel list so the cache
+    /// doesn't retain textures for apps that are no longer shown
+    /// (previously insert-only for the life of the process).
+    pub fn evict(&mut self, path: &str) {
+        self.entries.remove(path);
+    }
+
     /// Paints the app's icon centred in `rect` (falling back to a generic
     /// glyph). Returns nothing; callers allocate the rect.
     pub fn paint(&mut self, ctx: &egui::Context, painter: &Painter, rect: Rect, path: &str) {

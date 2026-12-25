@@ -1,5 +1,7 @@
 # NymLite
 
+> **Forked from [nymtech/nym-vpn-client](https://github.com/nymtech/nym-vpn-client)** (at tag `nym-vpn-v2026.18.1`, core trimmed to the daemon crates we build on). See [`NYMLITE.md`](NYMLITE.md) for what differs from upstream and [`docs/patch-queue.md`](docs/patch-queue.md) for the core patch list. This GitHub repository is a fork, so GitHub also shows the forked-from indicator on the repo page.
+
 ![NymLite connected](docs/images/connect.png)
 
 A fast, native Windows desktop client for the [Nym](https://nym.com) network — written in Rust with egui, no webview, no embedded browser. NymLite is a lightweight frontend for the official Nym daemon (`nym-vpnd`): it gives you a decluttered Connect screen, an interactive world map for picking entry/exit locations, pinned gateways and favorites, and full control over daemon settings — at a fraction of the resource cost of a Tauri/Electron UI.

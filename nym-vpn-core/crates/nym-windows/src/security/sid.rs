@@ -2,25 +2,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use windows::{
+    core::{Result, HRESULT, PWSTR},
     Win32::{
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, HLOCAL, LocalFree},
+        Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER, HLOCAL},
         Security::{
             Authentication::Identity::{
-                LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LsaClose, LsaFreeMemory, LsaOpenPolicy,
-                LsaQueryInformationPolicy, POLICY_ACCOUNT_DOMAIN_INFO,
-                POLICY_VIEW_LOCAL_INFORMATION, PolicyAccountDomainInformation,
+                LsaClose, LsaFreeMemory, LsaOpenPolicy, LsaQueryInformationPolicy,
+                PolicyAccountDomainInformation, LSA_HANDLE, LSA_OBJECT_ATTRIBUTES,
+                POLICY_ACCOUNT_DOMAIN_INFO, POLICY_VIEW_LOCAL_INFORMATION,
             },
             Authorization::ConvertSidToStringSidW,
             CopySid, CreateWellKnownSid, EqualSid, FreeSid, GetLengthSid, GetTokenInformation,
-            IsWellKnownSid, LookupAccountSidW, PSID, SECURITY_MAX_SID_SIZE, SID_NAME_USE,
-            TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE,
+            IsWellKnownSid, LookupAccountSidW, TokenUser, PSID, SECURITY_MAX_SID_SIZE,
+            SID_NAME_USE, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE,
         },
         System::{
-            Memory::{LPTR, LocalAlloc},
+            Memory::{LocalAlloc, LPTR},
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     },
-    core::{HRESULT, PWSTR, Result},
 };
 
 #[derive(Debug)]
@@ -54,25 +54,32 @@ impl LocalDomain {
 
         let mut ppadi: *mut POLICY_ACCOUNT_DOMAIN_INFO = std::ptr::null_mut();
 
-        unsafe {
+        let query = unsafe {
             LsaQueryInformationPolicy(
                 policy_handle,
                 PolicyAccountDomainInformation,
                 &mut ppadi as *mut _ as _,
             )
             .to_hresult()
-            .ok()?;
+            .ok()
+        };
+        if let Err(err) = query {
+            // Close the policy handle on the failure path too (previously
+            // leaked, along with the success-path LsaClose that
+            // Option::or short-circuited away).
+            unsafe {
+                let _ = LsaClose(policy_handle);
+            }
+            return Err(err);
         }
 
         let domain_name = unsafe { (*ppadi).DomainName.Buffer.to_hstring() };
         let domain_sid = unsafe { Sid::copy_from((*ppadi).DomainSid) };
 
-        unsafe {
-            LsaFreeMemory(Some(ppadi as *const _))
-                .to_hresult()
-                .ok()
-                .or(LsaClose(policy_handle).to_hresult().ok())?;
-        }
+        let free_result = unsafe { LsaFreeMemory(Some(ppadi as *const _)).to_hresult().ok() };
+        let close_result = unsafe { LsaClose(policy_handle).to_hresult().ok() };
+        free_result?;
+        close_result?;
 
         Ok(Self {
             domain_name: domain_name.to_string(),
@@ -95,7 +102,12 @@ impl Sid {
         let buffer = unsafe { LocalAlloc(LPTR, sid_len_sz)? };
         let dest_sid = PSID(buffer.0 as *mut _);
 
-        unsafe { CopySid(sid_len, dest_sid, psid)? };
+        // On failure the LocalAlloc buffer is not owned by any Sid yet:
+        // free it instead of leaking it.
+        if let Err(err) = unsafe { CopySid(sid_len, dest_sid, psid) } {
+            unsafe { LocalFree(Some(buffer)) };
+            return Err(err);
+        }
 
         Ok(Self { inner: dest_sid })
     }
@@ -117,14 +129,18 @@ impl Sid {
         let buffer = unsafe { LocalAlloc(LPTR, cbsize as usize)? };
         let inner = PSID(buffer.0 as *mut _);
 
-        unsafe {
+        // As in copy_from: free the buffer if creation fails.
+        if let Err(err) = unsafe {
             CreateWellKnownSid(
                 well_known_sid.into(),
                 domain_sid.as_ref().map(|x| x.inner()),
                 Some(inner),
                 &mut cbsize,
-            )?
-        };
+            )
+        } {
+            unsafe { LocalFree(Some(buffer)) };
+            return Err(err);
+        }
 
         Ok(Self { inner })
     }
@@ -139,6 +155,18 @@ impl Sid {
         let mut token_handle = windows::Win32::Foundation::HANDLE::default();
 
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle)? };
+
+        // RAII guard: the token handle must be closed on every path
+        // (success, `?` returns, and panics) — previously it leaked.
+        struct TokenGuard(windows::Win32::Foundation::HANDLE);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+        let _token_guard = TokenGuard(token_handle);
 
         let mut buffer_size = 0;
         unsafe { GetTokenInformation(token_handle, TokenUser, None, 0, &mut buffer_size) }

@@ -260,9 +260,19 @@ impl Tunnel {
             // SAFETY: free C string allocated in Go using the correct deallocator.
             unsafe { wgFreePtr(out_interface_name as *mut _) };
 
-            let wintun_interface = WintunInterface {
-                name: wintun_iface_name?,
-                luid: out_interface_luid,
+            // On conversion failure the live tunnel must be turned off:
+            // returning Err without wgTurnOff would leak the Go device
+            // (threads, sockets, Wintun adapter) since Tunnel (and its
+            // Drop) is never constructed.
+            let wintun_interface = match wintun_iface_name {
+                Ok(name) => WintunInterface {
+                    name,
+                    luid: out_interface_luid,
+                },
+                Err(err) => {
+                    unsafe { wgTurnOff(tunnel_handle) };
+                    return Err(err);
+                }
             };
 
             Ok(Self {

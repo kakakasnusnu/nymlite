@@ -14,7 +14,7 @@ pub mod segmented;
 pub mod toggles;
 pub mod tooltips;
 
-use eframe::egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect};
+use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, pos2, vec2};
 
 /// Measures a single line of text in the given font.
 pub fn text_width(painter: &Painter, text: &str, font: FontId) -> f32 {

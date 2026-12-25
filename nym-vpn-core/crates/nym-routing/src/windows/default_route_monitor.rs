@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::{
-    Error, InterfaceAndGateway, Result, get_best_default_route,
-    get_best_default_route::route_has_gateway,
+    get_best_default_route, get_best_default_route::route_has_gateway, Error, InterfaceAndGateway,
+    Result,
 };
 use crate::debounce::BurstGuard;
 
@@ -17,9 +17,9 @@ use windows::Win32::{
     Foundation::HANDLE,
     NetworkManagement::{
         IpHelper::{
-            CancelMibChangeNotify2, ConvertInterfaceLuidToIndex, MIB_IPFORWARD_ROW2,
+            CancelMibChangeNotify2, ConvertInterfaceLuidToIndex, NotifyIpInterfaceChange,
+            NotifyRouteChange2, NotifyUnicastIpAddressChange, MIB_IPFORWARD_ROW2,
             MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
-            NotifyIpInterfaceChange, NotifyRouteChange2, NotifyUnicastIpAddressChange,
         },
         Ndis::NET_LUID_LH,
     },
@@ -119,31 +119,73 @@ unsafe impl Send for DefaultRouteMonitor {}
 
 impl Drop for DefaultRouteMonitor {
     fn drop(&mut self) {
+        // Cancel all notifications first, while the context is still
+        // alive. If any cancellation fails, the callback may still fire
+        // into the context — free it only when every cancel succeeded;
+        // otherwise leak it (bounded: one context per failed teardown)
+        // rather than risk a use-after-free.
+        let mut all_cancelled = true;
+        if let Some((h1, h2, h3)) = self.notify_change_handles.as_mut() {
+            for handle in [h1, h2, h3] {
+                if handle.cancel().is_err() {
+                    all_cancelled = false;
+                }
+            }
+        }
         drop(self.notify_change_handles.take());
         // SAFETY: This pointer was created by Box::into_raw and is not modified since then.
         // This drop function is also only called once
         let context = unsafe { Box::from_raw(self.context as *mut ContextAndBurstGuard) };
+        if !all_cancelled {
+            tracing::error!(
+                "failed to cancel route-change notifications; leaking monitor context \
+                 to keep the callback target valid"
+            );
+            std::mem::forget(context);
+            return;
+        }
 
-        // Stop the burst guard
-        let context = context.burst_guard.into_inner().unwrap();
+        // Stop the burst guard (recover from mutex poisoning instead of
+        // panicking inside Drop).
+        let context = context
+            .burst_guard
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         context.stop();
     }
 }
 
-struct NotifyChangeHandle(HANDLE);
+struct NotifyChangeHandle {
+    handle: HANDLE,
+    cancelled: bool,
+}
 
 /// SAFETY: NotifyChangeHandle is `Send` since it holds sole ownership of a pointer provided by C
 unsafe impl Send for NotifyChangeHandle {}
 
+impl NotifyChangeHandle {
+    /// Cancels the change notification. Idempotent; returns Err only
+    /// when the underlying cancellation fails.
+    fn cancel(&mut self) -> std::result::Result<(), windows::core::Error> {
+        if self.cancelled {
+            return Ok(());
+        }
+        // SAFETY: self.handle points to a handle allocated by windows
+        // for a key we registered; non-null for live handles.
+        unsafe { CancelMibChangeNotify2(self.handle) }.ok()?;
+        self.cancelled = true;
+        Ok(())
+    }
+}
+
 impl Drop for NotifyChangeHandle {
     fn drop(&mut self) {
-        // SAFETY: There is no clear safety specification on this function. However self.0 should
-        // point to a handle that has been allocated by windows and should be non-null. Even
-        // if it would be null that would cause a panic rather than UB.
-        if let Err(e) = unsafe { CancelMibChangeNotify2(self.0) }.ok() {
-            // If this callback is called after we free the context that could result in UB, in
-            // order to avoid that we panic.
-            panic!("Could not cancel change notification callback: {e}")
+        if let Err(e) = self.cancel() {
+            // Best effort only here: DefaultRouteMonitor's Drop does
+            // the coordinated cancel-then-maybe-leak. A failure here
+            // (handle dropped standalone) is logged, not panicked —
+            // panicking inside Drop risks abort during unwind.
+            tracing::error!("Could not cancel change notification callback: {e}");
         }
     }
 }
@@ -256,7 +298,10 @@ impl DefaultRouteMonitor {
         }
         .ok()
         .map_err(Error::RegisterNotifyRouteCallback)?;
-        let notify_route_change_handle = NotifyChangeHandle(handle_ptr);
+        let notify_route_change_handle = NotifyChangeHandle {
+            handle: handle_ptr,
+            cancelled: false,
+        };
 
         let mut handle_ptr = HANDLE::default();
         // SAFETY: No clear safety specifications, context_ptr must be valid for as long as handle
@@ -272,7 +317,10 @@ impl DefaultRouteMonitor {
         }
         .ok()
         .map_err(Error::RegisterNotifyIpInterfaceCallback)?;
-        let notify_interface_change_handle = NotifyChangeHandle(handle_ptr);
+        let notify_interface_change_handle = NotifyChangeHandle {
+            handle: handle_ptr,
+            cancelled: false,
+        };
 
         let mut handle_ptr = HANDLE::default();
         // SAFETY: No clear safety specifications, context_ptr must be valid for as long as handle
@@ -288,7 +336,10 @@ impl DefaultRouteMonitor {
         }
         .ok()
         .map_err(Error::RegisterNotifyUnicastIpAddressCallback)?;
-        let notify_address_change_handle = NotifyChangeHandle(handle_ptr);
+        let notify_address_change_handle = NotifyChangeHandle {
+            handle: handle_ptr,
+            cancelled: false,
+        };
 
         Ok((
             notify_route_change_handle,

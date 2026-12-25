@@ -4,7 +4,7 @@
 #[cfg(target_os = "android")]
 use std::os::fd::RawFd;
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{c_char, c_void, CStr, CString},
     fmt,
     net::{IpAddr, SocketAddr},
     str::FromStr,
@@ -17,8 +17,8 @@ use nym_windows::net::AddressFamily;
 use zeroize::Zeroizing;
 
 use super::{
-    Error, LoggingCallback, PeerConfig, PeerEndpointUpdate, Result, uapi::UapiConfigBuilder,
-    wireguard_go::TunnelStats,
+    uapi::UapiConfigBuilder, wireguard_go::TunnelStats, Error, LoggingCallback, PeerConfig,
+    PeerEndpointUpdate, Result,
 };
 #[cfg(feature = "amnezia")]
 use crate::amnezia::AmneziaConfig;
@@ -244,9 +244,23 @@ impl Tunnel {
             // SAFETY: free C string allocated in Go using the correct deallocator.
             unsafe { wgFreePtr(out_listen_addr as *mut _) };
 
-            let listen_addr = listen_addr?;
-            let listen_addr =
-                SocketAddr::from_str(&listen_addr).map_err(|_| Error::ParseListenAddr)?;
+            // Stop the live proxy on any failure below: returning Err
+            // without wgNetStopUDPConnectionProxy leaks the Go proxy
+            // handle (its Drop only runs once constructed).
+            let listen_addr = match listen_addr {
+                Ok(addr) => addr,
+                Err(err) => {
+                    unsafe { wgNetStopUDPConnectionProxy(udp_proxy_handle) };
+                    return Err(err);
+                }
+            };
+            let listen_addr = match SocketAddr::from_str(&listen_addr) {
+                Ok(addr) => addr,
+                Err(_) => {
+                    unsafe { wgNetStopUDPConnectionProxy(udp_proxy_handle) };
+                    return Err(Error::ParseListenAddr);
+                }
+            };
 
             Ok(InTunnelUdpConnectionProxy::new(
                 udp_proxy_handle,
@@ -296,9 +310,21 @@ impl Tunnel {
             // SAFETY: free C string allocated in Go using the correct deallocator.
             unsafe { wgFreePtr(out_listen_addr as *mut _) };
 
-            let listen_addr = listen_addr?;
-            let listen_addr =
-                SocketAddr::from_str(&listen_addr).map_err(|_| Error::ParseListenAddr)?;
+            // Stop the live proxy on any failure below (see UDP proxy).
+            let listen_addr = match listen_addr {
+                Ok(addr) => addr,
+                Err(err) => {
+                    unsafe { wgNetStopTCPConnectionProxy(tcp_proxy_handle) };
+                    return Err(err);
+                }
+            };
+            let listen_addr = match SocketAddr::from_str(&listen_addr) {
+                Ok(addr) => addr,
+                Err(_) => {
+                    unsafe { wgNetStopTCPConnectionProxy(tcp_proxy_handle) };
+                    return Err(Error::ParseListenAddr);
+                }
+            };
 
             Ok(InTunnelTcpConnectionProxy::new(
                 tcp_proxy_handle,

@@ -15,6 +15,23 @@ on:
       - ".github/workflows/nymlite.yml"
 
 jobs:
+  # Advisory-only for now: reports known-vulnerable deps in both
+  # lockfiles without blocking the build (triage warnings before
+  # making this a gate).
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Audit nymlite-desktop
+        working-directory: nymlite-desktop
+        run: cargo audit
+        continue-on-error: true
+      - name: Audit nym-vpn-core
+        working-directory: nym-vpn-core
+        run: cargo audit
+        continue-on-error: true
+
   test:
     runs-on: windows-latest
     # Short paths: the nymtech/nym git checkout contains >260-char paths

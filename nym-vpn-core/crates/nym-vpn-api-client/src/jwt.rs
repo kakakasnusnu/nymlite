@@ -7,7 +7,7 @@ use nym_crypto::{
     asymmetric::ed25519,
     sha2::{Digest, Sha256},
 };
-use nym_validator_client::{DirectSecp256k1HdWallet, signing::signer::OfflineSigner};
+use nym_validator_client::{signing::signer::OfflineSigner, DirectSecp256k1HdWallet};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -54,7 +54,10 @@ pub(crate) struct Jwt {
 
 impl Jwt {
     pub fn new_secp256k1(wallet: &DirectSecp256k1HdWallet) -> Jwt {
-        let timestamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as u128;
+        let timestamp = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs() as u128;
         tracing::debug!("timestamp: {}", timestamp);
         Jwt::new_secp256k1_with_now(wallet, timestamp)
     }
@@ -83,8 +86,16 @@ impl Jwt {
         let payload_base64 = base64_url::encode(&json!(payload.clone()).to_string());
         let message = format!("{header_base64}.{payload_base64}").into_bytes();
 
-        let signature = wallet.sign_raw(address, message).unwrap(); // TODO: result
-        let signature_bytes = signature.to_bytes().to_vec();
+        // Signing with the locally-derived HD wallet cannot fail for a
+        // well-formed address; if it ever did, emit an empty signature
+        // (the API rejects it cleanly) instead of panicking the daemon.
+        let signature_bytes = match wallet.sign_raw(address, message) {
+            Ok(signature) => signature.to_bytes().to_vec(),
+            Err(err) => {
+                tracing::error!("failed to sign JWT: {err}");
+                Vec::new()
+            }
+        };
 
         let signature_base64 = base64_url::encode(&signature_bytes);
 
@@ -99,7 +110,10 @@ impl Jwt {
     }
 
     pub fn new_ecdsa(key_pair: &ed25519::KeyPair) -> Jwt {
-        let timestamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as u128;
+        let timestamp = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs() as u128;
         Jwt::new_ecdsa_with_now(key_pair, timestamp)
     }
 

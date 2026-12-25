@@ -35,12 +35,10 @@ pub(crate) type Transport = Connector<tokio::net::windows::named_pipe::NamedPipe
 /// next to `nym-vpnd.exe` in the install directory.
 const EXPECTED_CLIENT_EXE: &str = "NymLite.exe";
 
-/// Expected client path: `NymLite.exe` next to this daemon executable.
-fn expected_client_path() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()?
-        .parent()
-        .map(|dir| dir.join(EXPECTED_CLIENT_EXE))
+/// Expected client path for a daemon at `daemon_exe`:
+/// `NymLite.exe` next to it. Pure; unit-tested.
+fn expected_client_path_for(daemon_exe: &Path) -> Option<PathBuf> {
+    daemon_exe.parent().map(|dir| dir.join(EXPECTED_CLIENT_EXE))
 }
 
 /// Case-insensitive exact-path equality for Windows paths (separator
@@ -54,9 +52,17 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
+/// Whether `client_exe` is the expected sibling client of the daemon
+/// at `daemon_exe`. Pure; unit-tested.
+fn client_is_expected_for(daemon_exe: &Path, client_exe: &Path) -> bool {
+    expected_client_path_for(daemon_exe).is_some_and(|expected| paths_equal(client_exe, &expected))
+}
+
 /// Whether `client_exe` is the expected sibling client of this daemon.
 fn client_is_expected(client_exe: &Path) -> bool {
-    expected_client_path().is_some_and(|expected| paths_equal(client_exe, &expected))
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|daemon_exe| client_is_expected_for(&daemon_exe, client_exe))
 }
 
 fn verify(stream: &Connector<NamedPipeServer>) -> Result<(), nym_windows::process::Error> {
@@ -119,6 +125,24 @@ mod tests {
             Path::new(r"C:\Program Files\NymLite\NymLite.exe"),
             Path::new(r"\\?\C:\Program Files\NymLite\NymLite.exe"),
         ));
+    }
+
+    #[test]
+    fn sibling_client_of_daemon_matches_explicitly() {
+        let daemon = Path::new(r"C:\Program Files\NymLite\nym-vpnd.exe");
+        assert!(client_is_expected_for(
+            daemon,
+            Path::new(r"C:\Program Files\NymLite\NymLite.exe"),
+        ));
+        assert!(!client_is_expected_for(
+            daemon,
+            Path::new(r"C:\Users\mallory\Downloads\NymLite.exe"),
+        ));
+        assert!(!client_is_expected_for(
+            daemon,
+            Path::new(r"C:\Program Files\NymLite\nym-vpnc.exe"),
+        ));
+        assert!(!client_is_expected_for(daemon, Path::new("nym-vpnd.exe")));
     }
 
     #[test]

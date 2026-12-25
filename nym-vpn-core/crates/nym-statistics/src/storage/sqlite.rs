@@ -71,6 +71,25 @@ impl SqliteStatsStorageManager {
         )
         .execute(&self.connection_pool)
         .await?;
+        // Bound the backlog: reports are only deleted after a
+        // successful send, so an unreachable statistics API would
+        // otherwise grow this table without limit for as long as the
+        // daemon runs. Drop the oldest excess beyond the cap.
+        let _ = self.prune_pending_session_reports().await;
+        Ok(())
+    }
+
+    /// Deletes the oldest pending reports beyond `MAX_PENDING_REPORTS`.
+    /// Runtime (non-macro) query: no .sqlx cache entry needed.
+    async fn prune_pending_session_reports(&self) -> Result<(), StatsStorageError> {
+        const MAX_PENDING_REPORTS: i64 = 1000;
+        sqlx::query(
+            "DELETE FROM pending_session_report WHERE id IN \
+             (SELECT id FROM pending_session_report ORDER BY id LIMIT -1 OFFSET ?)",
+        )
+        .bind(MAX_PENDING_REPORTS)
+        .execute(&self.connection_pool)
+        .await?;
         Ok(())
     }
 

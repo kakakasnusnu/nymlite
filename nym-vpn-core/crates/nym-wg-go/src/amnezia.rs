@@ -82,7 +82,8 @@ impl AmneziaConfig {
     ///
     /// Attempts to retry if there is a collision in [H1, H2, H3, H4]. This should
     /// almost never happen given the range available (5 to i32::MAX) unless the provided
-    /// rng is bad. If the rng is bad, then amneziawg will break anyways so we panic.
+    /// rng is bad. If the rng is bad, amneziawg will break anyways — fall back to
+    /// the fixed BASE configuration instead of panicking the daemon.
     pub fn rand(rng: &mut impl Rng) -> Self {
         for _ in 0..16 {
             let c = Self {
@@ -100,7 +101,8 @@ impl AmneziaConfig {
                 return c;
             }
         }
-        panic!("this should not be possible");
+        tracing::error!("amnezia rng produced only colliding magic headers; falling back to BASE");
+        BASE.clone()
     }
 
     /// Adds the contained AmneziaWG parameters to the UAPI Config

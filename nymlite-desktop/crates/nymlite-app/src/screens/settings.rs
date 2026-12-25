@@ -845,6 +845,7 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
                 }
             }
             Action::RemoveSplitApp(path) => {
+                app.account_ui.settings_ui.split_icons.evict(&path);
                 app.remove_split_tunnel_app(path);
             }
             Action::ApplyGeo(settings) => app.apply_geo_exclusion(settings),
