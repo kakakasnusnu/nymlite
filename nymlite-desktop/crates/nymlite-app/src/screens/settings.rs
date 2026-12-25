@@ -288,6 +288,7 @@ pub struct GeoDraft {
 pub struct SettingsUiState {
     pub search_query: String,
     pub confirm_forget: bool,
+    pub confirm_stats_reset: bool,
     pub copy_label: &'static str,
     pub copy_until: Option<Instant>,
     pub advanced_open: bool,
@@ -313,6 +314,7 @@ impl Default for SettingsUiState {
         Self {
             search_query: String::new(),
             confirm_forget: false,
+            confirm_stats_reset: false,
             copy_label: "Copy",
             copy_until: None,
             advanced_open: false,
@@ -473,6 +475,9 @@ struct Snapshot {
     account_refreshing: bool,
     forget_busy: bool,
     confirm_forget: bool,
+    confirm_stats_reset: bool,
+    /// Optimistic SOCKS5 toggle while its RPC is in flight.
+    socks5_desired: Option<bool>,
     copy_label: &'static str,
     daemon: Option<DaemonState>,
     launch_with_windows: bool,
@@ -561,6 +566,8 @@ enum Action {
     SetResetUsedOnRefresh(bool),
     SetEnableQuad9(bool),
     ResetStatsSeed,
+    StartStatsReset,
+    CancelStatsReset,
     SetSocks5Enabled(bool),
     ToggleLogs,
     OpenLogsFolder,
@@ -602,6 +609,8 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
         account_refreshing: app.account_ui.account_refreshing,
         forget_busy: app.account_ui.forget_busy,
         confirm_forget: app.account_ui.settings_ui.confirm_forget,
+        confirm_stats_reset: app.account_ui.settings_ui.confirm_stats_reset,
+        socks5_desired: app.socks5_desired,
         copy_label: app.account_ui.settings_ui.copy_label,
         daemon: app.daemon.clone(),
         launch_with_windows: crate::shell::launch_on_startup(),
@@ -846,7 +855,12 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, _now: f64) {
             }
             Action::SetResetUsedOnRefresh(value) => app.set_reset_used_on_refresh(value),
             Action::SetEnableQuad9(value) => app.set_enable_quad9(value),
-            Action::ResetStatsSeed => app.reset_network_stats_seed(),
+            Action::ResetStatsSeed => {
+                app.account_ui.settings_ui.confirm_stats_reset = false;
+                app.reset_network_stats_seed();
+            }
+            Action::StartStatsReset => app.account_ui.settings_ui.confirm_stats_reset = true,
+            Action::CancelStatsReset => app.account_ui.settings_ui.confirm_stats_reset = false,
             Action::SetSocks5Enabled(value) => app.set_socks5_enabled(value),
             Action::ToggleLogs => toggle_logs(app),
             Action::OpenLogsFolder => open_logs_folder(app),
@@ -1585,10 +1599,10 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
                 );
                 row_desc(
                     ui,
-                    "Traffic is blocked whenever the tunnel is connecting, reconnecting or \
-                     in an error state, so nothing can leak unprotected while a connection \
-                     is being established or recovered. This is always active and cannot be \
-                     turned off.",
+                    "Enforced by the VPN service, not a NymLite setting: traffic is \
+                     blocked whenever the tunnel is connecting, reconnecting or in an \
+                     error state, so nothing can leak unprotected while a connection is \
+                     being established or recovered. Always active; cannot be turned off.",
                 );
             },
             |ui| {
@@ -1598,8 +1612,9 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
                     let _ = tooltips::attach_titled_tooltip(
                         response,
                         "Kill switch",
-                        "Always on: the VPN service blocks all non-tunnel traffic while \
-                         connecting, reconnecting or in an error state. It cannot be turned off.",
+                        "Always on (daemon-enforced, not a NymLite setting): the VPN \
+                         service blocks all non-tunnel traffic while connecting, \
+                         reconnecting or in an error state. It cannot be turned off.",
                     );
                 });
             },
@@ -1631,9 +1646,10 @@ fn startup_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
                     ui,
                     config.lockdown_mode,
                     "Lockdown",
-                    "Kill switch: block all non-tunnel traffic whenever the VPN is disconnected. \
-                     Enforced by the VPN service, so it stays active during startup and while \
-                     the app is closed.",
+                    "Lockdown: block all non-tunnel traffic whenever the VPN is \
+                     disconnected (extends the always-on kill switch to the fully \
+                     disconnected state). Enforced by the VPN service, so it stays \
+                     active during startup and while the app is closed.",
                 ) {
                     actions.push(Action::SetLockdownMode(value));
                 }
@@ -1942,13 +1958,28 @@ fn privacy_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
                 row_desc(ui, "Keep sending anonymous statistics while disconnected.");
             },
             |ui| {
-                if let Some(value) = toggle_control(
-                    ui,
-                    config.network_stats.allow_disconnected,
-                    "Statistics when disconnected",
-                    "Keep sending anonymous statistics while disconnected.",
-                ) {
+                if config.network_stats.enabled
+                    && let Some(value) = toggle_control(
+                        ui,
+                        config.network_stats.allow_disconnected,
+                        "Statistics when disconnected",
+                        "Keep sending anonymous statistics while disconnected. \
+                         Requires Network statistics to be on.",
+                    )
+                {
                     actions.push(Action::SetStatsDisconnected(value));
+                } else if !config.network_stats.enabled {
+                    let mut current = config.network_stats.allow_disconnected;
+                    let response = ui
+                        .scope_builder(UiBuilder::new().disabled(), |ui| {
+                            toggles::toggle(ui, &mut current)
+                        })
+                        .inner;
+                    let _ = tooltips::attach_titled_tooltip(
+                        response,
+                        "Statistics when disconnected",
+                        "Turn on Network statistics first.",
+                    );
                 }
             },
         );
@@ -1990,8 +2021,17 @@ fn privacy_card(ui: &mut Ui, width: f32, snapshot: &Snapshot, actions: &mut Vec<
                 );
             },
             |ui| {
-                if buttons::small_button(ui, "Reset identity", ButtonStyle::Secondary).clicked() {
-                    actions.push(Action::ResetStatsSeed);
+                if snapshot.confirm_stats_reset {
+                    if buttons::small_button(ui, "Confirm reset", ButtonStyle::Danger).clicked() {
+                        actions.push(Action::ResetStatsSeed);
+                    }
+                    if buttons::small_button(ui, "Cancel", ButtonStyle::Secondary).clicked() {
+                        actions.push(Action::CancelStatsReset);
+                    }
+                } else if buttons::small_button(ui, "Reset identity", ButtonStyle::Secondary)
+                    .clicked()
+                {
+                    actions.push(Action::StartStatsReset);
                 }
             },
         );
@@ -2204,8 +2244,15 @@ fn advanced_card(
         // Enabling listens on 127.0.0.1:1080 routed via the configured exit.
         {
             let status = snapshot.socks5_status.as_ref();
-            let enabled = status.is_some_and(|s| s.state != Socks5State::Disabled);
+            // Optimistic while the enable/disable RPC is in flight; an
+            // Error state still renders off (not "on").
+            let reported = status
+                .is_some_and(|s| matches!(s.state, Socks5State::Idle | Socks5State::Connected));
+            let enabled = snapshot.socks5_desired.unwrap_or(reported);
             let desc = match status {
+                None if snapshot.socks5_desired.is_some() => {
+                    "Local SOCKS5 proxy (127.0.0.1:1080 via your exit). Applying…".to_owned()
+                }
                 None => {
                     "Local SOCKS5 proxy (127.0.0.1:1080 via your exit). Loading status…".to_owned()
                 }

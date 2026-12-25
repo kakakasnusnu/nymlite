@@ -2142,6 +2142,20 @@ fn paint_route_side(
     let badge_pad = 6.0;
     let badge_gap = 6.0;
     let badge_heights = 19.0;
+    // Cap badges to the card width: drop trailing badges that would
+    // overflow the right edge on narrow cards.
+    let avail_badges_w = (right - left).max(0.0);
+    let mut kept_w = 0.0f32;
+    badges_list.retain(|(text, _)| {
+        let w = badges::badge_width(painter, text, badge_font, badge_pad);
+        let needed = kept_w + if kept_w > 0.0 { badge_gap } else { 0.0 } + w;
+        if needed <= avail_badges_w {
+            kept_w = needed;
+            true
+        } else {
+            false
+        }
+    });
     let badges_w: f32 = badges_list
         .iter()
         .map(|(text, _)| badges::badge_width(painter, text, badge_font, badge_pad))
@@ -2194,6 +2208,10 @@ fn paint_route_side(
         bx += w + badge_gap;
     }
 
+    let _ = tooltips::attach_tooltip(
+        response.clone(),
+        &format!("{}: {} — click to change", hop.label(), display.title),
+    );
     if hovered {
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
         response.clicked()

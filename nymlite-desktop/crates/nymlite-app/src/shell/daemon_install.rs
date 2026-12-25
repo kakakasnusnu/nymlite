@@ -476,12 +476,23 @@ fn verify_installer(
             e.replace(&path.to_string_lossy().to_string(), &file_name)
         )
     })?;
-    if let Some(expected) = expected
-        && sha256 != expected
-    {
-        return Err(format!(
-            "Refusing to install: checksum mismatch (expected {expected}, got {sha256})."
-        ));
+    // Fail closed: without an expected checksum from the release's own
+    // checksums.txt the download path must not proceed on signature alone.
+    // (The bundled-payload caller passes None for the daemon binary itself,
+    // which is verified against the bundled manifest before this point.)
+    match expected {
+        Some(expected) if sha256 != expected => {
+            return Err(format!(
+                "Refusing to install: checksum mismatch (expected {expected}, got {sha256})."
+            ));
+        }
+        Some(_) => {}
+        None => {
+            return Err(
+                "Refusing to install: no expected checksum for this download (checksums.txt entry missing)."
+                    .to_owned(),
+            );
+        }
     }
     Ok((sha256, signer))
 }
@@ -588,7 +599,8 @@ pub fn prepare_bundled(send: std::sync::mpsc::Sender<DaemonInstallEvent>) {
         return;
     }
     let vpnd = payload_dir.join("nym-vpnd.exe");
-    let (sha256, signer) = match verify_installer(&vpnd, None) {
+    let bundled_expected = find_checksum(BUNDLED_PAYLOAD_SHA256SUMS, "nym-vpnd.exe");
+    let (sha256, signer) = match verify_installer(&vpnd, bundled_expected.as_deref()) {
         Ok(pair) => pair,
         Err(e) => {
             fail(e);

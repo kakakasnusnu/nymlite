@@ -175,6 +175,9 @@ enum SettingValue {
 struct PendingSetting {
     field: SettingField,
     previous: SettingValue,
+    /// Authoritative config revision when the RPC was sent; a failure
+    /// arriving after a newer config event must not roll back over it.
+    config_revision: u64,
 }
 
 /// Kind of an ordered settings apply chain; drives which draft the Settings
@@ -243,16 +246,55 @@ pub struct AccountBookkeeping {
 }
 
 impl AccountBookkeeping {
+    /// Registers an in-flight setting. A second in-flight change to the
+    /// same field supersedes the first: the new entry inherits the
+    /// earliest `previous` so a rollback restores the original value,
+    /// and the superseded entry's late result is ignored.
+    fn insert_pending(
+        &mut self,
+        id: RequestId,
+        field: SettingField,
+        previous: SettingValue,
+        config_revision: u64,
+    ) {
+        let previous = match self
+            .pending_settings
+            .iter()
+            .find(|(_, pending)| pending.field == field)
+            .map(|(existing_id, pending)| (*existing_id, pending.previous.clone()))
+        {
+            Some((existing_id, earliest)) => {
+                self.pending_settings.remove(&existing_id);
+                earliest
+            }
+            None => previous,
+        };
+        self.pending_settings.insert(
+            id,
+            PendingSetting {
+                field,
+                previous,
+                config_revision,
+            },
+        );
+    }
+
     /// Clears in-flight bookkeeping after a daemon session ends/goes down.
     /// Returns the in-flight chain step so the caller can roll its optimistic
     /// value back (committed steps stay applied until the authoritative
     /// config arrives; the screen draft is kept like the Locations draft).
-    fn reset_pending(&mut self) -> Option<(SettingField, SettingValue)> {
-        self.pending_settings.clear();
-        let aborted = self
-            .pending_chain
-            .take()
-            .map(|chain| (chain.step_field, chain.step_previous));
+    fn reset_pending(&mut self) -> Vec<(SettingField, SettingValue)> {
+        // Every unconfirmed single setting must be rolled back by the
+        // caller, not silently dropped (bridge-death path).
+        let mut rollbacks: Vec<(SettingField, SettingValue)> = self
+            .pending_settings
+            .drain()
+            .map(|(_, pending)| (pending.field, pending.previous))
+            .collect();
+        if let Some(chain) = self.pending_chain.take() {
+            rollbacks.push((chain.step_field, chain.step_previous));
+        }
+        let aborted = rollbacks;
         self.pending_split_tunnel_query = None;
         self.split_tunnel_query_attempted = false;
         self.split_tunnel_query_retry_after = None;
@@ -269,6 +311,7 @@ impl AccountBookkeeping {
         self.onboarding.pending = None;
         self.onboarding.error = None;
         self.settings_ui.confirm_forget = false;
+        self.settings_ui.confirm_stats_reset = false;
         if self.account_links.is_none() {
             self.onboarding.links_requested = false;
         }
@@ -402,6 +445,9 @@ pub struct NymLiteApp {
     /// the split-tunnel support query) so Settings doesn't spin on RPCs.
     socks5_status_retry_after: Option<Instant>,
     pending_socks5_action: Option<RequestId>,
+    /// Desired SOCKS5 toggle while its RPC is in flight (optimistic);
+    /// cleared when the action result arrives / a fresh status does.
+    pub socks5_desired: Option<bool>,
     pending_stats_seed_reset: Option<RequestId>,
 
     // Settings and account (Phase 4)
@@ -553,6 +599,7 @@ impl NymLiteApp {
             pending_socks5_status: None,
             socks5_status_retry_after: None,
             pending_socks5_action: None,
+            socks5_desired: None,
             pending_stats_seed_reset: None,
             account_ui: AccountBookkeeping::default(),
             notice: None,
@@ -1111,7 +1158,16 @@ impl NymLiteApp {
         self.pending_connect = None;
         self.pending_disconnect = None;
         self.pending_reconnect = None;
-        self.pending_mode = None;
+        if let Some(pending) = self.pending_mode.take() {
+            // Restore the last daemon-authoritative two-hop value so the
+            // unconfirmed optimistic mode does not linger after bridge death.
+            let restored = self
+                .authoritative_two_hop
+                .unwrap_or(pending.previous_two_hop);
+            if let Some(config) = self.config.as_mut() {
+                config.enable_two_hop = restored;
+            }
+        }
         self.cancel_refresh_state();
         self.pending_gateways.clear();
         self.gateways_loading.clear();
@@ -1120,9 +1176,10 @@ impl NymLiteApp {
         self.socks5_status = None;
         self.socks5_status_retry_after = None;
         self.pending_socks5_action = None;
+        self.socks5_desired = None;
         self.pending_stats_seed_reset = None;
         crate::screens::locations::reset_pending(self); // Phase 3 hook
-        if let Some((field, previous)) = self.account_ui.reset_pending() {
+        for (field, previous) in self.account_ui.reset_pending() {
             self.rollback_setting(field, previous);
         }
     }
@@ -1404,7 +1461,11 @@ impl NymLiteApp {
         }
         if let Some(pending) = self.account_ui.pending_settings.remove(&id) {
             if let Err(err) = result {
-                self.rollback_setting(pending.field, pending.previous);
+                // A newer authoritative config arrived mid-RPC: trust it
+                // over the stale captured previous value.
+                if pending.config_revision == self.config_revision {
+                    self.rollback_setting(pending.field, pending.previous);
+                }
                 let text = friendly_error(command, &err);
                 self.push_notice(NoticeKind::Danger, text);
             }
@@ -1554,6 +1615,7 @@ impl NymLiteApp {
         }
         if self.pending_socks5_action == Some(id) {
             self.pending_socks5_action = None;
+            self.socks5_desired = None;
             match result {
                 Ok(_) => {
                     self.socks5_status = None;
@@ -1873,13 +1935,9 @@ impl NymLiteApp {
                         _ => {}
                     }
                 }
-                self.account_ui.pending_settings.insert(
-                    id,
-                    PendingSetting {
-                        field,
-                        previous: SettingValue::Bool(current),
-                    },
-                );
+                let revision = self.config_revision;
+                self.account_ui
+                    .insert_pending(id, field, SettingValue::Bool(current), revision);
             }
             None => {
                 let text = friendly_error(label, "Bridge unavailable");
@@ -1929,12 +1987,12 @@ impl NymLiteApp {
                 if let Some(config) = self.config.as_mut() {
                     config.bridge_mode = mode;
                 }
-                self.account_ui.pending_settings.insert(
+                let revision = self.config_revision;
+                self.account_ui.insert_pending(
                     id,
-                    PendingSetting {
-                        field: SettingField::BridgeMode,
-                        previous: SettingValue::BridgeMode(previous),
-                    },
+                    SettingField::BridgeMode,
+                    SettingValue::BridgeMode(previous),
+                    revision,
                 );
             }
             None => {
@@ -1990,9 +2048,9 @@ impl NymLiteApp {
                 if let Some(config) = self.config.as_mut() {
                     mutate(config);
                 }
+                let revision = self.config_revision;
                 self.account_ui
-                    .pending_settings
-                    .insert(id, PendingSetting { field, previous });
+                    .insert_pending(id, field, previous, revision);
             }
             None => {
                 let text = friendly_error(label, "Bridge unavailable");
@@ -2263,6 +2321,9 @@ impl NymLiteApp {
             Command::DisableSocks5
         };
         self.pending_socks5_action = self.bridge.as_ref().and_then(|bridge| bridge.send(command));
+        if self.pending_socks5_action.is_some() {
+            self.socks5_desired = Some(enabled);
+        }
         if self.pending_socks5_action.is_none() {
             let text = friendly_error("SOCKS5 proxy", "Bridge unavailable");
             self.push_notice(NoticeKind::Danger, text);
@@ -3948,6 +4009,7 @@ pub(crate) mod tests {
             pending_socks5_status: None,
             socks5_status_retry_after: None,
             pending_socks5_action: None,
+            socks5_desired: None,
             pending_stats_seed_reset: None,
             account_ui: AccountBookkeeping::default(),
             notice: None,
@@ -4685,6 +4747,68 @@ pub(crate) mod tests {
         );
         assert!(!app.config.as_ref().unwrap().residential_exit);
         assert!(!app.config.as_ref().unwrap().datacenter_exit);
+    }
+
+    #[test]
+    fn bridge_death_rolls_back_unconfirmed_single_setting() {
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
+        app.set_allow_lan(true);
+        let _outgoing = commands.try_recv().expect("setting command queued");
+        assert!(app.config.as_ref().unwrap().allow_lan, "optimistic on");
+
+        events
+            .send(BridgeEvent::Daemon(DaemonState::Down(
+                "daemon went down".to_owned(),
+            )))
+            .unwrap();
+        app.pump_bridge();
+
+        assert!(
+            !app.config.as_ref().unwrap().allow_lan,
+            "bridge death must roll back the unconfirmed optimistic value"
+        );
+    }
+
+    #[test]
+    fn stale_setting_failure_does_not_overwrite_newer_config() {
+        let (mut app, mut commands, events) = test_app(VpnServiceConfig::default());
+        app.set_allow_lan(true);
+        let outgoing = commands.try_recv().expect("setting command queued");
+        assert!(app.config.as_ref().unwrap().allow_lan);
+
+        // Authoritative config arrives mid-RPC confirming allow_lan=true.
+        let mut authoritative = VpnServiceConfig::default();
+        authoritative.allow_lan = true;
+        events
+            .send(BridgeEvent::Config(Box::new(authoritative)))
+            .unwrap();
+        app.pump_bridge();
+
+        app.handle_command_result(
+            outgoing.id,
+            "Set LAN access",
+            Err("late failure".to_owned()),
+        );
+        assert!(
+            app.config.as_ref().unwrap().allow_lan,
+            "stale rollback must not overwrite the newer daemon config"
+        );
+    }
+
+    #[test]
+    fn superseded_setting_failure_rolls_back_to_original_value() {
+        let (mut app, mut commands, _events) = test_app(VpnServiceConfig::default());
+        app.set_allow_lan(true);
+        let _first = commands.try_recv().expect("first toggle queued");
+        app.set_allow_lan(false);
+        let second = commands.try_recv().expect("second toggle queued");
+        assert!(!app.config.as_ref().unwrap().allow_lan);
+
+        app.handle_command_result(second.id, "Set LAN access", Err("boom".to_owned()));
+        assert!(
+            !app.config.as_ref().unwrap().allow_lan,
+            "rollback targets the original value, not the intermediate one"
+        );
     }
 
     #[test]

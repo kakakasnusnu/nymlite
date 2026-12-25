@@ -185,10 +185,14 @@ Section "NymLite" SecApp
 SectionEnd
 
 Section "Uninstall"
+  ; Stop a running app first so its files are not locked mid-delete.
+  nsExec::ExecToLog 'taskkill /IM NymLite.exe /F'
+  Sleep 500
   ReadRegStr $0 HKLM "Software\NymLite" "DaemonInstalledByUs"
   StrCpy $OptRemoveDaemon 0
   ${If} $0 == "1"
-    MessageBox MB_YESNO|MB_ICONQUESTION "Remove the Nym daemon service installed by this setup?$\r$\n$\r$\nA Nym daemon that was already on this computer before NymLite setup ran is never removed. Your NymLite settings and logs are kept." /SD IDYES IDYES +2
+    ; IDYES jumps +3 to StrCpy 1; IDNO falls through to StrCpy 0.
+    MessageBox MB_YESNO|MB_ICONQUESTION "Remove the Nym daemon service installed by this setup?$\r$\n$\r$\nA Nym daemon that was already on this computer before NymLite setup ran is never removed. Your NymLite settings and logs are kept." /SD IDYES IDYES +3
     StrCpy $OptRemoveDaemon 0
     Goto SkipDaemonAsk
     StrCpy $OptRemoveDaemon 1
@@ -198,7 +202,9 @@ Section "Uninstall"
   ${AndIf} $0 == "1"
     DetailPrint "Removing Nym daemon service..."
     nsExec::ExecToLog 'sc stop nym-vpnd'
+    Sleep 1000
     nsExec::ExecToLog 'sc delete nym-vpnd'
+    Sleep 1000
     ; Daemon payload files installed by --install-daemon.
     Delete "$INSTDIR\nym-vpnd.exe"
     Delete "$INSTDIR\nym-socks5-proxy.exe"
@@ -227,6 +233,8 @@ Section "Uninstall"
   Delete "$INSTDIR\NymLite.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
+  ; Best-effort: the elevated installer's HKCU is the installing user.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "NymLite"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\NymLite"
   DeleteRegKey HKLM "Software\NymLite"
 SectionEnd

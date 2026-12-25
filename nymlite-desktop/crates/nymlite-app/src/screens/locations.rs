@@ -1009,8 +1009,11 @@ fn derive_groups(
         }
         let point = (located > 0)
             .then(|| map::project((lat / located as f64) as f32, (lon / located as f64) as f32));
+        // Class mix describes the country as a whole, not the filtered
+        // view: counts over `all` so a Residential filter does not hide
+        // the datacenter share.
         let mut counts = ClassCounts::default();
-        for &index in &filtered {
+        for &index in &all {
             match nodes::gateway_class(&gateways[index]) {
                 NodeClass::Residential => counts.residential += 1,
                 NodeClass::Datacenter => counts.datacenter += 1,
@@ -1262,7 +1265,13 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
     ui_state.note_gateway_list(gateways);
     let loading = app.gateways_loading.contains(&gw_type);
     let error = app.gateways_error.get(&gw_type).cloned();
-    let pref = app.exit_class_pref;
+    // The class preference governs exit selection only; it must not
+    // filter (or appear to filter) the Entry list.
+    let pref = if is_exit {
+        app.exit_class_pref
+    } else {
+        ExitClass::Any
+    };
     let filter_active = !pref.is_any();
     let tunnel_active = matches!(
         app.tunnel,
@@ -1400,7 +1409,12 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                     // count chips when very narrow) so the merged single row
                     // never overflows at smaller effective widths / DPI.
                     let avail_w = ui.available_width();
-                    let class_w = segmented::segmented_size(ui.painter(), &options).x;
+                    // Class selection is exit-only (see `pref` above).
+                    let class_w = if is_exit {
+                        segmented::segmented_size(ui.painter(), &options).x
+                    } else {
+                        0.0
+                    };
                     let right_est = segmented::segmented_size(ui.painter(), &["Entry", "Exit"]).x
                         + segmented::segmented_size(ui.painter(), &["Map", "List"]).x
                         + 170.0
@@ -1414,24 +1428,32 @@ pub fn show(app: &mut NymLiteApp, ctx: &egui::Context, now: f64) {
                         "Search country, city, gateway or ASN",
                         search_w,
                     );
-                    let selected = match pref {
-                        ExitClass::Any => 0,
-                        ExitClass::Residential => 1,
-                        ExitClass::Datacenter => 2,
-                    };
-                    let size = segmented::segmented_size(ui.painter(), &options);
-                    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let class_click =
-                        segmented::segmented_at(ui, "loc-class", rect, &options, selected, true);
-                    if !pending_apply && let Some(index) = class_click {
-                        let cls = match index {
-                            0 => ExitClass::Any,
-                            1 => ExitClass::Residential,
-                            _ => ExitClass::Datacenter,
+                    if is_exit {
+                        let selected = match pref {
+                            ExitClass::Any => 0,
+                            ExitClass::Residential => 1,
+                            ExitClass::Datacenter => 2,
                         };
-                        actions.push(Action::SetExitClass(cls));
+                        let size = segmented::segmented_size(ui.painter(), &options);
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        let class_click = segmented::segmented_at(
+                            ui,
+                            "loc-class",
+                            rect,
+                            &options,
+                            selected,
+                            true,
+                        );
+                        if !pending_apply && let Some(index) = class_click {
+                            let cls = match index {
+                                0 => ExitClass::Any,
+                                1 => ExitClass::Residential,
+                                _ => ExitClass::Datacenter,
+                            };
+                            actions.push(Action::SetExitClass(cls));
+                        }
+                        popovers::help_tip(ui, "loc-class-help", HELP_TEXT);
                     }
-                    popovers::help_tip(ui, "loc-class-help", HELP_TEXT);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if let Some(index) = segmented_click(
@@ -4252,7 +4274,8 @@ fn pick_state_width(painter: &egui::Painter, active: bool, staged: bool) -> f32 
     if !active && !staged {
         return 0.0;
     }
-    let label = if active { "Active" } else { "Staged" };
+    // "Configured" (daemon config), not "Active" (live tunnel).
+    let label = if active { "Configured" } else { "Staged" };
     let text_w = widgets::text_width(painter, label, theme::font(11.0));
     14.0 + 11.0 + 4.0 + text_w
 }
@@ -4267,7 +4290,7 @@ fn paint_pick_state_at(
         return Rect::NOTHING;
     }
     let (label, tone) = if active {
-        ("Active", BadgeTone::Neutral)
+        ("Configured", BadgeTone::Neutral)
     } else {
         ("Staged", BadgeTone::Staged)
     };
@@ -4553,6 +4576,32 @@ mod tests {
             lewes_protocol_details: None,
             node_family_name: None,
         }
+    }
+
+    #[test]
+    fn derive_groups_counts_cover_unfiltered_country() {
+        use nym_vpn_lib_types::{Asn, AsnKind};
+        let mut res = gateway_with("res1", "US", "", "NYC");
+        res.location.as_mut().unwrap().asn = Some(Asn {
+            asn: "AS1".to_owned(),
+            name: "ResISP".to_owned(),
+            kind: AsnKind::Residential,
+        });
+        let mut dc = gateway_with("dc1", "US", "", "NYC");
+        dc.location.as_mut().unwrap().asn = Some(Asn {
+            asn: "AS2".to_owned(),
+            name: "HostCo".to_owned(),
+            kind: AsnKind::Other,
+        });
+        let derived = derive_groups(&[res, dc], false, ExitClass::Residential, "");
+        assert_eq!(derived.groups.len(), 1);
+        let group = &derived.groups[0];
+        assert_eq!(group.filtered.len(), 1, "filter keeps only residential");
+        assert_eq!(group.counts.residential, 1);
+        assert_eq!(
+            group.counts.datacenter, 1,
+            "class mix counts the whole country, not the filtered view"
+        );
     }
 
     fn drain_commands(
