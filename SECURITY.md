@@ -6,15 +6,19 @@ Please report security issues privately — do not open a public issue for
 anything exploitable (daemon IPC, installer elevation, tunnel/firewall
 bypass, credential handling).
 
-- Preferred: GitHub private vulnerability reporting on this repository
-  ("Security" tab → "Report a vulnerability").
-- Otherwise: open a minimal public issue asking for a private contact
-  channel, without details.
+- GitHub private vulnerability reporting on this repository
+  ("Security" tab → "Report a vulnerability"). This is the only
+  intake channel: issues are disabled on this repo, so please do
+  not post vulnerability details publicly.
 
 Include: affected version/commit, component (app, daemon, installer,
 payload), reproduction steps, and impact. Expect an acknowledgement
 within a few days; fixes are released as new tags via the
-`nymlite-release` workflow.
+`nymlite-release` workflow. Tag-triggered release runs always
+produce a **draft** release first; the maintainer verifies the
+assets and build attestation, then publishes it manually — so a
+fresh tag may be visible briefly before its release page goes
+public.
 
 ## Supported versions
 

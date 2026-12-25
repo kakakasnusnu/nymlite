@@ -157,21 +157,24 @@ const SID_TRUSTED_INSTALLER: [u8; 32] = [
 ];
 
 /// Write bits in an access mask: FILE_WRITE_DATA | FILE_ADD_FILE |
-/// FILE_DELETE_CHILD | GENERIC_WRITE | GENERIC_ALL | WRITE_DAC |
-/// WRITE_OWNER.
+/// FILE_DELETE_CHILD | DELETE | GENERIC_WRITE | GENERIC_ALL |
+/// WRITE_DAC | WRITE_OWNER.
 const BROAD_WRITE_MASK: u32 =
-    0x0002 | 0x0004 | 0x0040 | 0x4000_0000 | 0x1000_0000 | 0x0004_0000 | 0x0008_0000;
+    0x0002 | 0x0004 | 0x0040 | 0x0001_0000 | 0x4000_0000 | 0x1000_0000 | 0x0004_0000 | 0x0008_0000;
+
+/// Whether a SID is one of the trusted principals above.
+fn sid_is_trusted(sid: &[u8]) -> bool {
+    sid == SID_SYSTEM
+        || sid == SID_ADMINS
+        || sid == SID_TRUSTED_INSTALLER
+        || sid == SID_CREATOR_OWNER
+}
 
 /// Pure classifier: an ACCESS_ALLOWED ACE (type 0) granting write
 /// to any principal outside the trusted allowlist counts as an
 /// unprivileged write grant on the daemon directory. Unit-tested.
 fn ace_is_unprivileged_write(sid: &[u8], mask: u32, ace_type: u8) -> bool {
-    ace_type == 0
-        && mask & BROAD_WRITE_MASK != 0
-        && sid != SID_SYSTEM
-        && sid != SID_ADMINS
-        && sid != SID_TRUSTED_INSTALLER
-        && sid != SID_CREATOR_OWNER
+    ace_type == 0 && mask & BROAD_WRITE_MASK != 0 && !sid_is_trusted(sid)
 }
 
 /// Whether the daemon directory's DACL grants write only to
@@ -229,7 +232,22 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
             Some(&raw mut sd),
         );
         let mut broad_write = status.is_err() || dacl.is_null();
-        if status.is_ok() && !dacl.is_null() {
+        // The directory owner implicitly holds WRITE_DAC, so an
+        // untrusted owner defeats a clean-looking DACL. Fail closed
+        // unless the owner is a trusted principal.
+        if status.is_ok() {
+            if owner.0.is_null() {
+                broad_write = true;
+            } else {
+                let base = owner.0 as *const u8;
+                let sid_len = 8 + 4 * (*base.add(1)) as usize;
+                let sid = std::slice::from_raw_parts(base, sid_len);
+                if !sid_is_trusted(sid) {
+                    broad_write = true;
+                }
+            }
+        }
+        if status.is_ok() && !dacl.is_null() && !broad_write {
             // Iterate ACEs: header is AceType(u8), AceFlags(u8),
             // AceSize(u16); allowed ACEs follow with AccessMask(u32)
             // then the SID.
@@ -243,7 +261,15 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
                 let base = ace as *const u8;
                 let ace_type = *base;
                 let ace_size = u16::from_ne_bytes([*base.add(2), *base.add(3)]) as usize;
-                if ace_type == 0 && ace_size >= 8 {
+                // Malformed or unhandled ACE shapes fail closed:
+                // only plain allowed (0) / denied (1) ACEs are
+                // interpreted; object/callback/audit ACE types and
+                // truncated ACEs reject rather than being skipped.
+                if ace_size < 8 || (ace_type != 0 && ace_type != 1) {
+                    broad_write = true;
+                    break;
+                }
+                if ace_type == 0 {
                     let mask = u32::from_ne_bytes([
                         *base.add(4),
                         *base.add(5),
@@ -254,12 +280,14 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
                         let count = (*base.add(9)) as usize;
                         8 + 4 * count
                     };
-                    if ace_size >= 8 + sid_len {
-                        let sid = std::slice::from_raw_parts(base.add(8), sid_len);
-                        if ace_is_unprivileged_write(sid, mask, ace_type) {
-                            broad_write = true;
-                            break;
-                        }
+                    if ace_size < 8 + sid_len {
+                        broad_write = true;
+                        break;
+                    }
+                    let sid = std::slice::from_raw_parts(base.add(8), sid_len);
+                    if ace_is_unprivileged_write(sid, mask, ace_type) {
+                        broad_write = true;
+                        break;
                     }
                 }
             }
@@ -450,6 +478,8 @@ mod tests {
         assert!(ace_is_unprivileged_write(&users, 0x0002, 0));
         // FILE_DELETE_CHILD alone is also a write-equivalent grant.
         assert!(ace_is_unprivileged_write(&users, 0x0040, 0));
+        // DELETE likewise.
+        assert!(ace_is_unprivileged_write(&users, 0x0001_0000, 0));
         // A specific unprivileged user SID (S-1-5-21-...) + GENERIC_ALL.
         let user: [u8; 28] = [
             1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 42, 0, 0, 0,

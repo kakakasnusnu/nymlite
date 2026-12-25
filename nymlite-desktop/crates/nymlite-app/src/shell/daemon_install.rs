@@ -319,15 +319,28 @@ fn sha256_file(path: &std::path::Path) -> Result<String, String> {
         .collect())
 }
 
-/// Per-run nonce (pid + wall-clock nanos) for staging dirs and
-/// install markers, so paths in the user-writable download dir are
-/// not guessable in advance by another same-user process.
+/// Per-run nonce for staging dirs and install markers, so paths in
+/// the user-writable download dir are not guessable in advance by
+/// another same-user process. The entropy comes from hashing a
+/// per-process counter with `RandomState`, whose SipHash keys are
+/// generated from OS entropy — mixing in pid + wall-clock keeps
+/// values unique across runs. Impact if predicted is limited (the
+/// elevated script re-verifies embedded hashes before copying), but
+/// the nonce does not rely on wall-clock secrecy.
 fn run_nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{}-{nanos}", std::process::id())
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(nanos as u64);
+    hasher.write_u64(seq);
+    hasher.write_u32(std::process::id());
+    format!("{}-{:016x}", std::process::id(), hasher.finish())
 }
 
 fn download_dir() -> PathBuf {
@@ -557,31 +570,46 @@ pub fn wants_install_daemon(args: &[String]) -> bool {
 }
 
 /// Blocking variant of the one-click bundled install for headless CLI
-/// use (`--install-daemon`). Returns whether the service is RUNNING
-/// with its binary on disk afterwards. A stale registration whose
-/// binary is missing (uninstall race) is repaired by the full install,
-/// not treated as already installed.
+/// use (`--install-daemon`). Returns whether the elevated script
+/// reported success (its marker plus a RUNNING service — see
+/// `report_install_outcome`); a merely-running pre-existing service
+/// whose install never ran does not count, so the NSIS uninstaller
+/// flag is only set for a daemon this setup actually installed. A
+/// stale registration whose binary is missing (uninstall race) is
+/// repaired by the full install, not treated as already installed.
 pub fn install_bundled_blocking() -> bool {
     // No healthy-and-running early return: the elevated script itself
     // decides no-op vs refresh by comparing the registered binary's
     // location and every installed file's hash against the embedded
     // manifest, so a stale daemon from an older app version gets
     // refreshed and a foreign daemon gets replaced.
+    let installed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
-    let drain = std::thread::spawn(move || {
-        while let Ok(ev) = rx.recv() {
-            crate::shell::logger::info(&format!("install-daemon: {ev:?}"));
-        }
-    });
+    let drain = {
+        let installed = std::sync::Arc::clone(&installed);
+        std::thread::spawn(move || {
+            while let Ok(ev) = rx.recv() {
+                if matches!(ev, DaemonInstallEvent::Installed { .. }) {
+                    installed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                crate::shell::logger::info(&format!("install-daemon: {ev:?}"));
+            }
+        })
+    };
     install_bundled_direct(tx);
     let _ = drain.join();
-    daemon_service_running()
+    installed.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Reports the outcome of the elevated daemon-only install script from
-/// its markers plus a live service check. Success requires the service
-/// RUNNING; a fail marker surfaces the script's own error; neither
-/// marker means the UAC was cancelled or the script never ran.
+/// its markers plus a live service check. Success requires BOTH the
+/// script's success marker and the service RUNNING: a running service
+/// alone proves nothing, because a pre-existing (foreign) `nym-vpnd`
+/// may already be running when the UAC prompt is cancelled — claiming
+/// success then would make the NSIS uninstaller delete a service this
+/// setup never installed. A fail marker surfaces the script's own
+/// error; neither marker means the UAC was cancelled or the script
+/// never ran.
 fn report_install_outcome(
     send: std::sync::mpsc::Sender<DaemonInstallEvent>,
     marker: &std::path::Path,
@@ -593,7 +621,7 @@ fn report_install_outcome(
         marker.is_file(),
         fail_marker.is_file()
     ));
-    if running {
+    if marker.is_file() && running {
         let _ = send.send(DaemonInstallEvent::Installed {
             service_present: true,
         });
@@ -609,11 +637,15 @@ fn report_install_outcome(
         )));
         return;
     }
-    let _ = send.send(DaemonInstallEvent::Failed(
+    let detail = if running {
+        "Daemon installation did not finish (the Windows prompt may have been cancelled). \
+         A pre-existing nym-vpnd service is running, but it was not installed or \
+         verified by this run."
+    } else {
         "Daemon installation did not finish (the Windows prompt may have been cancelled). \
          The nym-vpnd service is not running."
-            .to_owned(),
-    ));
+    };
+    let _ = send.send(DaemonInstallEvent::Failed(detail.to_owned()));
 }
 
 /// Base64-encodes `bytes` (standard alphabet, with padding).
