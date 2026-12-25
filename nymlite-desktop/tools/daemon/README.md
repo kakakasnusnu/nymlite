@@ -26,14 +26,21 @@
 pwsh tools\daemon\build-payload.ps1
 ```
 
-This builds `nym-vpnd` from `nym-vpn-core` (`cargo build --locked
---release -p nym-vpnd`), swaps the new binary into the current
-payload, regenerates `SHA256SUMS.txt`, and rezips. Rebuild the app
-afterwards so `build.rs` embeds the new zip + manifest. To refresh
-the ancillary upstream files (wintun, split-tunnel driver, MSVC
-runtime, socks5 proxy), replace the contents of the current zip
-with the `DAEMON_FILES` set from a newer official installer first —
-the script only replaces `nym-vpnd.exe`.
+Before swapping, the script verifies every ancillary
+(upstream-signed) file in the current zip against the committed
+`SHA256SUMS.txt` hashes and Valid Authenticode signatures, and
+fails the build on any mismatch.
+
+This builds `nym-vpnd` and `nym-vpnc` from `nym-vpn-core`
+(`cargo build --locked --release -p nym-vpnd -p nym-vpnc`), swaps
+the new binaries into the current payload, regenerates
+`SHA256SUMS.txt`, and rezips. Rebuild the app afterwards so
+`build.rs` embeds the new zip + manifest. To refresh the ancillary
+upstream files (wintun, split-tunnel driver, MSVC runtime, socks5
+proxy), replace the contents of the current zip with the
+`DAEMON_FILES` set from a newer official installer first, then
+re-pin their hashes in the committed `SHA256SUMS.txt` (the script
+only replaces `nym-vpnd.exe` and `nym-vpnc.exe`).
 
 The daemon is GPL-3.0 like this project; NymLite is not affiliated
 with Nym Technologies SA. See `THIRD_PARTY_NOTICES.md` at the repo

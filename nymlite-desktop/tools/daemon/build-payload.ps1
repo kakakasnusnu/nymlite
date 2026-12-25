@@ -6,12 +6,16 @@
 .DESCRIPTION
   The payload is the stock daemon-service files (extracted once from
   the official 2026.18.0 installer; see README.md in this directory)
-  with nym-vpnd.exe replaced by this repo's build, which adds:
+  with nym-vpnd.exe and nym-vpnc.exe replaced by this repo's builds
+  (the CLI ships so the documented `nym-vpnc lockdown set off`
+  recovery can authenticate from the install dir), adding:
     - Lockdown mode (SetLockdownMode)
     - Datacenter exit class (SetDatacenterExit)
     - Location-pinned IPC client authentication (fail-closed)
   All other files remain the upstream-signed originals (wintun.dll,
-  split-tunnel driver .sys/.cat/.inf, MSVC runtime, socks5 proxy).
+  split-tunnel driver .sys/.cat/.inf, MSVC runtime, socks5 proxy);
+  before swapping, each ancillary file is verified against the
+  committed SHA256SUMS.txt hashes and Authenticode signatures.
   The official Nym GUI app is never involved: DAEMON_FILES in
   daemon_install.rs excludes it and this script never fetches
   anything from the network.
@@ -85,6 +89,39 @@ try {
     & $tar -xf $zipPath -C $work
     if ($LASTEXITCODE -ne 0) { throw "extracting current payload failed ($LASTEXITCODE)" }
     if (-not (Test-Path (Join-Path $work 'nym-vpnd.exe'))) { throw "current payload has no nym-vpnd.exe" }
+
+    # Provenance gate for the ancillary (upstream-signed) files:
+    # every payload file except our own nym-vpnd.exe/nym-vpnc.exe must
+    # hash-match the committed SHA256SUMS.txt in this directory and,
+    # for .exe/.dll/.sys, carry a Valid Authenticode signature. This
+    # stops a tampered committed zip from being silently re-hashed
+    # and shipped as trusted. (Our own binaries are exempt: they are
+    # replaced/unpacked below and their hashes are regenerated.)
+    $pinnedPath = Join-Path $toolsDir 'SHA256SUMS.txt'
+    if (-not (Test-Path $pinnedPath)) { throw "committed payload manifest missing: $pinnedPath" }
+    $pinned = @{}
+    foreach ($line in (Get-Content $pinnedPath)) {
+        if ($line -match '^([0-9a-f]{64})\s+(.+)$') { $pinned[$Matches[2].Trim()] = $Matches[1] }
+    }
+    $ancillary = @(
+        'nym-socks5-proxy.exe', 'libwg.dll', 'winfw.dll', 'wintun.dll',
+        'nymvpn-split-tunnel.cat', 'nymvpn-split-tunnel.inf', 'nymvpn-split-tunnel.sys',
+        'concrt140.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
+        'msvcp140_atomic_wait.dll', 'msvcp140_codecvt_ids.dll', 'vccorlib140.dll',
+        'vcruntime140.dll', 'vcruntime140_1.dll', 'vcruntime140_threads.dll'
+    )
+    foreach ($f in $ancillary) {
+        $p = Join-Path $work $f
+        if (-not (Test-Path $p)) { throw "ancillary payload file missing from zip: $f" }
+        if (-not $pinned.ContainsKey($f)) { throw "ancillary payload file not pinned in committed manifest: $f" }
+        $h = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower()
+        if ($h -ne $pinned[$f]) { throw "ancillary payload hash mismatch vs committed manifest: $f" }
+        if ($f -match '\.(exe|dll|sys)$') {
+            $sig = Get-AuthenticodeSignature -LiteralPath $p
+            if ($sig.Status -ne 'Valid') { throw "ancillary payload signature not Valid ($($sig.Status)): $f" }
+        }
+    }
+    Write-Output "payload provenance verified: ancillary files match committed manifest and signatures"
 
     Copy-Item $builtVpnd (Join-Path $work 'nym-vpnd.exe') -Force
     # Ship our CLI alongside: the daemon accepts it only from this

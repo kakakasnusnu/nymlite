@@ -16,6 +16,8 @@ files upstream touches most.
 | `179c2aa` | Phase 4 follow-up: uniffi-compatible zeroization, closed-set account error codes | `nym-vpn-lib-uniffi`, account types |
 | `9692539` | Self-built payload: location-pinned IPC auth replaces cert-serial auth (fail-closed, no unsigned-skip); `process_exe_path` in `nym-windows` | `nym-ipc/src/authentication/windows.rs` (rewritten), `nym-windows/src/process.rs` |
 | hardening pass (leak/panic fixes) | `sid.rs` handle leaks (token/LSA/LocalAlloc), `nym-wg-go` error-path `wgTurnOff`/proxy-stop, JWT sign failure no longer panics, Amnezia RNG fallback instead of panic, route-monitor cancel-or-leak-context, statistics pending-report cap (1000), `nym-ipc` testability refactor + strum derive fix | as named |
+| `1cc0cdf91` | IPC path normalization in auth (`.`/`..` segments), exit-class-only settings push without reconnect | `nym-ipc/src/authentication/windows.rs`, `nym-vpn-lib/src/tunnel_state_machine/` |
+| `cd401b6f1` | Ship `nym-vpnc.exe` in payload; daemon also accepts the sibling CLI (lockdown recovery path) | `nym-ipc/src/authentication/windows.rs`, `nymlite-desktop/tools/daemon/` |
 
 Notes for rebases:
 

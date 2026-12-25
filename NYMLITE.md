@@ -19,9 +19,13 @@ official Nym Technologies release.
   `datacenter_exit` flag:
   - `nym-gateway-directory`: `GatewayFilter::Datacenter` matches gateways whose
     known ASN is non-residential (`AsnKind::Other`). Gateways without ASN data
-    never match a class filter. `build_exit_filters` builds the exit filter set
-    and treats the two flags as mutually exclusive (residential wins if both
-    are set).
+    never match a class filter. `build_exit_filters` builds the exit filter
+    set from the flags. The flags are kept mutually exclusive at the
+    config layer (setters and config conversions: residential wins if
+    both somehow end up set there). `build_exit_filters` itself does
+    not normalize: given both flags directly it emits both class
+    filters, i.e. an unsatisfiable gateway set — callers must not
+    construct that combination.
   - `nym-vpn-lib-types` / `nym-vpn-proto`: `GatewayFilter::Datacenter`,
     `VpnServiceConfig.datacenter_exit`, RPC `SetDatacenterExit`, and CLI
     support (`nym-vpnc gateway set --datacenter-exit on`,
@@ -67,16 +71,24 @@ official Nym Technologies release.
   is down (disconnected, offline and error states), including after an
   explicit disconnect and from daemon cold start; it still allows only cached
   Nym API endpoints, and graceful service stop resets the firewall so no
-  persistent boot-time WFP block is left behind.
+  persistent boot-time WFP block is left behind. Known limitation: the
+  WFP filters are session-scoped to the daemon process, so if
+  `nym-vpnd` crashes or is killed while lockdown is on, its filters go
+  away and clearnet is reachable until the service restarts (it is
+  registered with restart-on-failure). Lockdown is fail-closed for
+  tunnel/config failures, not for daemon-process death.
 - **The bundled daemon is self-built.** `tools/daemon/build-payload.ps1`
-  builds `nym-vpnd` from this repo's core and swaps it into the payload
-  (all other files remain upstream-signed originals). There is no
+  builds `nym-vpnd` and `nym-vpnc` from this repo's core and swaps them
+  into the payload (all other files remain upstream-signed originals,
+  verified against the committed manifest hashes and Authenticode
+  signatures before swapping). There is no
   download fallback and the official Nym GUI app is never downloaded
   or installed. Because the self-built daemon carries no Authenticode
   certificate, upstream's certificate-serial IPC check is replaced in
   `nym-ipc` by fail-closed **install-location pinning**: the daemon
-  only accepts RPCs from `NymLite.exe` sitting next to it in the
-  (admin-writable) install directory.
+  only accepts RPCs from `NymLite.exe` or the shipped `nym-vpnc.exe`
+  CLI sitting next to it in the (admin-writable, installer-enforced
+  `%ProgramFiles%`) install directory.
 
 ### Deferred for v1
 
@@ -132,13 +144,19 @@ Produces `NymLite.exe` in the target `release` directory. See
 
 ## Running
 
-1. Stop and disable the official `nym-vpnd` service if it is installed.
+1. If the official `nym-vpnd` service is installed, the NSIS setup
+   detects it and offers to replace its service registration with the
+   bundled daemon (its files are left untouched); `--install-daemon`
+   does the same replacement. Manually stopping/disabling it first is
+   only needed if you keep the official daemon and skip the bundled
+   one — note the official daemon will reject this unsigned client.
 2. Install the locally built daemon the supported way: run the bundled
    payload installer (`NymLite.exe --install-daemon`, elevated), or use
    the NSIS setup, which does the same. The patched daemon does **not**
    skip client verification: it fail-closed accepts only a client whose
-   executable is `NymLite.exe` next to `nym-vpnd.exe` in the (admin-
-   writable) install directory — install-location pinning replaces
+   executable is `NymLite.exe` (or the shipped `nym-vpnc.exe` CLI) next to
+   `nym-vpnd.exe` in the (admin-writable) install directory —
+   install-location pinning replaces
    upstream's certificate-serial check (see `nym-ipc` and
    `docs/patch-queue.md`). A hand-replaced binary in a user-writable
    directory will therefore be rejected by the daemon, by design.

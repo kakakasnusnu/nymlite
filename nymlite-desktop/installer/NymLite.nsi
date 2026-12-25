@@ -57,9 +57,18 @@ Var OptDesktop
 Var OptStartMenu
 Var OptRemoveDaemon
 Var DaemonDetected
+Var DaemonOurs
 
+; The install directory must stay under %ProgramFiles%: the daemon
+; authenticates its client by install location, which is only sound
+; in an admin-writable directory (see SECURITY.md). Enforced on
+; leaving the directory page, not just documented.
+!define MUI_DIRECTORYPAGE_TEXT_TOP "Setup will install NymLite in the folder below. The folder must be under %ProgramFiles% (the bundled daemon service authenticates the app by its install location, which requires an admin-writable directory):"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${__FILEDIR__}\..\..\LICENSE"
+; MUI_PAGE_CUSTOMFUNCTION_LEAVE binds to the first page declared
+; after it (the directory page here): validate $INSTDIR on leave.
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirGuardLeave
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom ComponentsPageCreate ComponentsPageLeave
 !insertmacro MUI_PAGE_INSTFILES
@@ -87,12 +96,58 @@ Function FindChar
   ${EndWhile}
 FunctionEnd
 
+; Rejects an install directory outside %ProgramFiles% (admin-only
+; trust anchor for the location-pinned IPC auth; see SECURITY.md).
+Function DirGuardLeave
+  StrLen $0 $PROGRAMFILES64
+  StrCpy $1 $INSTDIR $0
+  ${If} $1 != $PROGRAMFILES64
+    MessageBox MB_ICONSTOP|MB_OK "NymLite must be installed under $PROGRAMFILES64. Your chosen folder ($INSTDIR) is outside it.$\r$\n$\r$\nThe bundled daemon authenticates NymLite by its install location, which is only safe in an admin-writable directory. Choose a folder under %ProgramFiles%."
+    Abort
+  ${EndIf}
+  ; Boundary check: the character after the prefix must be a path
+  ; separator (or end of string), so "%ProgramFiles%\..\evil" style
+  ; prefixes and lookalikes like "…\Program Files Evil" fail. Dot
+  ; segments are rejected too: the folder must be a plain subpath.
+  StrCpy $1 $INSTDIR "" $0
+  ${If} $1 != ""
+    StrCpy $2 $1 1
+    ${If} $2 != '\'
+      MessageBox MB_ICONSTOP|MB_OK "NymLite must be installed in a folder under $PROGRAMFILES64."
+      Abort
+    ${EndIf}
+  ${EndIf}
+  ; Reject ".." segments anywhere (manual scan; NSIS has no Contains).
+  StrCpy $3 $INSTDIR
+  DirGuardDotLoop:
+    StrCpy $R0 $3
+    StrCpy $R1 '.'
+    Call FindChar
+    ${If} $R2 < 0
+      Goto DirGuardDotDone
+    ${EndIf}
+    IntOp $4 $R2 + 1
+    StrCpy $5 $3 1 $4
+    ${If} $5 == '.'
+      MessageBox MB_ICONSTOP|MB_OK "The install folder must not contain '..' path segments."
+      Abort
+    ${EndIf}
+    StrCpy $3 $3 "" $4
+    Goto DirGuardDotLoop
+  DirGuardDotDone:
+FunctionEnd
+
 Function .onInit
   ; "Existing daemon" requires the registered binary to actually exist
   ; on disk — a delete-pending/stale registration left by an uninstall
   ; (registry queryable, files gone) must not suppress installation.
+  ; Classification matters: OURS (the NymLite-patched daemon next to
+  ; its expected install dir) is verified/refreshed in place; a
+  ; FOREIGN daemon (e.g. the official Nym app's, which would reject
+  ; our unsigned client) is offered for explicit replacement.
   ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\nym-vpnd" "ImagePath"
   StrCpy $DaemonDetected 0
+  StrCpy $DaemonOurs 0
   ${If} $0 != ""
     ; Derive the registered binary path from ImagePath itself
     ; (quoted: `"C:\...\nym-vpnd.exe" -v ...`; unquoted: cut at the
@@ -110,20 +165,27 @@ Function .onInit
         StrCpy $1 ""
       ${EndIf}
     ${Else}
-      StrCpy $R0 $1
+      StrCpy $R0 $0
       StrCpy $R1 ' '
       Call FindChar
       ${If} $R2 >= 0
         StrCpy $1 $1 $R2
+      ${Else}
+        StrCpy $1 $0
       ${EndIf}
     ${EndIf}
     ${If} ${FileExists} "$1"
       StrCpy $DaemonDetected 1
+      ${If} $1 == "$PROGRAMFILES64\NymLite\nym-vpnd.exe"
+        StrCpy $DaemonOurs 1
+      ${EndIf}
     ${EndIf}
-    ${If} ${FileExists} "$PROGRAMFILES64\NymLite\nym-vpnd.exe"
-    ${OrIf} ${FileExists} "$PROGRAMFILES64\NymVPN\nym-vpnd.exe"
-      StrCpy $DaemonDetected 1
-    ${EndIf}
+  ${EndIf}
+  ${If} ${FileExists} "$PROGRAMFILES64\NymLite\nym-vpnd.exe"
+    StrCpy $DaemonDetected 1
+    StrCpy $DaemonOurs 1
+  ${ElseIf} ${FileExists} "$PROGRAMFILES64\NymVPN\nym-vpnd.exe"
+    StrCpy $DaemonDetected 1
   ${EndIf}
 FunctionEnd
 
@@ -142,12 +204,21 @@ Function ComponentsPageCreate
   Pop $0
   ${NSD_SetState} $0 ${BST_CHECKED}
   EnableWindow $0 0
-  ${If} $DaemonDetected == 1
-    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled) - existing daemon detected, will be used as-is"
+  ${If} $DaemonOurs == 1
+    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Nym daemon service (bundled) - existing NymLite daemon detected; it will be verified and refreshed if needed"
     Pop $1
     StrCpy $OptDaemon 0
     ${NSD_SetState} $1 ${BST_UNCHECKED}
     EnableWindow $1 0
+  ${ElseIf} $DaemonDetected == 1
+    ; A foreign daemon (e.g. the official Nym app's) would reject our
+    ; unsigned client, so never promise it "will be used as-is":
+    ; offer explicit replacement of its service registration. Its
+    ; files are left untouched; only the registration is replaced.
+    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled) - an existing non-NymLite daemon was detected and will be REPLACED"
+    Pop $1
+    ${NSD_SetState} $1 ${BST_CHECKED}
+    ${NSD_OnChange} $1 ComponentsDaemonToggle
   ${Else}
     ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled, SHA-256 verified)"
     Pop $1
@@ -190,7 +261,6 @@ Section "NymLite" SecApp
   File "${SRCDIR}\NymLite.exe"
 
   ${If} $OptDaemon == 1
-  ${AndIf} $DaemonDetected == 0
     DetailPrint "Installing Nym daemon service (bundled)..."
     nsExec::ExecToLog '"$INSTDIR\NymLite.exe" --install-daemon'
     Pop $0
@@ -201,6 +271,18 @@ Section "NymLite" SecApp
       WriteRegStr HKLM "Software\NymLite" "DaemonInstalledByUs" "1"
     ${Else}
       MessageBox MB_ICONSTOP|MB_OK "The Nym daemon service could not be installed (exit $0). NymLite was installed without it; open NymLite and use its setup screen to install the daemon."
+    ${EndIf}
+  ${ElseIf} $DaemonOurs == 1
+    ; Refresh-in-place: --install-daemon re-hashes the registered
+    ; binaries against the embedded manifest and only reinstalls
+    ; when something is missing or stale.
+    DetailPrint "Verifying existing NymLite daemon service..."
+    nsExec::ExecToLog '"$INSTDIR\NymLite.exe" --install-daemon'
+    Pop $0
+    ${If} $0 == 0
+      WriteRegStr HKLM "Software\NymLite" "DaemonInstalledByUs" "1"
+    ${Else}
+      MessageBox MB_ICONEXCLAMATION|MB_OK "The existing Nym daemon service could not be verified/refreshed (exit $0). It was left as-is; open NymLite and use its setup screen if the daemon does not work."
     ${EndIf}
   ${EndIf}
 

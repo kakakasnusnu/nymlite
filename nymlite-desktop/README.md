@@ -552,7 +552,8 @@ Build/test in this worktree used `CARGO_HOME='%CARGO_HOME%'` and
 
 ## Merged Wave 2 gate results (Phase 3 + Phase 4)
 
-Both chains are merged into `nymlite/native-shell`. This tree keeps Phase 3's
+Both chains were merged (via the now-retired `nymlite/native-shell` branch,
+since landed on `main`). This tree keeps Phase 3's
 Locations sections and Phase 4's Settings/Onboarding sections, keeps all
 review-fix documentation above, and unifies exit-class selection on the
 revision-guarded `screens::locations::set_exit_class` path (Settings'

@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: windows-latest
+    runs-on: windows-2025
     # Short paths: the nymtech/nym git checkout contains >260-char paths
     # that break under the runner's default deep CARGO_HOME.
     env:
@@ -50,7 +50,7 @@ jobs:
 
       - name: Install protoc, MinGW windres and NSIS
         shell: pwsh
-        run: choco install protoc mingw nsis -y --no-progress
+        run: choco install protoc --version=37.1.0 -y --no-progress; choco install mingw --version=16.2.0 -y --no-progress; choco install nsis --version=3.13.0 -y --no-progress
 
       - name: Install Rust (pinned, MSVC)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -67,6 +67,13 @@ jobs:
       - name: Build bundled daemon payload
         shell: pwsh
         run: ./tools/daemon/build-payload.ps1 -OutDir $env:NYMLITE_DAEMON_PAYLOAD_DIR
+
+      # Same clippy gate as CI for the patched daemon crates, so a
+      # tag cannot release a daemon that mainline CI would flag.
+      # (Import libs exist by now: the payload build generates them.)
+      - name: Clippy (patched core crates)
+        shell: pwsh
+        run: cargo clippy --locked --manifest-path ../nym-vpn-core/Cargo.toml -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory -p nym-vpn-lib-types -p nym-vpn-proto --all-targets -- -D warnings
 
       - name: Unit tests
         run: cargo test --locked -p nymlite-app
@@ -94,6 +101,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
           $hash = (Get-FileHash "D:/release-assets/$setup" -Algorithm SHA256).Hash.ToLower()
           "$hash  $setup" | Set-Content -Encoding ascii D:/release-assets/SHA256SUMS.txt
+          # Payload manifest as its own asset (provenance anchor
+          # outside the setup executable itself).
+          Copy-Item (Join-Path $env:NYMLITE_DAEMON_PAYLOAD_DIR "SHA256SUMS.txt") D:/release-assets/payload-SHA256SUMS.txt
           Write-Output "tag=$tag setup=$setup sha256=$hash"
 
       - name: Create GitHub release (draft unless publish=true)
@@ -104,6 +114,10 @@ jobs:
           draft: ${{ inputs.publish != true }}
           body: |
             See CHANGELOG.md. NymLite setup and the bundled daemon are unsigned (built from this repo's nym-vpn-core); Windows SmartScreen may warn on first launch. The installer includes the daemon service (nym-vpnd) only - the official Nym GUI app is never downloaded or installed.
+
+            Build provenance: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            Assets: the setup executable, its SHA256SUMS.txt, and payload-SHA256SUMS.txt (per-file hashes of the bundled daemon payload embedded in the app).
           files: |
             D:/release-assets/NymLite_*_x64-setup.exe
             D:/release-assets/SHA256SUMS.txt
+            D:/release-assets/payload-SHA256SUMS.txt

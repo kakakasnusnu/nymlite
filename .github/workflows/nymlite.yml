@@ -20,11 +20,14 @@ permissions:
   contents: read
 
 jobs:
-  # Advisory-only for now: reports known-vulnerable deps in both
-  # lockfiles without blocking the build (triage warnings before
-  # making this a gate).
+  # Advisory-only, deliberately: both lockfiles are dominated by
+  # inherited upstream dependencies, so a hard gate would be red for
+  # upstream vulnerabilities this fork cannot fix without a rebase.
+  # Triage at each upstream rebase: fix anything in our own patch
+  # surface or bumped deps, and revisit gating once the inherited
+  # advisory count is zero. The job output is the triage record.
   audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
@@ -40,7 +43,7 @@ jobs:
         continue-on-error: true
 
   secrets:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -48,7 +51,7 @@ jobs:
       - uses: gitleaks/gitleaks-action@dcedce43c6f43de0b836d1fe38946645c9c638dc # v2
 
   test:
-    runs-on: windows-latest
+    runs-on: windows-2025
     # Short paths: the nymtech/nym git checkout contains >260-char paths
     # that break under the runner's default deep CARGO_HOME.
     env:
@@ -62,7 +65,7 @@ jobs:
 
       - name: Install protoc and MinGW windres
         shell: pwsh
-        run: choco install protoc mingw -y --no-progress
+        run: choco install protoc --version=37.1.0 -y --no-progress; choco install mingw --version=16.2.0 -y --no-progress
 
       - name: Install Rust (pinned, MSVC)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -93,7 +96,7 @@ jobs:
   # previously had no CI coverage at all (path filters only covered
   # the app + proto/types).
   core-test:
-    runs-on: windows-latest
+    runs-on: windows-2025
     env:
       CARGO_HOME: "D:\\cargo-home"
       CARGO_TARGET_DIR: "D:\\cargo-target"
@@ -105,7 +108,7 @@ jobs:
 
       - name: Install protoc and MinGW windres
         shell: pwsh
-        run: choco install protoc mingw -y --no-progress
+        run: choco install protoc --version=37.1.0 -y --no-progress; choco install mingw --version=16.2.0 -y --no-progress
 
       - name: Install Rust (pinned, MSVC)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
@@ -122,6 +125,9 @@ jobs:
 
       - name: Format check (core, patched crates)
         run: cargo fmt --check -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory -p nym-vpn-lib-types -p nym-vpn-proto
+
+      - name: Clippy (patched core crates)
+        run: cargo clippy --locked -p nym-vpn-lib -p nym-ipc -p nym-gateway-directory -p nym-vpn-lib-types -p nym-vpn-proto --all-targets -- -D warnings
 
       - name: Test patched core crates
         run: >-

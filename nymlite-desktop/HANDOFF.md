@@ -41,7 +41,10 @@ specific fix before treating it as done. No screenshots — the owner verifies.
 - Core uniffi checks green (run from `nym-vpn-core/`:
   `cargo check -p nym-vpn-lib-types --features uniffi-bindings`,
   `cargo check -p nym-vpn-lib-uniffi`).
-- No `nym-vpn-core` changes since the Phase 4 zeroization work.
+- Core changes since the Phase 4 zeroization work: leak/panic fixes and IPC
+  tests (`db9d04137`), IPC path normalization + exit-class push-without-reconnect
+  (`1cc0cdf91`), sibling `nym-vpnc.exe` IPC acceptance (`cd401b6f1`). See
+  `docs/patch-queue.md`.
 
 ### Commit chain (oldest → newest, all on `nymlite/native-shell`)
 
@@ -168,8 +171,10 @@ with stage+elapsed progress likewise verified live, agent unaffected.
 
 ## If resuming from scratch
 
-1. Read this file + `nymlite-desktop/README.md`; verify branch
-   `nymlite/native-shell` at latest `main`, `git status --short` clean.
+1. Read this file + `nymlite-desktop/README.md`; verify you are on
+   `main` at the latest commit (`git status --short` clean). (The
+   `nymlite/native-shell` branch was merged and retired; references to
+   it below are historical.)
 2. Ask the owner which pending verification items passed/failed.
 3. Failed items → one OpenCode fix run (brief via file, new worktree,
    `%CARGO_TARGET_DIR%`), gate, hard-reviewer, ff-merge, ask owner again.

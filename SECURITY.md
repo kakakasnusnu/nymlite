@@ -41,8 +41,24 @@ The daemon authenticates its client by install location: only
 `NymLite.exe` or the shipped `nym-vpnc.exe` CLI, residing next to
 `nym-vpnd.exe` in the admin-writable install directory, are accepted
 (fail-closed replacement for upstream's certificate check; see
-`docs/patch-queue.md`). If you ever install the payload into a
-user-writable directory, that boundary no longer holds — don't.
+`docs/patch-queue.md`). The installer enforces this: it rejects any
+install directory outside `%ProgramFiles%` (including `..` path
+tricks). If you bypass that (e.g. by installing the payload
+manually into a user-writable directory), the boundary no longer
+holds — don't.
+
+Release pages also link the GitHub Actions build run for the
+release and attach `payload-SHA256SUMS.txt` (per-file hashes of
+the bundled daemon payload), so the checksum has a tamper-evident
+anchor outside the setup executable itself. As long as binaries
+stay unsigned, none of this replaces verifying the download source
+(see above).
+
+Lockdown mode limitation: the firewall filters are scoped to the
+daemon process. If `nym-vpnd` crashes or is killed while lockdown
+is on, clearnet is reachable until the service restarts
+(restart-on-failure is registered). Lockdown covers tunnel/config
+failures, not daemon-process death.
 
 ## Scope notes
 

@@ -15,10 +15,14 @@
 //!   install-location pinning (see `nym-ipc`).
 //! - Nothing installs automatically: the UI asks the user to confirm,
 //!   and the elevated run goes through the Windows UAC prompt.
-//! - If the `nym-vpnd` service already exists, this flow is never offered.
+//! - If our daemon is already installed this flow is a no-op. A
+//!   foreign official-Nym daemon under the same service name is
+//!   detected and, only after explicit user confirmation in the
+//!   flow that offered the install, replaced (registration only;
+//!   its files are left alone).
 
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// `CREATE_NO_WINDOW`: helper console processes spawned from this GUI
@@ -148,12 +152,70 @@ pub fn service_binary_exists() -> bool {
     service_binary_path().is_some_and(|p| p.is_file())
 }
 
+/// Daemon install directory for an app located in `exe_dir` with
+/// Program Files at `program_files`: the app's own directory when it
+/// lives under Program Files (the normal installed layout — the
+/// daemon must sit next to `NymLite.exe` for the daemon's
+/// install-location IPC pinning to accept it), otherwise the default
+/// `%ProgramFiles%\NymLite` (dev runs from a target directory).
+/// Pure; unit-tested.
+pub fn daemon_dst_for(exe_dir: Option<&Path>, program_files: &str) -> PathBuf {
+    let norm = |p: &str| {
+        p.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    if let Some(dir) = exe_dir {
+        let dir_s = dir.to_string_lossy();
+        let pf = norm(program_files);
+        let d = norm(&dir_s);
+        if d == pf || d.starts_with(&format!("{pf}\\")) {
+            return dir.to_path_buf();
+        }
+    }
+    Path::new(program_files).join("NymLite")
+}
+
+/// The daemon install directory for this process (see
+/// `daemon_dst_for`).
+pub fn daemon_dst_dir() -> PathBuf {
+    let program_files =
+        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    daemon_dst_for(exe_dir.as_deref(), &program_files)
+}
+
+/// Whether the registered `nym-vpnd` binary is *our* daemon (the one
+/// in `daemon_dst_dir()`), as opposed to a foreign official-Nym
+/// daemon that happens to share the service name. Pure comparison;
+/// unit-tested via `paths_equal_case_insensitive`.
+pub fn service_binary_is_ours() -> bool {
+    service_binary_path()
+        .is_some_and(|p| paths_equal_case_insensitive(&p, &daemon_dst_dir().join("nym-vpnd.exe")))
+}
+
+/// Case-insensitive Windows path equality with separator
+/// normalization. Pure; unit-tested.
+pub fn paths_equal_case_insensitive(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
 /// A daemon install is only "present" for our purposes when the service
-/// is registered AND its binary is actually on disk. A registration
-/// whose binary was deleted (uninstall race) must be repaired, not
-/// treated as installed.
+/// is registered, its binary is actually on disk, and that binary is
+/// ours. A registration whose binary was deleted (uninstall race)
+/// must be repaired, and a foreign (official-Nym) daemon registered
+/// under the same service name must not count as installed — it
+/// would reject our unsigned client's IPC.
 pub fn daemon_service_healthy() -> bool {
-    daemon_service_present() && service_binary_exists()
+    daemon_service_present() && service_binary_exists() && service_binary_is_ours()
 }
 
 /// Interprets `sc.exe query` output: STATE 4 means RUNNING. Pure.
@@ -492,9 +554,11 @@ pub fn wants_install_daemon(args: &[String]) -> bool {
 /// binary is missing (uninstall race) is repaired by the full install,
 /// not treated as already installed.
 pub fn install_bundled_blocking() -> bool {
-    if daemon_service_healthy() && daemon_service_running() {
-        return true;
-    }
+    // No healthy-and-running early return: the elevated script itself
+    // decides no-op vs refresh by comparing the registered binary's
+    // location and every installed file's hash against the embedded
+    // manifest, so a stale daemon from an older app version gets
+    // refreshed and a foreign daemon gets replaced.
     let (tx, rx) = std::sync::mpsc::channel();
     let drain = std::thread::spawn(move || {
         while let Ok(ev) = rx.recv() {
@@ -682,9 +746,11 @@ pub fn install_daemon_only(
         fail("Bundled daemon payload was not prepared.".to_owned());
         return;
     };
-    let program_files =
-        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
-    let dst = format!(r"{program_files}\NymLite");
+    // The daemon must sit next to NymLite.exe (install-location IPC
+    // pinning), so install into the app's own directory when it is
+    // under Program Files; dev runs from a target dir fall back to
+    // the default %ProgramFiles%\NymLite (see daemon_dst_for).
+    let dst = daemon_dst_dir().to_string_lossy().into_owned();
     let create_cmd = format!(
         r#"sc create nym-vpnd binPath= "\"{dst}\nym-vpnd.exe\" -v run-as-service" start= auto depend= BFE/NSI DisplayName= "NymVPN Service""#
     );
@@ -733,7 +799,14 @@ pub fn install_daemon_only(
          if ($LASTEXITCODE -eq 0) {{\n\
            $exe=$null\n\
            foreach ($line in ($qc -split \"`n\")) {{ if ($line -match 'BINARY_PATH_NAME' -and $line -match '\"([^\"]+\\.exe)\"') {{ $exe=$Matches[1] }} }}\n\
-           if ($exe -and (Test-Path $exe)) {{ $needCreate=$false }}\n\
+           if ($exe -and (Test-Path $exe) -and ($exe -ieq (Join-Path $dst 'nym-vpnd.exe'))) {{\n\
+            $needCreate=$false\n\
+            foreach ($f in @({files_lit})) {{\n\
+              $dstFile = Join-Path $dst $f\n\
+              if (-not (Test-Path $dstFile)) {{ $needCreate=$true; break }}\n\
+              if ((Get-FileHash -LiteralPath $dstFile -Algorithm SHA256).Hash.ToLower() -ne $expected[$f]) {{ $needCreate=$true; break }}\n\
+            }}\n\
+          }}\n\
          }}\n\
          if ($needCreate) {{\n\
            Write-Output 'no healthy service registration; clearing stale processes/registration, copying payload, then creating'\n\
@@ -877,6 +950,46 @@ mod tests {
             Some(r"C:\Apps\nym-vpnd.exe")
         );
         assert_eq!(parse_binary_path("[SC] 1060 not found"), None);
+    }
+
+    #[test]
+    fn daemon_dst_follows_app_dir_under_program_files() {
+        let pf = r"C:\Program Files";
+        // Installed layout (even a custom subdir): daemon next to the app.
+        assert_eq!(
+            daemon_dst_for(Some(Path::new(r"C:\Program Files\NymLite")), pf),
+            PathBuf::from(r"C:\Program Files\NymLite")
+        );
+        assert_eq!(
+            daemon_dst_for(Some(Path::new(r"c:\program files\Apps\NymLite")), pf),
+            PathBuf::from(r"c:\program files\Apps\NymLite")
+        );
+        // Dev run from a target dir: default install dir.
+        assert_eq!(
+            daemon_dst_for(Some(Path::new(r"D:\cargo-target\release")), pf),
+            PathBuf::from(r"C:\Program Files\NymLite")
+        );
+        // Prefix lookalike is not under Program Files.
+        assert_eq!(
+            daemon_dst_for(Some(Path::new(r"C:\Program Files (x86)\NymLite")), pf),
+            PathBuf::from(r"C:\Program Files\NymLite")
+        );
+        assert_eq!(
+            daemon_dst_for(None, pf),
+            PathBuf::from(r"C:\Program Files\NymLite")
+        );
+    }
+
+    #[test]
+    fn path_equality_is_case_and_separator_insensitive() {
+        assert!(paths_equal_case_insensitive(
+            Path::new(r"C:\Program Files\NymLite\nym-vpnd.exe"),
+            Path::new("c:/program files/nymlite/nym-vpnd.exe"),
+        ));
+        assert!(!paths_equal_case_insensitive(
+            Path::new(r"C:\Program Files\NymLite\nym-vpnd.exe"),
+            Path::new(r"C:\Program Files\NymVPN\nym-vpnd.exe"),
+        ));
     }
 
     #[test]
