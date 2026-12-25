@@ -95,7 +95,7 @@ pub fn service_query_says_missing(output: &str) -> bool {
 
 /// Runs `sc.exe query nym-vpnd` and reports whether the service exists.
 pub fn daemon_service_present() -> bool {
-    let output = quiet_command("sc.exe")
+    let output = quiet_command(system_exe("sc.exe"))
         .args(["query", DAEMON_SERVICE_NAME])
         .output();
     match output {
@@ -133,7 +133,7 @@ pub fn parse_binary_path(qc_output: &str) -> Option<String> {
 
 /// Runs `sc.exe qc nym-vpnd` and returns the registered binary path.
 pub fn service_binary_path() -> Option<PathBuf> {
-    let output = quiet_command("sc.exe")
+    let output = quiet_command(system_exe("sc.exe"))
         .args(["qc", DAEMON_SERVICE_NAME])
         .output()
         .ok()?;
@@ -303,7 +303,7 @@ pub fn query_says_running(output: &str) -> bool {
 
 /// Whether the `nym-vpnd` service is currently RUNNING.
 pub fn daemon_service_running() -> bool {
-    let output = quiet_command("sc.exe")
+    let output = quiet_command(system_exe("sc.exe"))
         .args(["query", DAEMON_SERVICE_NAME])
         .output();
     match output {
@@ -429,13 +429,22 @@ fn download_dir() -> PathBuf {
 /// Locates Windows' built-in `tar.exe` (bsdtar, ships with Windows
 /// 10+), used to unpack the bundled payload zip — no external
 /// extractor dependency.
-pub fn find_tar() -> Option<PathBuf> {
-    // Registry WinDir first (not user-poisonable like %SystemRoot%).
+/// Absolute path of a Windows system helper (`<WinDir>\System32\<name>`),
+/// anchored to the registry `WinDir` value rather than PATH/CWD
+/// resolution — a bare `sc.exe`/`powershell.exe` in a dev-style
+/// launch from a user-writable directory could otherwise shadow
+/// the real binary (in the production layout the app dir is
+/// admin-only, but the install path must not depend on that).
+fn system_exe(name: &str) -> PathBuf {
     let root = registry_current_version_value("WinDir")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("SystemRoot").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let candidate = root.join("System32").join("tar.exe");
+    root.join("System32").join(name)
+}
+
+pub fn find_tar() -> Option<PathBuf> {
+    let candidate = system_exe("tar.exe");
     candidate.is_file().then_some(candidate)
 }
 
@@ -1005,7 +1014,7 @@ pub fn install_daemon_only(
     // Already elevated (the NSIS `--install-daemon` case): run inline
     // and capture the outcome — no second UAC, no blind marker poll.
     if process_is_elevated() {
-        match quiet_command("powershell.exe")
+        match quiet_command(system_exe("powershell.exe"))
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1039,7 +1048,8 @@ pub fn install_daemon_only(
     let elevated_args = format!(
         "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded}"
     );
-    match shell_execute_runas("powershell.exe", &elevated_args) {
+    let powershell_path = system_exe("powershell.exe");
+    match shell_execute_runas(&powershell_path.to_string_lossy(), &elevated_args) {
         Ok(()) => {
             // Poll for the success/fail marker the elevated script
             // leaves (a cancelled UAC leaves neither -> timeout).

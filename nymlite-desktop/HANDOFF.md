@@ -29,7 +29,12 @@ remain the system backend.
 - Historical parity notes against the retired legacy app are recorded in
   the `nymlite-desktop/README.md` gate history.
 
-## Status: ALL WAVES COMPLETE AND REVIEWER-SHIPped
+## Status: ALL WAVES COMPLETE AND REVIEWER-SHIPPED
+
+Note (2026-12-25): several commits below carry "(local, unpushed)" in
+their subjects from the review-loop period; all are now pushed to
+`origin/main` and shipped in the published `v0.1.0` release (tag at
+`6c4ecbfe9`). History is not rewritten to fix the subjects.
 
 Owner has been verifying UI fixes manually by eye; ask the owner to CONFIRM a
 specific fix before treating it as done. No screenshots — the owner verifies.
