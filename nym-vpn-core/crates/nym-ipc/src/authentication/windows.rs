@@ -216,16 +216,18 @@ fn client_is_expected_for_in(
 /// subauthorities) for the only principals trusted with write
 /// access to the daemon directory: SYSTEM, Builtin Administrators,
 /// TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-
-/// 2229365463-2497933722) and CREATOR OWNER (present on inherited
-/// %ProgramFiles% ACLs; resolves to the creating admin account).
+/// 1853292631-2271478464) and CREATOR OWNER (S-1-3-0; present on
+/// inherited %ProgramFiles% ACLs, resolves to the creating admin
+/// account). Byte-exact against a live stock %ProgramFiles% ACL —
+/// see the regression pins in the classifier test.
 /// Any other SID holding write — Everyone, Users, or a specific
 /// unprivileged user — rejects.
 const SID_SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
-const SID_CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 3, 0, 0, 0];
+const SID_CREATOR_OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
 const SID_ADMINS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
 const SID_TRUSTED_INSTALLER: [u8; 32] = [
     1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 0xb5, 0x89, 0xfb, 0x38, 0x19, 0x84, 0xc2, 0xcb, 0x5c,
-    0x6c, 0x23, 0x6d, 0xd7, 0x6a, 0xe1, 0x84, 0x9a, 0x71, 0xe3, 0x94,
+    0x6c, 0x23, 0x6d, 0x57, 0x00, 0x77, 0x6e, 0xc0, 0x02, 0x64, 0x87,
 ];
 
 /// Write bits in an access mask: FILE_WRITE_DATA | FILE_ADD_FILE |
@@ -616,6 +618,22 @@ mod tests {
             0x1000_0000,
             0
         ));
+        // Byte-exact pins from a live stock %ProgramFiles% ACL
+        // (independent literals, not the constants under test —
+        // asserting against the constants themselves is tautological
+        // and previously hid two wrong encodings):
+        // CREATOR OWNER is S-1-3-0 (authority 3, subauth 0).
+        let creator_owner: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+        assert!(sid_is_trusted(&creator_owner));
+        assert_eq!(SID_CREATOR_OWNER, creator_owner);
+        // TrustedInstaller:
+        // S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464.
+        let trusted_installer: [u8; 32] = [
+            1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 0xb5, 0x89, 0xfb, 0x38, 0x19, 0x84, 0xc2, 0xcb,
+            0x5c, 0x6c, 0x23, 0x6d, 0x57, 0x00, 0x77, 0x6e, 0xc0, 0x02, 0x64, 0x87,
+        ];
+        assert!(sid_is_trusted(&trusted_installer));
+        assert_eq!(SID_TRUSTED_INSTALLER, trusted_installer);
     }
 
     #[test]
