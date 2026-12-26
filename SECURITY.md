@@ -64,6 +64,13 @@ checksum has a tamper-evident anchor outside the setup executable
 itself. As long as binaries stay unsigned, none of this replaces
 verifying the download source (see above).
 
+After installation, the setup launches `NymLite.exe` automatically
+on the finish page — plain shell launch from the elevated installer
+process, so the app starts elevated (the same behavior as Mullvad's
+installer). The daemon authenticates the app by its install path,
+not its integrity level, so this does not affect the trust model
+above; it is an accepted convenience tradeoff.
+
 Lockdown mode limitations: the firewall filters are scoped to the
 daemon process. If `nym-vpnd` crashes or is killed while lockdown
 is on, clearnet is reachable until the service restarts

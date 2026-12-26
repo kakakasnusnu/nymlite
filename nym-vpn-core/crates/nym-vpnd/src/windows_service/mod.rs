@@ -121,6 +121,31 @@ async fn run_service() -> anyhow::Result<()> {
     tracing::info!("Service is starting...");
     persistent_status.set_pending_start(Duration::from_secs(20))?;
 
+    // SCM kills a service that makes no progress for ~30s
+    // (event 7009), and setup below (network-environment fetch on a
+    // stale cache) can take longer than that. Keep bumping the
+    // StartPending checkpoint until setup finishes. This is the
+    // NymLite fork's addition: upstream reports pending once and
+    // then blocks in setup_environment() with the checkpoint frozen.
+    let pending_token = CancellationToken::new();
+    let mut pending_status = persistent_status.clone();
+    let task_token = pending_token.clone();
+    let pending_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = task_token.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                    if let Err(err) =
+                        pending_status.set_pending_start(Duration::from_secs(20))
+                    {
+                        tracing::debug!("pending checkpoint refresh failed: {err}");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     let network_cache = crate::environment::setup_environment(
         &run_params.paths.config_dir,
         &service_state.global_config.network_name,
@@ -133,6 +158,11 @@ async fn run_service() -> anyhow::Result<()> {
             service_state.global_config.network_name,
             err
         );
+
+        // Stop the pending-checkpoint refresher before reporting
+        // Stopped, or it would flip the status back to StartPending.
+        pending_token.cancel();
+        pending_handle.abort();
 
         persistent_status.set_stopped(ServiceExitCode::from(
             ServiceSpecificExitCode::FetchNetworkEnvironment,
@@ -151,12 +181,18 @@ async fn run_service() -> anyhow::Result<()> {
     .or_else(|err| {
         tracing::error!("Failed to setup vpn service: {err}");
 
+        pending_token.cancel();
+        pending_handle.abort();
+
         persistent_status.set_stopped(ServiceExitCode::from(
             ServiceSpecificExitCode::SetupVpnService,
         ))?;
 
         Err(err)
     })?;
+
+    pending_token.cancel();
+    pending_handle.abort();
 
     tracing::info!("Service has started");
     persistent_status.set_running()?;

@@ -188,8 +188,8 @@ pub fn daemon_dst_for(exe_dir: Option<&Path>, program_files: &str) -> PathBuf {
 fn registry_current_version_value(name: &str) -> Option<String> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_64KEY, REG_SZ, REG_VALUE_TYPE,
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+        KEY_WOW64_64KEY, REG_SZ, REG_VALUE_TYPE,
     };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let subkey = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
@@ -440,7 +440,26 @@ fn system_exe(name: &str) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("SystemRoot").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join(name)
+    // PowerShell is the odd one out: it lives in
+    // System32\WindowsPowerShell\v1.0\, not directly in System32
+    // (bare-name resolution finds it via PATH). Same location on
+    // Windows 10 and 11.
+    let anchored = if name.eq_ignore_ascii_case("powershell.exe") {
+        root.join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join(name)
+    } else {
+        root.join("System32").join(name)
+    };
+    // Non-strict: if the anchored candidate doesn't exist (exotic
+    // layout, redirected WinDir), fall back to bare-name PATH
+    // resolution instead of guaranteeing ENOENT.
+    if anchored.is_file() {
+        anchored
+    } else {
+        PathBuf::from(name)
+    }
 }
 
 pub fn find_tar() -> Option<PathBuf> {
@@ -789,7 +808,11 @@ fn expected_hashes_lit() -> Result<String, String> {
             .ok_or_else(|| format!("bundled manifest has no entry for {name}"))?;
         entries.push(format!("'{name}'='{hash}'"));
     }
-    Ok(format!("@{{{}}}", entries.join(",")))
+    // PowerShell hashtable entries are separated by ';' (or newline),
+    // NOT ',' — a comma makes it parse as an array expression and the
+    // elevated script dies with "The assignment expression is not
+    // valid" before writing any marker.
+    Ok(format!("@{{{}}}", entries.join(";")))
 }
 
 /// Validates a `tar -tf` listing of the bundled payload zip: every
@@ -980,10 +1003,12 @@ pub fn install_daemon_only(
            sc.exe failure nym-vpnd reset= 900 actions= restart/3000/restart/30000/restart/600000 | Out-Null\n\
            if ($LASTEXITCODE -ne 0) {{ throw \"sc failure failed ($LASTEXITCODE)\" }}\n\
          }}\n\
-         sc.exe start nym-vpnd | Out-Null\n\
-         $running=$false\n\
-         for ($i=0; $i -lt 30; $i++) {{ Start-Sleep -Milliseconds 500; $q = sc.exe query nym-vpnd 2>$null | Out-String; if ($q -match 'RUNNING') {{ $running=$true; break }} }}\n\
-         if (-not $running) {{ throw 'nym-vpnd did not reach RUNNING state after start' }}\n\
+         $startOut = sc.exe start nym-vpnd 2>&1 | Out-String\n\
+         $startCode = $LASTEXITCODE\n\
+         Write-Output \"sc start exit=$startCode output=$($startOut.Trim())\"\n\
+         $running=$false; $q=''\n\
+         for ($i=0; $i -lt 120; $i++) {{ Start-Sleep -Milliseconds 500; $q = sc.exe query nym-vpnd 2>$null | Out-String; if ($q -match 'STATE.*RUNNING') {{ $running=$true; break }}; if ($i -ge 10 -and $q -match 'STATE.*STOPPED') {{ break }} }}\n\
+         if (-not $running) {{ throw \"nym-vpnd did not reach RUNNING state after start (sc start exit=$startCode; last query: $($q -replace '\\s+',' '))\" }}\n\
          Set-Content -Path $marker -Value 'done'\n\
          }} catch {{\n\
          Set-Content -Path $failmarker -Value $_.Exception.Message\n\
@@ -1028,10 +1053,22 @@ pub fn install_daemon_only(
             .output()
         {
             Ok(out) => {
+                // Log exit code + stderr too: a script that dies
+                // before writing either marker (e.g. PowerShell
+                // refusing the encoded command) is otherwise
+                // indistinguishable from a cancelled UAC.
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stderr_trimmed = stderr.trim();
                 crate::shell::logger::info(&format!(
-                    "daemon-only install (elevated, inline) finished; running: {}; stdout: {}",
+                    "daemon-only install (elevated, inline) finished; running: {}; status: {:?}; stdout: {}; stderr: {}",
                     daemon_service_running(),
-                    String::from_utf8_lossy(&out.stdout).trim()
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    if stderr_trimmed.len() > 2000 {
+                        &stderr_trimmed[..2000]
+                    } else {
+                        stderr_trimmed
+                    }
                 ));
                 report_install_outcome(send, &marker, &fail_marker);
             }
@@ -1213,6 +1250,13 @@ mod tests {
                 "missing {name}"
             );
         }
+        // PowerShell hashtables separate entries with ';', not ','.
+        assert!(lit.starts_with("@{'"), "unexpected shape: {lit}");
+        assert!(lit.contains("';'"), "entries must be ';'-separated: {lit}");
+        assert!(
+            !lit.contains("','"),
+            "',' separator breaks PowerShell parse: {lit}"
+        );
     }
 
     #[test]

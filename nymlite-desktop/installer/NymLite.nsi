@@ -47,9 +47,16 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0"
 !define MUI_UNWELCOMEPAGE_BITMAP "${__FILEDIR__}\assets\welcome.bmp"
 !define MUI_WELCOMEPAGE_TITLE "Welcome to NymLite Setup"
 !define MUI_WELCOMEPAGE_TEXT "NymLite is a native Windows client for the Nym network.$\r$\n$\r$\nSetup installs NymLite and, optionally, the bundled Nym daemon service (nym-vpnd) that provides the tunnel. The official Nym GUI app is not installed.$\r$\n$\r$\nClick Next to continue."
-; No finish-page auto-launch: MUI_FINISHPAGE_RUN would start
-; NymLite.exe from this elevated installer process, i.e. elevated.
-; Users launch it from the Start Menu/shortcut at normal integrity.
+; Auto-launch on Finish, Mullvad-style: no checkbox, plain
+; ExecShell from this elevated installer process, so NymLite.exe
+; starts elevated (the daemon authenticates it by install path,
+; not integrity level). Accepted convenience tradeoff; see
+; SECURITY.md. The LEAVE hook is bound just before
+; MUI_PAGE_FINISH below (it attaches to the next page macro).
+
+Function FinishLaunch
+  ExecShell "open" '"$INSTDIR\NymLite.exe"'
+FunctionEnd
 
 Var OptDaemon
 Var OptDesktop
@@ -71,6 +78,7 @@ Var DaemonOurs
 !insertmacro MUI_PAGE_DIRECTORY
 Page custom ComponentsPageCreate ComponentsPageLeave
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE FinishLaunch
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -210,7 +218,7 @@ Function ComponentsPageCreate
   ${NSD_SetState} $0 ${BST_CHECKED}
   EnableWindow $0 0
   ${If} $DaemonOurs == 1
-    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Nym daemon service (bundled) - existing NymLite daemon detected; it will be verified and refreshed if needed"
+    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Nym daemon service (bundled) - existing NymLite daemon detected"
     Pop $1
     StrCpy $OptDaemon 0
     ${NSD_SetState} $1 ${BST_UNCHECKED}
@@ -220,7 +228,7 @@ Function ComponentsPageCreate
     ; unsigned client, so never promise it "will be used as-is":
     ; offer explicit replacement of its service registration. Its
     ; files are left untouched; only the registration is replaced.
-    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled) - an existing non-NymLite daemon was detected and will be REPLACED"
+    ${NSD_CreateCheckbox} 8u 56u 100% 10u "Install Nym daemon service (bundled) - replaces existing non-NymLite daemon"
     Pop $1
     ${NSD_SetState} $1 ${BST_CHECKED}
     ${NSD_OnChange} $1 ComponentsDaemonToggle
@@ -237,7 +245,7 @@ Function ComponentsPageCreate
   ${NSD_CreateCheckbox} 8u 88u 100% 10u "Desktop shortcut"
   Pop $3
   ${NSD_OnChange} $3 ComponentsDesktopToggle
-  ${NSD_CreateLabel} 0 104u 100% 28u "The daemon is the NymLite-patched nym-vpnd service, installed from the SHA-256-verified payload bundled in this setup. No Nym GUI app is installed or downloaded."
+  ${NSD_CreateLabel} 0 104u 100% 36u "The daemon is the NymLite-patched nym-vpnd service, installed from the SHA-256-verified payload bundled in this setup. Existing NymLite daemon: verified and refreshed if needed. Existing non-NymLite daemon: replaced (service registration only, its files untouched) if its checkbox stays ticked. No Nym GUI app is installed or downloaded."
   Pop $0
   nsDialogs::Show
 FunctionEnd
@@ -262,6 +270,11 @@ FunctionEnd
 
 Section "NymLite" SecApp
   SectionIn RO
+  ; Stop a running app first so NymLite.exe is not locked when
+  ; overwritten on reinstall/upgrade (mirrors the uninstall section;
+  ; the finish-page auto-launch leaves it running after install).
+  nsExec::ExecToLog 'taskkill /IM NymLite.exe /F'
+  Sleep 500
   SetOutPath "$INSTDIR"
   File "${SRCDIR}\NymLite.exe"
 

@@ -377,10 +377,14 @@ fn daemon_dir_acl_is_admin_only(dir: &Path) -> bool {
                 }
             }
         }
-        for ptr in [owner.0, group.0, sd.0] {
-            if !ptr.is_null() {
-                let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(ptr)));
-            }
+        // GetSecurityInfo allocates ONE block: the owner/group/DACL
+        // pointers point *inside* the security-descriptor allocation
+        // at sd. Only sd may be LocalFree'd — freeing owner/group
+        // (interior pointers) heap-corrupts the process
+        // (STATUS_HEAP_CORRUPTION, 0xC0000374), which killed
+        // nym-vpnd silently at startup. Free only on success.
+        if status.is_ok() && !sd.0.is_null() {
+            let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(sd.0)));
         }
         !broad_write
     };
@@ -497,6 +501,17 @@ pub(crate) fn incoming(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_dir_acl_probe_does_not_crash() {
+        // Regression: GetSecurityInfo returns owner/group/DACL
+        // pointers *inside* the single SD allocation; only the SD
+        // pointer may be LocalFree'd. Freeing the interior pointers
+        // heap-corrupts the process (0xC0000374) — this is what
+        // killed nym-vpnd at startup. The probe must simply return.
+        let _ = daemon_dir_acl_is_admin_only(&std::env::temp_dir());
+        let _ = daemon_dir_acl_is_admin_only(&std::env::current_dir().unwrap_or_default());
+    }
 
     #[test]
     fn sibling_client_path_matches_case_insensitively() {
