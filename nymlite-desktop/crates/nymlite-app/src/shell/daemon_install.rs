@@ -188,8 +188,8 @@ pub fn daemon_dst_for(exe_dir: Option<&Path>, program_files: &str) -> PathBuf {
 fn registry_current_version_value(name: &str) -> Option<String> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
-        KEY_WOW64_64KEY, REG_SZ, REG_VALUE_TYPE,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WOW64_64KEY, REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
     };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let subkey = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion");
